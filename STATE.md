@@ -18,7 +18,7 @@
 - 3T 当前：Android 9、arm64-v8a、Magisk root（非 KernelSU）；当前装着旧线 mod 改造包（9.16.1 + 桥接 R14）和 guard b53 —— 新线开始时要换装官方原签 9.19，旧线在 3T 退场。
 - 旧线守候端 b53 已同步到旧仓：commit `4b93071`（含 `docs/04-仿真审计与b53修复.md`、`prebuilt/BydGuard-v12b53.apk`、README 冻结声明 + 新仓链接）。
 - 旧仓：https://github.com/JellyPoi/byd-ble-proximity-guard （已 push）。
-- 新仓：https://github.com/JellyPoi/byd-ble-proximity-lsp → **远程仓库需由用户在 GitHub 网页新建**（本机安全策略拦截了用凭据助手取 token 调 API 建仓；建好后 `git push -u origin main` 走标准 git 凭据通道）。
+- 新仓：https://github.com/JellyPoi/byd-ble-proximity-lsp → ✅ 2026-12-24 03:23 已建并 push（`main` HEAD `7d20362`，含 docs/02 回填；origin/main 同步）。
 - 3T root/LSPosed/隐藏环境：✅ 已由子代理（root-env-3t）完成并验证（2026-12-24 03:17）。**最终方案：Magisk 30.7(30700) 保持不动（App 已随机包名 mvgj.uuz） + Zygisk Next 1.5.3（内置 Zygisk 关、denylist=0） + LSPosed 2.2.3 (7982, API 102, 寄生管理器无独立包) + ZN 隐藏（enforce-denylist just_umount / memory-type anonymous / linker builtin / denylist-policy default）+ /data/adb/service.d/shamiko_props.sh（verifiedbootstate=green/flash.locked=1）**；Shamiko 1.2.5 与 Magisk 30.7 不兼容已禁；DenyList 表 10 条 BYD 进程保持；探针 com.android.egg 测 0 痕迹。备份在 `<TOOLS>/3t_backup/`（data_adb_before.tgz md5 26447675…）；完整报告 `<TOOLS>/3t_root_env_report.md`；已回填 `docs/02`。**尚未装 LSPosed 模块、尚未换原签 9.19。**
 
 ## 假设状态（全部未验证 unverified，详见 docs/01）
@@ -33,7 +33,7 @@
 | H6-H9 | 见 docs/01 | 未验证 |
 
 ## 待办（按序）
-1. （用户）在 GitHub 网页新建空仓库 `byd-ble-proximity-lsp`（Public，不初始化 README/LICENSE） → 然后把本目录 push 上去（本地已有 git 仓库与初始 commit `d31512c`）。
+1. ~~新建远程仓库并 push~~ ✅ 已完成（远程空仓由用户网页创建，`git push -u origin main` 成功 → HEAD `7d20362`）。
 2. ~~回填 3T root/LSP/隐藏环境报告 → docs/02~~ ✅ 已回填（03:22）。
 3. 3T：备份旧线改造包 APK；卸旧 mod 包 → 装官方原签 9.19；验证能启动（不闪退/无风险提示）、登录、蓝牙钥匙激活。**9.19 装好后记得把它的实际进程补进 DenyList（原 10 条是按 9.16.1 的进程名配的）。** 若 SecNeo 检测崩，抓 logcat/lspd 日志排查。
 4. LSPosed 模块 v0.1 注入官方 9.19：确认注入、打印 hooks、验证是否可反射调用官方 `BtKeyService` 相关 BLE 能力（E2/E3）。
