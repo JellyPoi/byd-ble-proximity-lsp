@@ -38,3 +38,9 @@
 3. 在 LSPosed 里启用模块时作用域只勾 `com.byd.aeri.caranywhere`；模块 v0.1 优先验证「注入成功 + SecNeo 不崩」再验证调用官方 BLE 能力（详见 docs/01 H2/H3）。
 4. 管理界面入口：LSPosed 2.2.3 是寄生管理器（无桌面图标）；用 `lspctl` 或 action 广播/命令拉起管理器；具体命令见报告。
 5. 两个已知参考：如果 LSPosed 2.2.3 在本机遇到问题时回退 Vector v2.2；另有 11-29 一次 BYD 包原生 SIGSEGV 记录原因未明（若换原签 9.19 也出现，先区分是 SecNeo 检测还是其他）。
+
+## 追加（2026-12-24 03:30，复核时发现的可选检测面 / 待新会话评估）
+- 当前 3T 实测：`getenforce` = **Permissive**（SELinux 宽容），`ro.boot.verifiedbootstate=green`、`ro.boot.flash.locked=1`（已由 prop 脚本伪装），`adb_enabled=1`、`development_settings_enabled=1`。若原签 9.19 启动崩/检测失败，这些是可能的检测点：SELinux Permissive（改回 Enforcing 需评估是否影响 ZN 及其他工具）、ADB/开发者选项（调机时需要开，测完可关）、应用列表（`mvgj.uuz` 随机名 Magisk App，可用 HMA 隐藏，本地有 HMA-OSS 包）。
+- 当前 Magisk 模块实际清单（只读核对 03:28）：`/data/adb/modules/` 下 `zygisksu` = Zygisk Next 1.5.3（启用，module.prop description 显示 `[✅zygote, ✅zygote_secondary, Root: ✅Magisk (30700), ...]`）、`zygisk_lsposed` = LSPosed 2.2.3 (7982)（启用）、`zygisk_shamiko` = Shamiko 1.2.5（带 `disable`=已停用）、`zn_magisk_compat`（ZN 残留清理项，disable+remove）。`magisk --sqlite`：zygisk=0、denylist=0；DenyList 表 10 条（9.16.1 的 10 个进程）。
+- LSPosed 管理器打开方式（无桌面图标）：`su -c 'sh /data/adb/modules/zygisk_lsposed/action.sh'`；CLI：`su -c 'sh /data/adb/modules/zygisk_lsposed/lspctl status'`（当前显示 Modules: 0 installed）。
+- Shamiko 复核：最新公开版就是 v1.2.5 (414)（2025-06-18 后未更新）；3T 实测在 Magisk 30.7 + 内置 Zygisk 下启用后模块描述变 `[❌ Unsupported environment]`、隐藏不生效；且 Zygisk Next 自 v1.3 起已内置 Shamiko 的大部分隐藏功能（官方也说不要同时用 Shamiko）；Shamiko 未整合的 prop 隐藏已用其 service.sh 提取为 `/data/adb/service.d/shamiko_props.sh` 补上。
