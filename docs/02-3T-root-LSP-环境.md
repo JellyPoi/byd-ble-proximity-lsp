@@ -52,3 +52,9 @@
 - **给新会话的处理建议**：别动 SELinux 模式。若官方原签 9.19 检测 permissive，用 LSPosed 模块在目标进程内 hook `android.os.SELinux.isSELinuxEnforced()` 返回 `true`（以及需要时 hook 读取 `/sys/fs/selinux/enforce` 的路径），而不是改系统。
 - 本次同时恢复的测试残留设置（原值→新值，已跨重启验证）：`screen_off_timeout` 1800000 → **60000**（30 分钟→1 分钟）；`accelerometer_rotation` 0 → **1**（自动旋转开）、`user_rotation` 0。
 - 未改：`adb_enabled=1`、`development_settings_enabled=1`（开发者选项/USB 调试，远程 adb 调机必需；要完全还原需手动关，关后 adb 会断）。其余动画缩放 1.0、`stay_on_while_plugged_in=0`、`show_touches/pointer_location` 未开、`always_finish_activities/background_process_limit` 未设，均为默认；`dumpsys deviceidle whitelist` 仅系统 + 5 个厂商/用户类条目（微信、录音机等，非本轮测试改的）；`pm list packages -d` 的禁用预装（gms/gsf/qihoo 等）是之前就有的精简，未动。
+
+## 追加（2026-12-24 03:50）：已换装官方原签 9.19.0 vc590
+- 用户授权后执行：备份旧 mod 包 `base.apk` → `<TOOLS>/3t_backup/byd_mod_9.16.1_vc561_base.apk`（md5 `ba89cac875e41ec1188316864b3f69b1`，373,573,280 B）；备份旧包数据 → `<TOOLS>/3t_backup/byd_mod_data_20261224.tgz`（md5 `855e2c2a1c95df0ee03e99690326c6a8`，69,339,314 B）→ `adb uninstall com.byd.aeri.caranywhere`（旧 9.16.1 vc561 / 签名 `ee74c870` 移除）→ `adb install` 官方 9.19.0 vc590 包成功。
+- 现在的包：9.19.0 / vc590 / minSdk 24 / targetSdk 35 / uid **10209** / codePath `/data/app/com.byd.aeri.caranywhere-8ta1rCLTLEn9-JQnSYYAIg==` / 签名 `eb087db9` / firstInstallTime 2026-12-24 03:50:44。`com.byd.guard` b53 未动。
+- ⚠️ **卸载会清空该包的 DenyList 条目（Magisk 自动剪枝）**：卸载后 `denylist` 表 0 条 → 已用 `magisk --denylist add` 补回 10 条（主进程 + `:lite` `:lite1`~`:lite5` `:push` `:pushservice` `:tools`；9.19 清单进程名与 9.16.1 相同），`magisk --denylist ls` 10/10。以后重装该包都要复查。
+- 尚未启动过 9.19（用户 03:48 选定由自己手动点开 + 登录）；LSPosed 模块仍为 0。
