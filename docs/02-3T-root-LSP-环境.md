@@ -58,3 +58,8 @@
 - 现在的包：9.19.0 / vc590 / minSdk 24 / targetSdk 35 / uid **10209** / codePath `/data/app/com.byd.aeri.caranywhere-8ta1rCLTLEn9-JQnSYYAIg==` / 签名 `eb087db9` / firstInstallTime 2026-12-24 03:50:44。`com.byd.guard` b53 未动。
 - ⚠️ **卸载会清空该包的 DenyList 条目（Magisk 自动剪枝）**：卸载后 `denylist` 表 0 条 → 已用 `magisk --denylist add` 补回 10 条（主进程 + `:lite` `:lite1`~`:lite5` `:push` `:pushservice` `:tools`；9.19 清单进程名与 9.16.1 相同），`magisk --denylist ls` 10/10。以后重装该包都要复查。
 - 尚未启动过 9.19（用户 03:48 选定由自己手动点开 + 登录）；LSPosed 模块仍为 0。
+
+## 追加（2026-12-24 05:00）：E1 闪退根因与修复（详见 docs/03）
+- 9.19 启动即崩（`SIGSEGV fault addr 0x88c, sp=lr=0, pc=0x88c`）的根因 = **LSPosed 2.2.3 的 lspd 在 Android 9 上把 `dalvik.vm.dex2oat-flags` 设为 `--inline-max-code-units=0`**，爱加密壳读到即自杀。与 ZN 注入 / just_umount 隐藏 / SELinux permissive / denylist 无关。
+- 修复 = 新增 `/data/adb/service.d/fix_dex2oat_flags.sh`（0755；每 5 s 检查并 `/sbin/resetprop -d dalvik.vm.dex2oat-flags`）。备份 `<TOOLS>/3t_backup/fix_dex2oat_flags.sh`。
+- 当前 3T 最终状态（04:56 验证）：9.19.0 vc590 已装（uid 10211）；ZN 1.5.3 zygisk 注入 ON（zygote_states 2，just_umount=2 / memory anonymous=1 / linker builtin=1，`zygisk_disabled` 内容 0）；LSPosed 2.2.3 启用（lspd 运行）；Magisk `zygisk=0`、`denylist=0`（Enforce off）、DenyList 表 10 条；`service.d`：`.zn_cleanup.sh`、`fix_dex2oat_flags.sh`、`shamiko_props.sh`（原 shamiko_props；中途曾改名 .off，已改回）。验证：9.19 启动正常（进程存活前台），进程 maps 中 magisk/zygisk/lsposed 命中 0。

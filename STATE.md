@@ -1,9 +1,11 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-> 更新时间：2026-12-24 03:53
+> 更新时间：2026-12-24 05:05
 
 ## 当前阶段
-**E1 换包已完成（2026-12-24 03:50）**：旧 mod 包（9.16.1 vc561）已备份后卸载，官方原签 9.19.0 vc590 已安装（只读确认 versionName=9.19.0 / vc590 / uid 10209）。**待用户在手机上点开 9.19 完成登录 + 蓝牙钥匙激活**（用户 03:48 选「自己在手机上点开」，本项目不 am start 拉前台）。E2 模块 v0.1 尚未开始；旧线冻结。
+**E1 闪退已定位并修复（04:56），9.19 在 3T 上可正常启动运行（ZN zygisk 注入 + just_umount 隐藏 + LSPosed 2.2.3 启用全开状态下，进程存活、前台）**。
+根因：**LSPosed 的 lspd 在 Android 9 上把系统属性 `dalvik.vm.dex2oat-flags` 设为 `--inline-max-code-units=0`，比亚迪 9.19 的壳（libDexHelper worker）读到后主动自杀（SIGSEGV 0x88c，sp=lr=0）**。修复：`/data/adb/service.d/fix_dex2oat_flags.sh` 每 5s 删该属性。详见 `docs/03`。
+**下一步：用户在手机上登录 9.19 + 激活蓝牙钥匙（E1 收尾）→ E2 模块 v0.1。**
 
 > **新 APP 叫法**：用户 03:19 定——中文暂时就叫「守候端」（新方案的这个），新英文项目名 `byd-ble-proximity-lsp`，APP 正式名字以后再说，不必过度纠结。
 
@@ -25,13 +27,21 @@
   - 卸载旧包（9.16.1 vc561，签名 `ee74c870`）→ 安装 `byd_official_9.19.0_vc590.apk`（md5 已核 `a332b78bb58bdf438274ebdbc1795441`）成功。现版：9.19.0 / vc590 / minSdk 24 / targetSdk 35 / uid **10209** / codePath `/data/app/com.byd.aeri.caranywhere-8ta1rCLTLEn9-JQnSYYAIg==` / 签名 `eb087db9` / firstInstallTime 2026-12-24 03:50:44。
   - ⚠️ **坑：卸载包会让 Magisk 自动清掉该包的全部 DenyList 条目**（卸载后 `denylist` 表 = 0 条）。已用 `magisk --denylist add` 逐条补回 10 条（主进程 + `:lite` `:lite1`~`:lite5` `:push` `:pushservice` `:tools`；9.19 清单 `android:process` 核对与 9.16.1 一致），`magisk --denylist ls` 10/10。**以后每次卸/装该包都要复查这一项。**
   - 装完无 BYD 进程自启；crash buffer 无任何 byd/caranywhere 记录（唯一一条是 03:45 的 `com.android.shell BugreportWarningActivity` NPE，LSPosed 管理器拉起残留，与 9.19 无关）。
+- **E1 闪退根因与修复（2026-12-24 04:17–04:56，详见 `docs/03`）**：
+  - 现象：启动 ~0.4 s 崩，`SIGSEGV code 1 fault addr 0x88c`，壳 worker 线程 `sp=0 lr=0 pc=0x88c`，寄存器逐字节一致；主线程在 `libDexHelper.so+0x3e28c` memcpy 281MB classes.dex；tombstone 内存转储可见 `dex2oat-flags` / `m.dex2oat-flags` 字符串。
+  - 对照结论：**凡 lspd 在跑就崩，lspd 不跑就不崩**（与 zygisk 注入、SELinux permissive、denylist、boot prop 伪装无关；杀 lspd 无效）。
+  - **根因**：LSPosed 2.2.3 的 lspd 在 Android 9（API<29）开机时 `resetprop` 设 `dalvik.vm.dex2oat-flags=--inline-max-code-units=0`（日志 `LSPosedDex2Oat set dex2oat flags`；源码 Dex2OatService PROP_NAME/PROP_VALUE），爱加密壳读到该属性即自杀。
+  - 双向验证：可运行配置里 `resetprop -n dalvik.vm.dex2oat-flags --inline-max-code-units=0` → 崩 0x88c；`resetprop -d` → 正常；完整配置（ZN zygisk ON + LSPosed 启用 + just_umount）同样成立。
+  - **修复**：`/data/adb/service.d/fix_dex2oat_flags.sh`（0755）每 5 s 检查并 `/sbin/resetprop -d dalvik.vm.dex2oat-flags`；备份 `<TOOLS>/3t_e1_crash/fix_dex2oat_flags.sh`、`<TOOLS>/3t_backup/fix_dex2oat_flags.sh`。重启后验证：lspd 04:56:35 写属性 → 脚本已删 → 9.19 启动正常（pid 4185 存活前台、maps 0 痕迹）。
+  - 代价/待观察：删属性使 LSPosed 不能禁止 dex2oat 内联，个别方法可能 hook 不到（E2/E3 实测再看）。
+  - 实验期间临时改过又复原的项：`zygisk_lsposed/disable`、`zygisksu/disable`、`zygisksu/zygisk_disabled`（现为 0=注入开）、`ro.boot.selinux` resetprop、`denylist` 设置 1↔0（**现 denylist=0 Enforce off，表 10 条；zygiskd 配置 2/0/1/1 未变**）、`shamiko_props.sh` 曾改名 `.off`（生效中未变，待改回原名）。曾卸载/重装过 mod 9.16.1 与 9.19（现装 9.19 官方原签，uid 10211，数据全新）。
 
 ## 假设状态（全部未验证 unverified，详见 docs/01）
 | # | 假设 | 状态 |
 |---|---|---|
-| H1 | 官方 9.19 能装 3T | ✅ 已装（2026-12-24 03:50，9.19.0 vc590，uid 10209，来源包 md5 一致）；启动/登录/激活未验（用户手动） |
+| H1 | 官方 9.19 能装 3T | ✅ 已装并**能正常启动运行**（2026-12-24 04:56，9.19.0 vc590，uid 10211；修好 dex2oat-flags 后 pid 存活、前台）；登录/激活未验（用户手动） |
 | H0 | 3T root/Zygisk/LSPosed/隐藏环境就绪 | ✅ **已完成**（子代理 03:17）：Magisk 30.7 不动 + Zygisk Next 1.5.3 + LSPosed 2.2.3(7982) + ZN 隐藏(just_umount/anonymous/linker)+prop 伪装；DenyList 10 条 BYD 进程；探针验证 0 痕迹。详见 docs/02 与 <TOOLS>/3t_root_env_report.md |
-| H2 | LSPosed 模块可注入原签 9.19 且不被检测 | 环境就绪；未验证（待装 9.19 原签 + 模块） |
+| H2 | LSPosed 模块可注入原签 9.19 且不被检测 | ✅ 关键障碍已定位并绕过（04:56）：LSPosed 启用 + ZN zygisk 注入 + just_umount 隐藏下 9.19 可正常启动（依赖 `service.d/fix_dex2oat_flags.sh` 删 `dalvik.vm.dex2oat-flags`）。**模块本身（E2 注入/能否 hook）未验证** |
 | H3 | 官方进程内可调 BLE 能力（连接/RSSI/9001/9002）且不依赖蓝牙无感开关 | 未验证 |
 | H4 | 独立守候端 ↔ 模块通信 + 官方进程被杀后自愈 | 未验证 |
 | H5 | guard_v3 判定逻辑移植 | 未验证（前身源码可读） |
@@ -40,6 +50,6 @@
 ## 待办（按序）
 1. ~~新建远程仓库并 push~~ ✅ 已完成（远程空仓由用户网页创建，`git push -u origin main` 成功 → HEAD `7d20362`）。
 2. ~~回填 3T root/LSP/隐藏环境报告 → docs/02~~ ✅ 已回填（03:22）。
-3. ~~备份旧线改造包 APK；卸旧 mod 包 → 装官方原签 9.19~~ ✅ 2026-12-24 03:50（备份 + 换包 + DenyList 10 条补回，见上）。**待做：用户在手机上点开 9.19 → 验证不闪退/无风险提示 → 登录 → 蓝牙钥匙激活**；若 SecNeo 检测崩，抓 logcat/lspd 日志排查。
-4. LSPosed 模块 v0.1 注入官方 9.19：确认注入、打印 hooks、验证是否可反射调用官方 `BtKeyService` 相关 BLE 能力（E2/E3）。
+3. ~~备份旧线改造包 APK；卸旧 mod 包 → 装官方原签 9.19~~ ✅ 03:50；~~排查启动闪退~~ ✅ 04:56 根因= LSPosed 设 `dalvik.vm.dex2oat-flags`，已加 `service.d/fix_dex2oat_flags.sh` 修复（docs/03）。**待做：用户在手机上打开 9.19 → 登录 → 蓝牙钥匙激活**（E1 收尾）。
+4. E2：LSPosed 模块 v0.1 注入官方 9.19：确认注入、打印 hooks，验证是否可反射调用官方 `BtKeyService` 相关 BLE 能力（E3）。
 5. 逐步验证 H3 → 决定架构：模块当"桥接代理"（通信复用旧线广播 / 或 Binder），守候端逻辑可移植 guard_v3 FSM。
