@@ -1,27 +1,40 @@
-# 02 · 3T 的 root / LSPosed / 隐藏环境（持续更新）
+# 02 · 3T 的 root / LSPosed / 隐藏环境（2026-12-24 已就绪）
 
-> 状态：**子代理（root-env-3t）正在实机处理中（2026-12-24 02:57 起）**；子代理产出报告将在 `<TOOLS>/3t_root_env_report.md`，完成后回填本文件。
+> 完整报告：`<TOOLS>/3t_root_env_report.md`（36 KB，含原始盘点/选型依据/验证命令/回滚）。备份与快照目录：`<TOOLS>/3t_backup/`（含 `data_adb_before.tgz`，md5 `26447675f0beff1a9da7be372e5cb776`，变更前 `/data/adb` 备份；`inventory_before.txt`；旧 LSPosed 日志副本等）。
+> 执行者：子代理 root-env-3t（2026-12-24 02:57–03:17，只操作了 `adb -s <ADB_SERIAL>`；未动 `com.byd.guard` 与 `com.byd.aeri.caranywhere` 的安装/数据）。
 
-## 设备事实（一加 3T）
-- adb 序列号：`<ADB_SERIAL>`；adb：`<TOOLS>/android-sdk/platform-tools/adb.exe`（命令一律 `-s <ADB_SERIAL>`）。
-- Android 9（API 28），arm64-v8a，已 root（**Magisk**，不是 KernelSU）。
-- 现装：旧线 `com.byd.guard`（b53）与改造包 `com.byd.aeri.caranywhere`（官方 9.16.1 重签 + 桥接 R14）。新线开始时会被官方原签 9.19 替换。
+## 设备事实（一加 3T / ONEPLUS A3010）
+- Android 9（API 28），arm64-v8a，内核 3.18.120-perf，ROM `OnePlus3T 9/PKQ1.181203.001` 构建 200220；`ro.build.type=user`、`ro.debuggable=0`、`ro.boot.verifiedbootstate=orange`、`ro.boot.flash.locked=0`。
+- adb 序列号 `<ADB_SERIAL>`；adb 在 `<TOOLS>/android-sdk/platform-tools/adb.exe`（一律 `-s <ADB_SERIAL>`）。
+- 包/uid：官方车控 `com.byd.aeri.caranywhere` 当前装的是 9.16.1 重签改造包（uid 10206）；守候端 `com.byd.guard` b53（uid 10207）。**新线开始时需换装官方原签 9.19.0（vc590）。**
 - 官方 9.19 原签包：`<WORKSPACE>/approach_unlock_20261223/apk/byd_official_9.19.0_vc590.apk`（minSdk 24 / target 35 / arm64-v8a，可装 Android 9）。
 
-## 为什么需要隐藏
-- 比亚迪官方 App 带 SecNeo 加固壳，会检测 root/LSPosed 环境，检测到会**直接崩溃/提示风险不让启动**（用户反馈，且小米 13 上当前隐藏正常）。
-- 3T 的 Android 9 与小米 13 的 Android 17 环境不同，隐藏手段（Magisk DenyList/Shamiko、Zygisk Next、LSPosed 的隐藏、HMA 等）需要按 3T 实测选定。
+## 变更前（2026-12-24 03:03 盘点）
+- Root：Magisk **30.7 (30700)**，`su` 正常（`/sbin/su -> ./magisk`，uid 0，context `u:r:magisk:s0`）；**Magisk App 已被官方「隐藏 Magisk 应用」替换为随机包名 `mvgj.uuz`**（versionName 1.0，2025-11-29 装的 stub）。
+- 内置 Zygisk **关**（`zygisk=0`）；`denylist=1`（Enforce ON），列表里是 `com.byd.aeri.caranywhere` 的 **10 个进程**（主进程、`:lite`、`:lite1`–`:lite5`、`:push`、`:pushservice`、`:tools`）。
+- 已有模块：`zygisk_lsposed` v1.9.2 (7024) 与 `zygisk_shamiko` v1.2.5 (414)，**都带 `disable` 停用**；`org.lsposed.manager` 未装；`/data/adb/lspd` 仅有 11-29 旧日志；`/data/adb/post-fs-data.d`、`service.d` 为空。
+- 2025-11-29 历史：当时 LSPosed 1.9.2 工作过；06:22 有 `com.byd.aeri.caranywhere` SIGSEGV 记录，06:35 系统重启后两个模块被加 disable、`zygisk` 被设回 0，原因不明（仅历史记录，不作判定）。
 
-## 目标（本次子代理范围）
-1. 盘点 3T 现有 Magisk/模块/LSPosed/Zygisk 状态；
-2. 选型并安装：Zygisk 层（Zygisk Next 或 Magisk 内置 Zygisk）+ LSPosed/Vector（Android 9 兼容版本）；
-3. 配好对 `com.byd.aeri.caranywhere` 的 root 隐藏与 LSPosed 隐藏；
-4. 输出报告与「待原签 9.19 装好后的最终验证步骤」。
+## 最终方案（已实施，2026-12-24 03:16 验证；**未升级 Magisk、未刷 boot，只改 magisk.db settings**）
+| 层 | 方案 |
+|---|---|
+| Root | **Magisk 30.7 保持不动**（不升级：新版移除了隐藏 Magisk 应用/stub；LSPosed 2.2.3 要 Magisk ≥26403、Zygisk Next 1.5.3 要 ≥26402，30.7 满足） |
+| Zygisk | **Zygisk Next 1.5.3**（本地 zip，md5 `e23224ee…`）作为唯一 Zygisk 实现；Magisk 内置 Zygisk **保持关闭**（`zygisk=0`）；`denylist=0`（由 Zygisk Next 接管） |
+| LSPosed | **LSPosed 2.2.3 (7982)**（官方 lsposed.zip，API 102；**寄生管理器**，无独立管理器包——包管理扫描看不到 `org.lsposed.manager`；action 可借 `com.android.shell` 拉起管理器）。1.9.2 旧模块已备份移除 |
+| Shamiko | **v1.2.5 在 Magisk 30.7 上实测报 `[❌ Unsupported environment]`，不可用，保持禁用**（文件保留）；改由 Zygisk Next 内置隐藏 + prop 脚本 |
+| 隐藏配置 | `zygiskd`：`enforce-denylist just_umount`；`memory-type anonymous`；`linker builtin`；`denylist-policy default`；Magisk DenyList 列表保持 BYD 的 10 个进程不变；`/data/adb/service.d/shamiko_props.sh`（从 Shamiko service.sh 提取）做 prop 伪装：`verifiedbootstate=green`、`flash.locked=1` |
+| 回退方案 | 本地保留 Vector v2.2-3080 zip 可作 LSPosed 回退；旧 1.9.2 与原始 `/data/adb` 已备份（详见报告 §6–§7） |
 
-## 回填占位（子代理完成后补）
-- Magisk 版本/升级情况：待填
-- LSPosed/Vector 版本与安装方式：待填
-- Zygisk Next 版本：待填
-- 隐藏方案：待填
-- 验证证据（命令输出/日志）：待填
-- 遗留风险：待填
+## 验证结果（4 次重启均正常）
+- `zygiskd status`：`inject_state:1`，zygote / zygote_secondary 均注入，`enforce_denylist:2`，`memory_type:1`，`linker:1`，`modules64/32: zygisk_lsposed`，`issue:0`。
+- `lspctl status`：LSPosed 2.2.3、API 102、`System server: connected`、`Safe mode: no`、0 modules。
+- 进程：`lspd`、`zn-zygisk-companion64/32` 在跑。
+- **隐藏探针**：临时把 `com.android.egg` 加入 DenyList → 它的 `mountinfo/maps` 里 **0 处** Magisk/zygisk/lsposed 痕迹；对照（微信）仍能看到 `/sbin tmpfs magisk`（未在表内属正常）。测完已恢复原 10 条表项。
+- 未装任何 LSPosed 模块；**尚未用官方原签 9.19 验证**（当前手机上仍是 9.16.1 重造包）。
+
+## 接下来需要注意/未完成
+1. **换装官方原签 9.19**（会移除旧线桥接、丢登录态需重登/激活蓝牙钥匙）。装好后第一时间启动验证：不闪退/无风险提示；若崩，抓 `logcat`/`lspd` 日志排查隐藏或 SecNeo 检测点。
+2. 9.19 的进程名可能与 9.16.1 不同（当前 DenyList 是主进程 + `:lite*`/`:push`/`:pushservice`/`:tools` 共 10 条）：装好后查看 9.19 实际进程并**把新进程补进 DenyList**（用 `magisk --sqlite` 改，或 Magisk App 设置里加）。
+3. 在 LSPosed 里启用模块时作用域只勾 `com.byd.aeri.caranywhere`；模块 v0.1 优先验证「注入成功 + SecNeo 不崩」再验证调用官方 BLE 能力（详见 docs/01 H2/H3）。
+4. 管理界面入口：LSPosed 2.2.3 是寄生管理器（无桌面图标）；用 `lspctl` 或 action 广播/命令拉起管理器；具体命令见报告。
+5. 两个已知参考：如果 LSPosed 2.2.3 在本机遇到问题时回退 Vector v2.2；另有 11-29 一次 BYD 包原生 SIGSEGV 记录原因未明（若换原签 9.19 也出现，先区分是 SecNeo 检测还是其他）。
