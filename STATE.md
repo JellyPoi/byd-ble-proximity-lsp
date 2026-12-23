@@ -1,11 +1,10 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-> 更新时间：2026-12-24 05:05
+> 更新时间：2026-12-24 05:38
 
 ## 当前阶段
-**E1 闪退已定位并修复（04:56），9.19 在 3T 上可正常启动运行（ZN zygisk 注入 + just_umount 隐藏 + LSPosed 2.2.3 启用全开状态下，进程存活、前台）**。
-根因：**LSPosed 的 lspd 在 Android 9 上把系统属性 `dalvik.vm.dex2oat-flags` 设为 `--inline-max-code-units=0`，比亚迪 9.19 的壳（libDexHelper worker）读到后主动自杀（SIGSEGV 0x88c，sp=lr=0）**。修复：`/data/adb/service.d/fix_dex2oat_flags.sh` 每 5s 删该属性。详见 `docs/03`。
-**下一步：用户在手机上登录 9.19 + 激活蓝牙钥匙（E1 收尾）→ E2 模块 v0.1。**
+**E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13 报「登录上去了」）→ 登录后 launcher Activity 由 `SuperLaunchActivity` 变为 `SeaLaunchActivity`。
+**E2 进行中（05:20–05:35）：模块 v0.1 已建、装、登记、启作用域，但一旦对 9.19 生效就被壳再次以 `0x88c` 拒绝（另一条寄存器签名；空模块也崩 → 是 LSPosed 注入本身被发现）**，详见 `docs/04`。当前已把模块 `enabled=0` 恢复 App 可用。下一步从 docs/04 §5 的候选项里选（换注入实现 / 禁用内联钩子 / ZN 原生路线 / 定位壳检查点 / 提前小米13 验证）。
 
 > **新 APP 叫法**：用户 03:19 定——中文暂时就叫「守候端」（新方案的这个），新英文项目名 `byd-ble-proximity-lsp`，APP 正式名字以后再说，不必过度纠结。
 
@@ -34,14 +33,21 @@
   - 双向验证：可运行配置里 `resetprop -n dalvik.vm.dex2oat-flags --inline-max-code-units=0` → 崩 0x88c；`resetprop -d` → 正常；完整配置（ZN zygisk ON + LSPosed 启用 + just_umount）同样成立。
   - **修复**：`/data/adb/service.d/fix_dex2oat_flags.sh`（0755）每 5 s 检查并 `/sbin/resetprop -d dalvik.vm.dex2oat-flags`；备份 `<TOOLS>/3t_e1_crash/fix_dex2oat_flags.sh`、`<TOOLS>/3t_backup/fix_dex2oat_flags.sh`。重启后验证：lspd 04:56:35 写属性 → 脚本已删 → 9.19 启动正常（pid 4185 存活前台、maps 0 痕迹）。
   - 代价/待观察：删属性使 LSPosed 不能禁止 dex2oat 内联，个别方法可能 hook 不到（E2/E3 实测再看）。
-  - 实验期间临时改过又复原的项：`zygisk_lsposed/disable`、`zygisksu/disable`、`zygisksu/zygisk_disabled`（现为 0=注入开）、`ro.boot.selinux` resetprop、`denylist` 设置 1↔0（**现 denylist=0 Enforce off，表 10 条；zygiskd 配置 2/0/1/1 未变**）、`shamiko_props.sh` 曾改名 `.off`（生效中未变，待改回原名）。曾卸载/重装过 mod 9.16.1 与 9.19（现装 9.19 官方原签，uid 10211，数据全新）。
+  - 实验期间临时改过又复原的项：`zygisk_lsposed/disable`、`zygisksu/disable`、`zygisksu/zygisk_disabled`（现为 0=注入开）、`ro.boot.selinux` resetprop、`denylist` 设置 1↔0（**现 denylist=0 Enforce off，表 10 条；zygiskd 配置 2/0/1/1 未变**）、`shamiko_props.sh` 曾改名 `.off`（已改回原名，生效中）。曾卸载/重装过 mod 9.16.1 与 9.19（现装 9.19 官方原签，uid 10211，数据全新）。
+- **E2 模块与注入被壳检测（2026-12-24 05:18–05:35，详见 `docs/04`）**：
+  - 模块工程：`components/lsp_module/`（`BydProxModule`，legacy Xposed API；`build.sh`：javac+d8+aapt2+zipalign+apksigner；密钥 `<TOOLS>/proxmod_keys/bydprox.p12` alias `bydprox` / pass `***`，不进仓库；产出 `components/lsp_module/build/BydProxModule-v0.1.apk`、`v0.1a`（空模块））。
+  - 启用方法（无 UI）：改 `/data/adb/lspd/config/modules_config.db`：`modules_state(com.byd.proxmod,0,enabled=1,0)` + `scope(com.byd.proxmod, com.byd.aeri.caranywhere, 0)`；重启生效（`lspctl status` → 1 installed, 1 enabled）。禁用=`enabled=0`。
+  - **结果**：模块启用+作用域勾 BYD → 9.19 启动 ~0.5s 崩 `0x88c`（**新寄存器签名**：x1=0xb6a2888d, x3=0xffc303d1fb4b00f9, x4=0x9100005820021fd6, x7=0x1fffff, x13=4, x14=0xc5…；与 dex2oat-flags 那条 x3=0x64 不同）；**空模块 v0.1a（只打一条日志、无 hook 无探测）同样崩、同签名** → 是 LSPosed 注入本身被壳检测，不是模块代码。
+  - 证据：启用后 tombstone 只多两块**匿名可执行 ELF 映射**（`r-x` 0x1da000 ≈1.94MB、`r-x` 0xc6000 ≈0.81MB，带 guard/rw 相邻页）；maps 无 lsposed/zygisk 字样；主线程仍 libDexHelper+0x3e28c memcpy；无 BydProxMod 日志落盘。
+  - 当前：`com.byd.proxmod` 已装（v0.1a），LSPosed 里**已登记但 disabled**（enabled=0，scope 行保留），重启后 9.19 正常（pid 4348，前台 SeaLaunchActivity）。
+  - 登录后启动 Activity 变为 `SeaLaunchActivity`（`SuperLaunchActivity` 不再响应 am start — launcher 解析变化；用 `cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.byd.aeri.caranywhere` 查得）。
 
 ## 假设状态（全部未验证 unverified，详见 docs/01）
 | # | 假设 | 状态 |
 |---|---|---|
 | H1 | 官方 9.19 能装 3T | ✅ 已装并**能正常启动运行**（2026-12-24 04:56，9.19.0 vc590，uid 10211；修好 dex2oat-flags 后 pid 存活、前台）；登录/激活未验（用户手动） |
 | H0 | 3T root/Zygisk/LSPosed/隐藏环境就绪 | ✅ **已完成**（子代理 03:17）：Magisk 30.7 不动 + Zygisk Next 1.5.3 + LSPosed 2.2.3(7982) + ZN 隐藏(just_umount/anonymous/linker)+prop 伪装；DenyList 10 条 BYD 进程；探针验证 0 痕迹。详见 docs/02 与 <TOOLS>/3t_root_env_report.md |
-| H2 | LSPosed 模块可注入原签 9.19 且不被检测 | ✅ 关键障碍已定位并绕过（04:56）：LSPosed 启用 + ZN zygisk 注入 + just_umount 隐藏下 9.19 可正常启动（依赖 `service.d/fix_dex2oat_flags.sh` 删 `dalvik.vm.dex2oat-flags`）。**模块本身（E2 注入/能否 hook）未验证** |
+| H2 | LSPosed 模块可注入原签 9.19 且不被检测 | ⚠️ **部分**：LSPosed 启用 + ZN 注入下 9.19 可启动（依赖 service.d 删 dex2oat-flags 属性）；但**只要有模块对 BYD 生效（LSPosed 注入进进程），壳立即 0x88c 自杀**（空模块也崩；tombstone 见两块匿名可执行 ELF）。未过关 → 见 docs/04 §5 |
 | H3 | 官方进程内可调 BLE 能力（连接/RSSI/9001/9002）且不依赖蓝牙无感开关 | 未验证 |
 | H4 | 独立守候端 ↔ 模块通信 + 官方进程被杀后自愈 | 未验证 |
 | H5 | guard_v3 判定逻辑移植 | 未验证（前身源码可读） |
@@ -51,5 +57,5 @@
 1. ~~新建远程仓库并 push~~ ✅ 已完成（远程空仓由用户网页创建，`git push -u origin main` 成功 → HEAD `7d20362`）。
 2. ~~回填 3T root/LSP/隐藏环境报告 → docs/02~~ ✅ 已回填（03:22）。
 3. ~~备份旧线改造包 APK；卸旧 mod 包 → 装官方原签 9.19~~ ✅ 03:50；~~排查启动闪退~~ ✅ 04:56 根因= LSPosed 设 `dalvik.vm.dex2oat-flags`，已加 `service.d/fix_dex2oat_flags.sh` 修复（docs/03）。**待做：用户在手机上打开 9.19 → 登录 → 蓝牙钥匙激活**（E1 收尾）。
-4. E2：LSPosed 模块 v0.1 注入官方 9.19：确认注入、打印 hooks，验证是否可反射调用官方 `BtKeyService` 相关 BLE 能力（E3）。
+4. E2/E3：~~建模块 v0.1 / 启用 / 注入~~ → 注入即被壳检测（docs/04）。**下一步候选**：① 换注入实现（Vector 2.2 / LSPosed 1.9.2）；② LSPosed「为列表中的应用禁用内联钩子」试一下；③ ZN 原生模块路线（ZN 注入未被壳拦）；④ 反 libDexHelper 找检查点；⑤ 提前上小米 13（Vector）验。
 5. 逐步验证 H3 → 决定架构：模块当"桥接代理"（通信复用旧线广播 / 或 Binder），守候端逻辑可移植 guard_v3 FSM。
