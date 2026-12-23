@@ -1,10 +1,11 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-> 更新时间：2026-12-24 05:38
+> 更新时间：2026-12-24 05:42
 
 ## 当前阶段
-**E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13 报「登录上去了」）→ 登录后 launcher Activity 由 `SuperLaunchActivity` 变为 `SeaLaunchActivity`。
-**E2 进行中（05:20–05:35）：模块 v0.1 已建、装、登记、启作用域，但一旦对 9.19 生效就被壳再次以 `0x88c` 拒绝（另一条寄存器签名；空模块也崩 → 是 LSPosed 注入本身被发现）**，详见 `docs/04`。当前已把模块 `enabled=0` 恢复 App 可用。下一步从 docs/04 §5 的候选项里选（换注入实现 / 禁用内联钩子 / ZN 原生路线 / 定位壳检查点 / 提前小米13 验证）。
+**E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。
+**E2 受阻（05:42）**：模块 v0.1 已建/装/可启用，但只要 BYD 进程被 LSPosed/Vector 框架注入 → 壳立刻 `0x88c` 自杀（另一条寄存器签名；空模块也崩；**官方 LSPosed 2.2.3 与 Vector 2.2 一样**；ZN memory-type 匿名/默认一样）。**ZN 本层注入（无模块作用域）时 9.19 正常**。详见 `docs/04`、`docs/05`。
+**设备现状**：Vector 2.2 (3080) 运行中、Enabled Modules 0（`zygisk_lsposed` 保留 disable）；ZN 注入开、memory_type=anonymous；fix_dex2oat_flags 脚本照常；9.19 正常。下一步见 docs/05 §5（优先：小米13 上验 `BydProxModule-v0.1a.apk` 作用域勾 BYD 是否崩）。
 
 > **新 APP 叫法**：用户 03:19 定——中文暂时就叫「守候端」（新方案的这个），新英文项目名 `byd-ble-proximity-lsp`，APP 正式名字以后再说，不必过度纠结。
 
@@ -41,6 +42,10 @@
   - 证据：启用后 tombstone 只多两块**匿名可执行 ELF 映射**（`r-x` 0x1da000 ≈1.94MB、`r-x` 0xc6000 ≈0.81MB，带 guard/rw 相邻页）；maps 无 lsposed/zygisk 字样；主线程仍 libDexHelper+0x3e28c memcpy；无 BydProxMod 日志落盘。
   - 当前：`com.byd.proxmod` 已装（v0.1a），LSPosed 里**已登记但 disabled**（enabled=0，scope 行保留），重启后 9.19 正常（pid 4348，前台 SeaLaunchActivity）。
   - 登录后启动 Activity 变为 `SeaLaunchActivity`（`SuperLaunchActivity` 不再响应 am start — launcher 解析变化；用 `cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.byd.aeri.caranywhere` 查得）。
+- **E2 续：Vector 2.2 / memory-type 对照（05:36–05:42，详见 `docs/05`）**：
+  - 换 Vector 2.2 (3080, `zygisk_vector`，自带 cli：`/data/adb/modules/zygisk_vector/cli status|modules ls/enable/disable|scope ls/add|log|db`，配置库仍是 `/data/adb/lspd/config/modules_config.db`)：`cli modules enable com.byd.proxmod` 后，注入的子进程（`:tools`/`:pushservice`）与重新 fork 的主进程全部 `0x88c` 崩（日志 `BydProxMod: E2 injected proc=com.byd.aeri.caranywhere pid=8403 main=true`）；一次没崩的主进程是启用前预载的 embryo（未注入）→ **崩 ⇔ 进程被注入**；官方 LSPosed 2.2.3 与 Vector 2.2 结果相同。
+  - ZN `memory-type default`：注入物变成带路径映射（`/data/adb/modules/zygisk_vector/zygisk/arm64-v8a.so` r-x 0x128000、`/data/adb/modules/zygisksu/lib64/libzygisk.so` r-x 0xc6000），照样崩 → 壳不只看「匿名可执行段」；也说明匿名模式下 0x1da000 段=框架 lib、0xc6000 段=ZN libzygisk.so。
+  - 结论：与 Magisk 版本无关（进程内检测）；「隐藏不够彻底」解释不了（名字藏没了一样死）；ZN 本层注入 + 无模块作用域时 9.19 正常（04:56–05:14、05:41 复验）。剩 Android 9 vs 17 实现差异 / 小米13 是否从未给 BYD 勾过作用域 两种可能待验。
 
 ## 假设状态（全部未验证 unverified，详见 docs/01）
 | # | 假设 | 状态 |
