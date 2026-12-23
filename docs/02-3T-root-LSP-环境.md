@@ -40,7 +40,15 @@
 5. 两个已知参考：如果 LSPosed 2.2.3 在本机遇到问题时回退 Vector v2.2；另有 11-29 一次 BYD 包原生 SIGSEGV 记录原因未明（若换原签 9.19 也出现，先区分是 SecNeo 检测还是其他）。
 
 ## 追加（2026-12-24 03:30，复核时发现的可选检测面 / 待新会话评估）
-- 当前 3T 实测：`getenforce` = **Permissive**（SELinux 宽容），`ro.boot.verifiedbootstate=green`、`ro.boot.flash.locked=1`（已由 prop 脚本伪装），`adb_enabled=1`、`development_settings_enabled=1`。若原签 9.19 启动崩/检测失败，这些是可能的检测点：SELinux Permissive（改回 Enforcing 需评估是否影响 ZN 及其他工具）、ADB/开发者选项（调机时需要开，测完可关）、应用列表（`mvgj.uuz` 随机名 Magisk App，可用 HMA 隐藏，本地有 HMA-OSS 包）。
+- 当前 3T 实测：`getenforce` = **Permissive**（SELinux 宽容），`ro.boot.verifiedbootstate=green`、`ro.boot.flash.locked=1`（已由 prop 脚本伪装），`adb_enabled=1`、`development_settings_enabled=1`。若原签 9.19 启动崩/检测失败，这些是可能的检测点：SELinux Permissive（**更正：不要强改 Enforcing，会弄坏系统，见下文 03:40 更正**；检测改由模块 hook 处理）、ADB/开发者选项（调机时需要开，测完可关）、应用列表（`mvgj.uuz` 随机名 Magisk App，可用 HMA 隐藏，本地有 HMA-OSS 包）。
 - 当前 Magisk 模块实际清单（只读核对 03:28）：`/data/adb/modules/` 下 `zygisksu` = Zygisk Next 1.5.3（启用，module.prop description 显示 `[✅zygote, ✅zygote_secondary, Root: ✅Magisk (30700), ...]`）、`zygisk_lsposed` = LSPosed 2.2.3 (7982)（启用）、`zygisk_shamiko` = Shamiko 1.2.5（带 `disable`=已停用）、`zn_magisk_compat`（ZN 残留清理项，disable+remove）。`magisk --sqlite`：zygisk=0、denylist=0；DenyList 表 10 条（9.16.1 的 10 个进程）。
 - LSPosed 管理器打开方式（无桌面图标）：`su -c 'sh /data/adb/modules/zygisk_lsposed/action.sh'`；CLI：`su -c 'sh /data/adb/modules/zygisk_lsposed/lspctl status'`（当前显示 Modules: 0 installed）。
 - Shamiko 复核：最新公开版就是 v1.2.5 (414)（2025-06-18 后未更新）；3T 实测在 Magisk 30.7 + 内置 Zygisk 下启用后模块描述变 `[❌ Unsupported environment]`、隐藏不生效；且 Zygisk Next 自 v1.3 起已内置 Shamiko 的大部分隐藏功能（官方也说不要同时用 Shamiko）；Shamiko 未整合的 prop 隐藏已用其 service.sh 提取为 `/data/adb/service.d/shamiko_props.sh` 补上。
+
+## 更正（2026-12-24 03:40）：SELinux 不要强制 Enforcing！保持原厂 Permissive
+- 调查结论：`/proc/cmdline` 含 `androidboot.selinux=permissive`（还有 `androidboot.selinux=disabled`），这是 **一加 3T 官方 OOS 9 的 boot 命令行自带的**（一加社区贴的官方 cmdline、LineageOS issue 849 等均有 3T 升级 9.0.2/9.0.3 后 SELinux 变 permissive 的记录），**不是本项目测试改的**。
+- **实测强制 Enforcing 会弄坏系统（重要，勿再尝试）**：运行时 `setenforce 1` 后 logcat 出现 `seapp_context_lookup: No match for app with uid 1000 ... com.davidking.mipop / com.oneplus.aod` → `zygote64: JNI FatalError ... selinux_android_setcontext(...) failed`，这些应用进程直接崩、起不来。说明这台 OOS 9 的 sepolicy (`seapp_contexts`) 本身不完整（原厂才用 permissive）。开机脚本方式（service.d 里 setenforce 1）同样会让 zygote 崩，并被系统恢复成 Permissive。
+- 已处理：`setenforce 0` 回 Permissive，删除 `/data/adb/service.d/selinux_enforce.sh` 与 `/data/adb/selinux_enforce_log`；设备已恢复（zygote64 正常、设置生效）。
+- **给新会话的处理建议**：别动 SELinux 模式。若官方原签 9.19 检测 permissive，用 LSPosed 模块在目标进程内 hook `android.os.SELinux.isSELinuxEnforced()` 返回 `true`（以及需要时 hook 读取 `/sys/fs/selinux/enforce` 的路径），而不是改系统。
+- 本次同时恢复的测试残留设置（原值→新值，已跨重启验证）：`screen_off_timeout` 1800000 → **60000**（30 分钟→1 分钟）；`accelerometer_rotation` 0 → **1**（自动旋转开）、`user_rotation` 0。
+- 未改：`adb_enabled=1`、`development_settings_enabled=1`（开发者选项/USB 调试，远程 adb 调机必需；要完全还原需手动关，关后 adb 会断）。其余动画缩放 1.0、`stay_on_while_plugged_in=0`、`show_touches/pointer_location` 未开、`always_finish_activities/background_process_limit` 未设，均为默认；`dumpsys deviceidle whitelist` 仅系统 + 5 个厂商/用户类条目（微信、录音机等，非本轮测试改的）；`pm list packages -d` 的禁用预装（gms/gsf/qihoo 等）是之前就有的精简，未动。
