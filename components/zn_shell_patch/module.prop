@@ -1,0 +1,6 @@
+id=byd_shell_patch
+name=BYD Shell Patch
+version=v0.1
+versionCode=1
+author=proximity-lsp
+description=Patch libDexHelper kill primitive in com.byd.aeri.caranywhere (experiment)
