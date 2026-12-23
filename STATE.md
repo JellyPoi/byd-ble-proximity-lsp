@@ -5,7 +5,8 @@
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。
 **E2 受阻（05:42）**：模块 v0.1 已建/装/可启用，但只要 BYD 进程被 LSPosed/Vector 框架注入 → 壳立刻 `0x88c` 自杀（另一条寄存器签名；空模块也崩；**官方 LSPosed 2.2.3 与 Vector 2.2 一样**；ZN memory-type 匿名/默认一样）。**ZN 本层注入（无模块作用域）时 9.19 正常**。详见 `docs/04`、`docs/05`。
-**设备现状**：Vector 2.2 (3080) 运行中、Enabled Modules 0（`zygisk_lsposed` 保留 disable）；ZN 注入开、memory_type=anonymous；fix_dex2oat_flags 脚本照常；9.19 正常。下一步见 docs/05 §5（优先：小米13 上验 `BydProxModule-v0.1a.apk` 作用域勾 BYD 是否崩）。
+**设备现状**：Vector 2.2 (3080) 运行中、Enabled Modules 0（模块 disabled，scope 行在）；ZN 注入开、memory_type=anonymous；fix_dex2oat_flags 脚本照常；9.19 正常。下一步见 docs/05 §5（优先：小米13 上验 `BydProxModule-v0.1a.apk` 作用域勾 BYD 是否崩）。
+**05:47 追加（docs/06）**：旧 LSPosed 1.9.2 也试了 → 一样崩（三代框架全崩 → 非版本问题）。子代理独立分析 + 本地复核：`libDexHelper.so` 含 `android::art::ArtMethod::isHooked` / `g_sdkVer_forhook` / `wrapHook` 等符号 → 壳有 SDK 门控的 ART hook 检测（Android 9 上才触发，解释"只有 3T 崩"）。**建议主线迁小米 13（Android 17 + Vector）；3T 若必须做只能走 ZN 原生模块绕过 isHooked（高成本）。**
 
 > **新 APP 叫法**：用户 03:19 定——中文暂时就叫「守候端」（新方案的这个），新英文项目名 `byd-ble-proximity-lsp`，APP 正式名字以后再说，不必过度纠结。
 
