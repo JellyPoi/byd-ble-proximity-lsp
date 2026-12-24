@@ -126,3 +126,26 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 - **PendingIntent 扫描由「守候端 App」自己注册**（它自己的 manifest receiver）；系统收到广播后拉起的是**守候端 App**，不是模块。它不能把 LSPosed 模块叫醒。
 - 流程：`PendingIntent 扫描唤醒守候端 → 守候端判接近 → root am start 官方 App → 系统起官方进程时 LSPosed 注入模块 → 连接/鉴权/读 RSSI/发 9001 → 用完 force-stop 官方 App（模块随进程消失）`。
 - 所以「模块零常驻」与「PendingIntent 能唤醒」不冲突：被唤醒的是守候端自身。
+
+## 13. 03:08 H3 全链路跑通（亮屏 + CMD connect 触发）
+
+前置发现（03:04–03:06）：
+- 03:04 `dumpsys power` → `mWakefulness=Dozing`（息屏锁屏）；`dumpsys bluetooth_manager` GATT Scanner Map：BYD 的扫描 `Suspended Time: 10048 ms / Active Time: 6 ms / 0 results`（`12-25 02:57:30 - 10054ms 0 results (1) CB Regular Scan`，config `ScanMode=LOW_LATENCY, callbackType=ALL_MATCHES`）→ **息屏把扫描挂起了**（同时 02:58 后 BYD 主进程 16774 已死）。与旧线 `2026-11-29-session-log.md`「屏幕 Dozing 时扫描 0 条结果，唤醒即恢复；熄屏同时冻住 WiFi 与 BLE 扫描」一致。
+- 03:06 唤醒解锁（`input keyevent KEYCODE_WAKEUP` + 上滑 + `wm dismiss-keyguard`）→ 屏幕 Awake；`am start` 冷启动 BYD（新 pid 20546）→ 冷启动后 App 自己**没有**发 requestConnect；用模块 `CMD connect`（`am broadcast -a com.byd.proxmod.CMD --es cmd connect`）触发。
+- 03:07~ 扫到车：`SR addr=<CAR_MAC> rssi=-86 name=BYD BLE3 rec[62]=02010611069ecadc240ee5a9e04f54554120445942…07ff<CAR_MAC_HEX>…`（**车广播的 manufacturer data 里带 MAC `<CAR_MAC_HEX>`**）→ `prepareConnect(-86)` → `doConnectOneDevice` → `onChannelReady` → 帧 `TYPE_NEW_BT_KEY_RANDOM_EXCHANGE`(20B)→`onResponseSuccess`(16B) → 帧 `TYPE_NEW_BT_KEY_AUTH`(20B)→`onResponseSuccess`(16B) → `onBtKeyConnectStateChanged(5)` → `onRecvActionAuthSuccess`。
+- **AUTO_EXP 自动执行**：
+  - `EXP start (auth-success)` → `EXP t0 conn=true ready=true success=true rssiMon=false state=NORMAL avg=0.0 n=0 thr=-65/-60`
+  - `H3 rssi.startMonitoring called` → `rssi.startMonitoring` → `startRssiThread` → 每 ~1 s `readRssiPublic()` → `onRssiRead(-92/-88/...)` 20 个样本
+  - `EXP t20000 conn=true ready=true success=true rssiMon=true state=OVER_THRESHOLD avg=-88.74 n=20 thr=-65/-60`
+  - `H3 sendCmd onSendBtKeyCmd(9001)` → `W BtSvc.onSendBtKeyCmd(9001)` → `Frame.sendFrameData(TYPE_CTRL_CMD, bytes[20]=…)` → `BleMgr.send(...)` → `Frame.onResponseSuccess(...)` → `ChanMgr.onBtKeyConnectStateChanged(6)`（= onSendResponseSuccess）→ 后续多帧 `3d…` 响应
+  - `EXP t+28000 … avg=-85.89 n=27` → `EXP done`
+  - 03:08:33 `CMD status conn=true ready=true success=true rssiMon=true state=OVER_THRESHOLD avg=-87.01 n=52`；`dumpsys bluetooth_manager` GATT Client Map entries=1（连接处于活跃）。
+- 结论：**H3 打通**——模块在官方进程内可以 连接（偶需 -86 dBm 级信号）→ 鉴权 → `rssi.c` 周期采样 → `onSendBtKeyCmd(9001)` 发出并收到成功响应。车端实际是否解锁待用户确认（9001 响应成功）。
+- 附带事实：车连接态下官方（及我们）停扫；`dumpsys` 可看 GATT Client Map entries=1 判断是否连接态。息屏 → 扫描 Suspended（AOSP 行为，A15 实测）。
+
+## 14. 待复核（用户 03:04 要求）
+
+- 旧线「pending 扫描 0 样本（原因未定）」需要自己重测/复核（怀疑受「息屏挂起 + receiver 依赖内存单例」混合影响）；不能直接采纳旧结论。
+- 旧线「连接态车机停广播」已被本机日志与旧线文档双向印证（02:49 连接前能扫到；连上后扫不到是预期）。
+- 屏幕/锁屏状态对扫描的影响（AOSP/LineageOS 15 实测 Dozing→Suspended；氢 OS 差异待对比）。
+- 前端界面：需要（阈值/开关/日志查看）；方案：**守候端 App 自带进程 + 设置/日志界面**；LSPosed 模块保持无独立进程（注入件），PendingIntent 唤醒的是守候端本身。
