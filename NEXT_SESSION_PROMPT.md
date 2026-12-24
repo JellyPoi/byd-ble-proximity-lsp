@@ -19,7 +19,7 @@
 - 测试机：一加 3T（adb 序列号 <ADB_SERIAL>，Android 9 / API 28 / arm64-v8a / Magisk root）先行；3T 上会把旧 mod 改造包换成官方原签 9.19（minSdk 24，可装）；小米 13（Android 17 / KernelSU）只在最后阶段验证，现在不碰。不要碰其他 adb 设备（如 <OTHER_ADB_DEVICE>）。
 
 ## 硬约束/环境
-- 设备只动 3T：adb 用 <TOOLS>/android-sdk/platform-tools/adb.exe，命令一律 -s <ADB_SERIAL>；G Bash 首行 . <HOME>/.workbuddy/bash-pathfix.sh 2>/dev/null；adb push/pull 要 MSYS_NO_PATHCONV=1 且本地路写 <盘>:/...；终端工具标准输出不回显时写文件再读；不要用 monkey 拉守候端，用 am start-foreground-service / root am；不改系统设置/配置/数据库，不做电池优化测试，不把官方车控 App 拉到前台，阈值（前身 -70/-78）由用户自调，不靠改阈值掩盖逻辑问题。
+- 设备只动 3T：adb 用 <TOOLS>/android-sdk/platform-tools/adb.exe，命令一律 -s <ADB_SERIAL>；G Bash 首行 . <HOME>/.workbuddy/bash-pathfix.sh 2>/dev/null；adb push/pull 要 MSYS_NO_PATHCONV=1 且本地路写 <盘>:/...；终端工具标准输出不回显时写文件再读；不要用 monkey 拉守候端，用 am start-foreground-service / root am；不改系统设置/配置/数据库，不做电池优化测试，不把官方车控 App 拉到前台，阈值以 guard_v3 `Thresholds.java` 为准：锚点 UNLOCK_FIRE=-75 / LOCK_FIRE=-85（派生 UNLOCK_PREP=-85、UNLOCK_DROP=-92、LOCK_PREP=-78、PULL_ABS=-92），用户可调锚点，不靠改阈值掩盖逻辑问题。
 - 改代码前先备份 .bak（本项目无 git 或 git 必先 commit）；进度写 STATE.md + memory 日报；对用户说人话、先结论后理由、按「预期应该→实际是什么→是否符合预期」给证据（代码行/trace/截图）；文档自称用「本项目/本人」不说「我们」不称自己「作者」。
 - GitHub 操作走标准 git 通道（git push 走 GCM，可能弹窗让用户点一次；不要用脚本从凭据助手取 token 调 API，会被本机安全防护拦截）；新仓 https://github.com/JellyPoi/byd-ble-proximity-lsp 的远程仓库由用户在网页新建（若还没建，先做本地）。
 

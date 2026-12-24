@@ -1,11 +1,15 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-25 00:32 收尾，详见 docs/12 汇总）
-- 3T = **LineageOS 22.2-20261130（Android 15 / API 35）**；Magisk 30.7 + ZN 1.5.3 + LSPosed 2.2.3 + **ezme-nodebug 模块**（现成的 Hide UserDebug/Test-Keys，解决「非安全环境」弹窗）；BYD 9.19.0 **已登录**（海豹06 DM-i）。
-- **E2/E3 已通过**（docs/10）：BydProxMod 注入成功；9 个 BLE 类方法 dump（BtKeyService 271 / BydBleChannelManager 53 / BtKeyUtils 76 / BtKeyBleManger 39 / rssi.c 45 / channel.a 30 …）。
-- **BydProxMod v0.3 已装并在跑**：只读 watch hooks（rssi.c 17、BtKeyService 17/18、ChanMgr 8、BleMgr 6；`triggerBtConnect` 报 miss 待查）。日志行 `BydProxMod: W <label>.<m>(args) -> ret`。已抓到 `explicitConnectWithUpdateUI → callbackScanConnect(false) → androidStopBleScan`、`androidStartBleScan -> true`、`onBtKeyConnectStateChanged(2)/(1,800,-1)`、`broadcastBtKeyScanFail(10)` 等；**还没见 rssi.* / send / readRssiPublic 日志**（多半要蓝牙真连上）。
-- 「非安全环境」弹窗 = 梆梆 bouncy SDK 的 root 检测（`string/bouncy_root_close`），触发点是 **userdebug/test-keys 构建属性**；最终用现成模块 `ezme-nodebug` 解决（docs/11 §7）；自写属性脚本已从设备撤下（仓库 `components/env_spoof` 留档）。小米 13 三模块（Play Integrity Fork / RClone / TEESimulator）与本问题无关。
-- 下一步（docs/12 §6）：看 watch 日志 → 车边实测等 rssi.* 出现 → 补全 BtKeyService 方法清单 → E4（IPC+自愈）→ E5（FSM 移植）→ E6（真车）→ E7（小米13）。
+## ★ 当前状态（2026-12-25 03:28 更新，详见 docs/13 §13–15）
+
+- 3T = **LineageOS 22.2-20261130（Android 15 / API 35）**；Magisk 30.7 + ZN 1.5.3 + LSPosed 2.2.3 + **ezme-nodebug**；BYD 9.19.0 已登录（海豹06 DM-i）；SELinux Enforcing。**无线 adb**：`<PHONE_IP>:<PORT>`（端口会变，用 `adb mdns services` 查 `_adb-tls-connect._tcp`）。
+- **H3 已跑通并验证（03:08 首通 / 03:26 快路径）**：模块在官方进程内 `requestConnect(newImExplicitConnect)` → 扫到车（-86 dBm，名 `BYD BLE3`，广播 mfr data 含 MAC `<CAR_MAC_HEX>`）→ GATT connect → `RANDOM_EXCHANGE`/`AUTH` 两帧鉴权 → `onRecvActionAuthSuccess` → `rssi.c.startMonitoring()` 20 个样本（avg -88.7）→ `onSendBtKeyCmd(9001)` → 回包 `24e5050100…`（`parseCtrlCmdResult==1`）→ `onBtKeyConnectStateChanged(6)`；车况回调 `lock{LF=1,RF=1,LR=1,RR=1,Rear=2}`（1=UNLOCK 2=LOCKED）→ **四门已解锁**。快路径（auth 成功 → **331 ms** 发 9001）同样成功。
+- **BydProxMod v0.6** 已装：watch（rssi 17 / BtSvc 25 / ChanMgr 9 / BleMgr 6 / Frame 3 / `BtKeyService$g.onScanResult`）+ CMD 广播 `com.byd.proxmod.CMD`（`status / connect / disconnect / lockstate / rssi_start / rssi_stop / rssi_read / send(id) / exp / exp_fast`）；**AUTO_EXP 自 v0.6 默认关**（实验仅 CMD 触发）。
+- **坑（重要）**：① **息屏(Doze) 会挂起扫描**（`dumpsys bluetooth_manager`：Suspended 10048 ms / Active 6 ms / 0 results；亮屏即恢复）；② **连接态车停广播**（GATT Client Map entries=1；扫不到≠远）；③ 开机 40 s 内开 BYD → ezme-nodebug `sleep 30` 未生效 → bouncy「不安全环境」；④ 官方冷启动不一定自动 connect，可用模块 `CMD connect` 强制；⑤ 解锁后 20–30 s 不拉门会自动上锁（≠ 我们发 9002）。
+- **阈值以 guard_v3 `Thresholds.java` 为准**（docs/01、docs/12、NEXT_SESSION_PROMPT 已统一）：锚点 `UNLOCK_FIRE=-75` / `LOCK_FIRE=-85`；派生 `UNLOCK_PREP=-85`、`UNLOCK_DROP=-92`、`LOCK_PREP=-78`、`PULL_ABS=-92`。
+- 下一步：① 多档 RSSI 连接成功率（已有：-99~-105 → 4/4 失败；-86~-92 → 成功 ×2 且连接态 725 样本 / ~12 min 未断）；② 息屏 Doze 下 PendingIntent 扫描 10 min 实验（判据先写，见 docs/13 §15）；③ 守候端 App（UI + FSM + IPC）；④ 产品化前把 AUTO_EXP/裸广播 CMD 换成守候端接管 + 签名权限 IPC。
+
+**12-25 03:28 追加（docs/13 §13–15）**：H3 跑通（03:08：扫到 -86 → connect → auth → rssi 20 样本 → 9001 → result=1 → 车况 lock 四门=1 解锁）；v0.6 加 `lockstate/disconnect/exp_fast`、AUTO_EXP 关；9001 回包 `24e5050100c68c5319dfa66c32f8bfd8` → `onBtKeyConnectStateChanged(6)`（成功分支）；快路径 331 ms 成功；离线样本 -58 属离群（guard_v3 用 3 样本中值兜底，新 FSM 要显式离群门）；阈值统一按 guard_v3 代码。
 
 **12-25 02:05 追加（docs/13，H3 实验模块 v0.4）**：
 - 读 9.19 反编译源码：`rssi.c` 阈值默认 -65/+5(→-60)、EMA 0.8/0.2、1 s 采样、3 s 超时重发、10 次失败停；`startMonitoring` 需 BLE 已连。`BtKeyService` 里 `onSendBtKeyCmd(int)`（9001 解锁/9002 闭锁）→ `FrameSendRecvWrapper.sendFrameData(TYPE_CTRL_CMD, …)`；`requestConnect(b.newImExplicitConnect())` 可用；`triggerBtConnect` 在 `BydBleChannelManager`（v0.3 的 miss 解释）；扫描失败码 10 = scan timeout。
@@ -15,7 +19,7 @@
 
 **12-25 02:18 事故记录（docs/13 §7）**：02:03 重启后 **2 秒就 am start BYD**（boot 02:03:18，Start proc 3763 @02:03:20.551）→ ezme-nodebug 的 `sleep 30` 还没跑，属性仍 userdebug/test-keys → bouncy 再弹「不安全环境」→ 用户关掉App → 02:06 重开显示「登录失效，请重新登录」（需用户手动重新登录）。**规则：开机后 ≥40 s 或确认 ro.build.type=user 再开 BYD**（ezme 有此窗口）。非隐藏失效、非模块改动引起。
 
-> 更新时间：2026-12-25 02:18
+> 更新时间：2026-12-25 03:28
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。

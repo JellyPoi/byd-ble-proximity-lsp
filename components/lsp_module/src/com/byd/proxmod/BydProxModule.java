@@ -44,10 +44,13 @@ public class BydProxModule implements IXposedHookLoadPackage {
 
     // ---- v0.4 command / experiment ----
     private static final String ACTION_CMD = "com.byd.proxmod.CMD";
-    private static final boolean AUTO_EXP = true;      // H3 experiment once after auth success
+    private static final boolean AUTO_EXP = false;     // v0.6: OFF by default; experiments only on CMD (exp / exp_fast)
     private static final int EXP_RSSI_MS = 20000;
     private static final int EXP_CMD = 9001;           // 9001 = unlock four doors (BtKeyUtils.BT_CTRL_ITEM_UNLOCK_FOUR_DOORS)
     private static volatile boolean expDone = false;
+    private static volatile boolean expFastNext = false;   // set by CMD exp_fast: after next auth success send 9001 within ~0.3 s
+    private static volatile boolean expSlowNext = false;   // set by CMD exp: after next auth success run 20s RSSI then 9001
+    private static Object sCarCondProxy = null;            // strong ref: weak-list in BtKeyService would drop it otherwise
     private static volatile ClassLoader sCl = null;
 
     private static void log(String s) {
@@ -343,7 +346,14 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam p) {
                         try {
                             log("W BtSvc.onRecvActionAuthSuccess");
-                            if (AUTO_EXP) runExperiment(cl, "auth-success");
+                            long authAt = android.os.SystemClock.elapsedRealtime();
+                            if (expFastNext) {
+                                expFastNext = false;
+                                runFastExperiment(cl, authAt);
+                            } else if (expSlowNext || AUTO_EXP) {
+                                expSlowNext = false;
+                                runExperiment(cl, "auth-success");
+                            }
                         } catch (Throwable t) {
                             logE("auth success hook", t);
                         }
@@ -490,6 +500,107 @@ public class BydProxModule implements IXposedHookLoadPackage {
         }, "proxmod-exp").start();
     }
 
+    private void runFastExperiment(final ClassLoader cl, final long authAt) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    log("EXP_FAST start");
+                    logStatus(cl, "EXP_FAST t0");
+                    Thread.sleep(300);
+                    sendBtKeyCmd(cl, 9001);
+                    log("EXP_FAST sent 9001 dt=" + (android.os.SystemClock.elapsedRealtime() - authAt) + "ms");
+                    Thread.sleep(3000);
+                    logStatus(cl, "EXP_FAST t+3s");
+                    readLockState(cl, "EXP_FAST lock");
+                    Thread.sleep(5000);
+                    logStatus(cl, "EXP_FAST t+8s");
+                    readLockState(cl, "EXP_FAST lock2");
+                    log("EXP_FAST done");
+                } catch (Throwable t) {
+                    logE("EXP_FAST", t);
+                }
+            }
+        }, "proxmod-expfast").start();
+    }
+
+    private static String gv(Object o, String name) {
+        try {
+            Object v = o.getClass().getMethod(name).invoke(o);
+            return String.valueOf(v);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String describeCarCondition(Object cc) {
+        StringBuilder sb = new StringBuilder("lock{LF=").append(gv(cc, "getDoorLockLeftFront"))
+                .append(",RF=").append(gv(cc, "getDoorLockRightFront"))
+                .append(",LR=").append(gv(cc, "getDoorLockLeftRear"))
+                .append(",RR=").append(gv(cc, "getDoorLockRightRear"))
+                .append(",Rear=").append(gv(cc, "getDoorLockRearDoor"))
+                .append("} door{LF=").append(gv(cc, "getDoorLeftFront"))
+                .append(",RF=").append(gv(cc, "getDoorRightFront"))
+                .append(",LR=").append(gv(cc, "getDoorLeftRear"))
+                .append(",RR=").append(gv(cc, "getDoorRightRear"))
+                .append(",Rear=").append(gv(cc, "getDoorRearDoor"))
+                .append("} carStatus=").append(gv(cc, "getCarStatus"))
+                .append(" powerGear=").append(gv(cc, "getPowerGear"))
+                .append(" readyLight=").append(gv(cc, "getReadyLight"));
+        return sb.toString();
+    }
+
+    private void readLockState(ClassLoader cl, final String tag) {
+        try {
+            final Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Object svc = svcCls.getMethod("getInstance").invoke(null);
+            if (svc == null) { log(tag + " svc=null"); return; }
+            Object cc = null;
+            try {
+                java.lang.reflect.Field f = svcCls.getDeclaredField("mCarConditionStatus");
+                f.setAccessible(true);
+                cc = f.get(svc);
+            } catch (Throwable t) {
+                logE(tag + " field", t);
+            }
+            log(tag + " cached=" + (cc == null ? "null" : describeCarCondition(cc)));
+            if (sCarCondProxy == null) {
+                Class<?> itf = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService$OnCarConditionStatusListener", false, cl);
+                sCarCondProxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[]{itf},
+                        new java.lang.reflect.InvocationHandler() {
+                            @Override
+                            public Object invoke(Object proxy, Method method, Object[] args) {
+                                try {
+                                    if (args != null && args.length > 0 && args[0] != null) {
+                                        log("LOCKSTATE cb " + describeCarCondition(args[0]));
+                                    } else {
+                                        log("LOCKSTATE cb " + method.getName());
+                                    }
+                                } catch (Throwable t) { }
+                                return null;
+                            }
+                        });
+                svcCls.getMethod("addOnCarConditionStatusListener", itf).invoke(svc, sCarCondProxy);
+                log(tag + " listener added");
+            }
+        } catch (Throwable t) {
+            logE(tag, t);
+        }
+    }
+
+    private void disconnectNow(ClassLoader cl) {
+        try {
+            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Object svc = svcCls.getMethod("getInstance").invoke(null);
+            Method m = svcCls.getDeclaredMethod("disconnectCurrentLink");
+            m.setAccessible(true);
+            m.invoke(svc);
+            log("H3 disconnectCurrentLink invoked");
+        } catch (Throwable t) {
+            logE("disconnectNow", t);
+        }
+    }
+
     private void handleCmd(String cmd, Intent intent, ClassLoader cl) {
         try {
             if ("status".equals(cmd)) { logStatus(cl, "CMD status"); return; }
@@ -498,7 +609,10 @@ public class BydProxModule implements IXposedHookLoadPackage {
             if ("rssi_stop".equals(cmd)) { stopRssiMonitor(cl); return; }
             if ("rssi_read".equals(cmd)) { singleRssiRead(cl); return; }
             if ("send".equals(cmd)) { sendBtKeyCmd(cl, intent.getIntExtra("id", 9001)); return; }
-            if ("exp".equals(cmd)) { runExperiment(cl, "CMD exp"); return; }
+            if ("exp".equals(cmd)) { expSlowNext = true; log("EXP armed (slow): next auth success -> 20s RSSI -> 9001"); return; }
+            if ("exp_fast".equals(cmd)) { expFastNext = true; log("EXP armed (fast): next auth success -> 9001 in ~0.3s"); return; }
+            if ("lockstate".equals(cmd)) { readLockState(cl, "CMD lockstate"); return; }
+            if ("disconnect".equals(cmd)) { disconnectNow(cl); return; }
             log("CMD unknown: " + cmd);
         } catch (Throwable t) {
             logE("cmd " + cmd, t);

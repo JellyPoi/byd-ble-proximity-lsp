@@ -149,3 +149,39 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 - 旧线「连接态车机停广播」已被本机日志与旧线文档双向印证（02:49 连接前能扫到；连上后扫不到是预期）。
 - 屏幕/锁屏状态对扫描的影响（AOSP/LineageOS 15 实测 Dozing→Suspended；氢 OS 差异待对比）。
 - 前端界面：需要（阈值/开关/日志查看）；方案：**守候端 App 自带进程 + 设置/日志界面**；LSPosed 模块保持无独立进程（注入件），PendingIntent 唤醒的是守候端本身。
+
+## 15. 03:26–03:28 验证闭环：9001 解码 / 锁态 / 快路径 / 离群 / 多档数据 / 待测判据
+
+### 15.1 9001 回包与车锁状态（H3 判定依据）
+- 9001 回包 `24e5050100c68c5319dfa66c32f8bfd8`（16B）。App 代码：`FrameSendRecvWrapper` CTRL 分支 → `BtJniUtils.parseCtrlCmdResult(bArr)`；`BtKeyService.lambda$onActionCtrlCmd$12`：**result != 1 → handleCmdFailureResult；== 1 → handleCmdSuccessResult** → `handleCmdSuccessResultOld` 末尾 `onBtKeyConnectStateChanged(6)`。
+- 日志实测：`onResponseSuccess(24e5…)` 紧跟 `ChanMgr.onBtKeyConnectStateChanged(6)`（无 7/失败）→ **result=1，成功**。
+- 独立佐证（车自己上报）：`CMD lockstate` 后回调 `LOCKSTATE cb lock{LF=1,RF=1,LR=1,RR=1,Rear=2} door{LF=1,RF=1,LR=1,RR=1,Rear=1} carStatus=0 powerGear=1 readyLight=0`；`CarDoorLockStatus`：0=INVALID、1=UNLOCK、2=LOCKED → **四门解锁、后备箱仍锁**。→ 车确实解锁（不是只信回包）。解锁后 20–30 s 不拉门会自动回锁，不代表我们发过 9002。
+
+### 15.2 快路径（auth 成功 → 1 s 内发 9001）
+- `CMD exp_fast`（武装）→ `CMD disconnect`（`disconnectCurrentLink()` 反射）→ 官方自动重连（`requestConnect(TRIGGER_SCENE_IMEXPLICIT_CONNECT)`）→ `onBtKeyConnectStateChanged(5)` → `onRecvActionAuthSuccess` → **`EXP_FAST sent 9001 dt=331ms`** → 回包同样 `24e5…` → `onBtKeyConnectStateChanged(6)` → LOCKSTATE 四门=1。**快路径成功**。
+
+### 15.3 离群样本与 guard_v3 的离群处理
+- 实测 20 样本：avg=-88.74，最低 -92，**最高 -58**（单点离群，比均值高 ~30 dB）。
+- guard_v3：`BleWatcher` 用 3 样本环形窗 `rssiWin[3]`（样本入窗限速 500 ms）+ `median()` 三数中值作为判定值 `rssiValue()`；"强信号快速"路径要求 `lastRssi` 与 `median` 同时 ≥ UNLOCK_FIRE+3 且持续 1 s。**没有显式离群门**（单点 -58 会被中值挡掉，但 `lastRssi` 仍被用于 strong 路径，存在被单点拉快的风险）。
+- 新 FSM 需补：显式离群门（如 |sample−median| > 12 dB 丢弃/需连续 2 次确认）+ median-of-3/5。
+- 官方 rssi.c 是 EMA(0.8/0.2)：-58 会把 avg 拉高约 +6 dB → 官方阈值 -65 下可能误判近。
+
+### 15.4 多档位 RSSI 连接成功率（目前数据）
+| 档 | 样本 | 结果 |
+|---|---|---|
+| -99 ~ -105 dBm | 4 次 connect 尝试（02:49） | 0/4 成功（LE 连接建立后 ~1.7 s `HCI_ERR_CONN_FAILED_ESTABLISHMENT`） |
+| -86 ~ -92 dBm | 03:07 连接成功 1 次；03:25 自动重连成功；03:26 disconnect 后重连成功；连接态持续 725 样本 / ~12 min 未断 | 成功 |
+| 结论（暂） | 门槛在 -95 ~ -99 之间；`PULL_ABS=-92` 作为提前拉起阈值仍合理（在能连的 -86 之上留 6 dB 余量） | 需补 -90/-95/-100 档 |
+
+### 15.5 息屏 / Doze 待测判据（先写后测）
+1. PendingIntent 扫描（守候端）息屏 10 min：判据 = ① 守候端日志 `SCAN_RESULT` 条数 > 0 且出现车 MAC 广播；② `dumpsys bluetooth_manager` 该包扫描 `Active Time` 增长、`Suspended Time` 不≈全程；③ 同条件 callback 扫描（对照组）0 条且 Suspended≈全程。
+2. 已连接时息屏 10 min：判据 = 链路 RSSI 采样持续（`rssi.onRssiRead` 条数 ≈ 10 min/1 s）；链路不断。
+3. 息屏时 WiFi adb 是否仍通（旧线记录：与扫描同源同时失效）。
+
+### 15.6 冷启动 connect 路径
+- 03:06 冷启动（`am start`）后 20 s 内无 `requestConnect`；03:24 `am force-stop`+`am start` 后 App 自行连上（03:25:27 `requestConnect` 返回 false 是因 `isBtKeyServiceHasSuccess()==true` 被忽略）。
+- 结论：不依赖冷启动自发；守候端路径 = root `am start` 官方 App → 模块加载 → `CMD connect` → `BtKeyService.requestConnect(b.newImExplicitConnect())`（02:57 / 03:07 实测 true → 扫→连→鉴权）。
+
+### 15.7 文档同步（03:28）
+- `STATE.md` 顶部 → 03:28 版；`README.md` v0.4→**v0.6**；`docs/01`、`docs/12`、`NEXT_SESSION_PROMPT` 阈值统一为 guard_v3 `Thresholds.java`（UNLOCK_FIRE=-75 / LOCK_FIRE=-85 → 派生 -85/-92/-78/-92）。
+- 模块 v0.6：`AUTO_EXP=false` 默认；新增 CMD `lockstate`（读 `mCarConditionStatus` + 注册 `OnCarConditionStatusListener` 代理）、`disconnect`、`exp_fast`。
