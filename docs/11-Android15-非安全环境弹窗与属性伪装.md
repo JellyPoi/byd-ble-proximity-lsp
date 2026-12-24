@@ -77,3 +77,20 @@ $RP ro.odm.build.tags release-keys
 | TEESimulator (JingMatrix) | 把选定 App 的硬件密钥认证（KeyStore/KeyMint attestation）重定向到进程内参考实现，骗过查 TEE 证书里 boot state 的「强完整性」检测 | 本次未用到；BYD 的 bouncy 检测看 build 属性，改属性即通过（没动 TEE）。若以后遇到走 KeyStore attestation 的检测，它才是对应工具；3T 上兼容性未测 |
 
 → 三个模块是给小米 13（HyperOS + GMS + Play Integrity 强检测场景）配的，不是 3T 的解；3T 当前生效的隐藏 = ZN just_umount + DenyList 10 进程 + Magisk App 已隐藏 + `byd_env_spoof.sh` 属性伪装。
+
+## 7. 最终方案（00:28）：改用现成 Magisk 模块，自写脚本撤下
+
+> 用户提出「有现成模块就用现成的，不必自己写脚本」。找到并实测了现成模块，结论是它能单独解决。
+
+- 现成模块：**Hide UserDebug, Test-Keys and LineageOS**（`ezme-nodebug` v1，ez-me，2022-10，`Magisk-Modules-Alt-Repo/ezme-nodebug`，3.3 KB）。
+  - `service.sh` 开机时：把当前所有值里含 `userdebug` / `test-keys` / `lineage_` 的属性收集起来改写（`userdebug→user`、`test-keys→release-keys`、去掉 `lineage_`）写进自己目录的 `system.prop`，`sleep 30` 后 `resetprop -n --file system.prop`；并 `resetprop --delete ro.lineage.*` 一组。
+- 实测（**只装 ezme-nodebug、自写脚本移出 service.d**，00:26 重启，00:27 检查）：
+  - `ro.build.type=user`、`ro.build.tags=release-keys`、`ro.build.flavor=oneplus3-user`、`ro.build.display.id=oneplus3-user 15 BP1A.250505.005 eng.arved release-keys`、`getprop | grep -cE 'userdebug|test-keys'` = 0
+  - `ro.debuggable` 仍 = 1，`ro.boot.verifiedbootstate=orange`、`ro.boot.flash.locked=0`、`ro.boot.vbmeta.device_state` 为空 —— 模块不管这些
+  - 启动 BYD（SeaLaunchActivity，pid 4590）→ **主页正常、无「不安全环境」弹窗**（`docs/11-shots/s_ezme_only3.png`）；BydProxMod v0.3 watch 日志正常（`BtSvc.androidStartBleScan -> true`、`broadcastBtKeyScanFail(10)` 等）
+- 结论：弹窗由 **userdebug / test-keys 那组构建属性**触发（不必动 `ro.debuggable`，也不必动 boot 状态/TEE）。最终采用现成模块；**自写脚本 `byd_env_spoof.sh` 已从设备删除**（仓库 `components/env_spoof/` 留档）。
+- 注意事项：
+  - 模块里 `sleep 30` 后才生效：开机后约 35–40 秒内启动 BYD 可能仍会碰到弹窗（等半分钟再开；该 ROM 上 BYD 开机不会自启）。
+  - 模块会删 `ro.lineage.*` 并抹掉值里的 `lineage_` → 会影响 LineageOS OTA（作者说明：OTA 前禁用模块）。
+  - 安装：`magisk --install-module` 在 Magisk 30.7 上落到 `/data/adb/modules_update/ezme-nodebug`，要手动 `mv` 到 `/data/adb/modules/` 再重启。
+  - 回滚：Magisk 里移除该模块（或删 `/data/adb/modules/ezme-nodebug`）+ 重启。

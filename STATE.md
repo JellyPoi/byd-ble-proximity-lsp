@@ -1,6 +1,13 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-> 更新时间：2026-12-25 00:22
+## ★ 当前状态（2026-12-25 00:32 收尾，详见 docs/12 汇总）
+- 3T = **LineageOS 22.2-20261130（Android 15 / API 35）**；Magisk 30.7 + ZN 1.5.3 + LSPosed 2.2.3 + **ezme-nodebug 模块**（现成的 Hide UserDebug/Test-Keys，解决「非安全环境」弹窗）；BYD 9.19.0 **已登录**（海豹06 DM-i）。
+- **E2/E3 已通过**（docs/10）：BydProxMod 注入成功；9 个 BLE 类方法 dump（BtKeyService 271 / BydBleChannelManager 53 / BtKeyUtils 76 / BtKeyBleManger 39 / rssi.c 45 / channel.a 30 …）。
+- **BydProxMod v0.3 已装并在跑**：只读 watch hooks（rssi.c 17、BtKeyService 17/18、ChanMgr 8、BleMgr 6；`triggerBtConnect` 报 miss 待查）。日志行 `BydProxMod: W <label>.<m>(args) -> ret`。已抓到 `explicitConnectWithUpdateUI → callbackScanConnect(false) → androidStopBleScan`、`androidStartBleScan -> true`、`onBtKeyConnectStateChanged(2)/(1,800,-1)`、`broadcastBtKeyScanFail(10)` 等；**还没见 rssi.* / send / readRssiPublic 日志**（多半要蓝牙真连上）。
+- 「非安全环境」弹窗 = 梆梆 bouncy SDK 的 root 检测（`string/bouncy_root_close`），触发点是 **userdebug/test-keys 构建属性**；最终用现成模块 `ezme-nodebug` 解决（docs/11 §7）；自写属性脚本已从设备撤下（仓库 `components/env_spoof` 留档）。小米 13 三模块（Play Integrity Fork / RClone / TEESimulator）与本问题无关。
+- 下一步（docs/12 §6）：看 watch 日志 → 车边实测等 rssi.* 出现 → 补全 BtKeyService 方法清单 → E4（IPC+自愈）→ E5（FSM 移植）→ E6（真车）→ E7（小米13）。
+
+> 更新时间：2026-12-25 00:32
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。
@@ -28,7 +35,7 @@
 - 结论：**A9 上四代 Xposed 全灭的壳检测在 A15 不触发**（同一份 9.19 + 同一模块，A9 注入即 0x88c，A15 正常跑）→ SDK 门控确认。
 - 下一步：用户登录 → 模块升 v0.3（hook rssi.c + BtKeyService + BtKeyBleManger 观察调用/帧）。详见 docs/10。
 
-**12-25 00:22 追加（docs/11，Android 15 登录后「非安全环境」弹窗 — 已解决）**：
+**12-25 00:22 追加（docs/11，Android 15 登录后「非安全环境」弹窗 — 已解决）**（⚠️ 00:28 后已改用现成模块 ezme-nodebug，自写脚本撤下，见 docs/11 §7）：
 - 现象：登录后主页弹「当前为不安全环境，即将关闭APP，如有疑问请致电热线」。文案在 resources.arsc 命中 `string/bouncy_root_close`（同组还有 bouncy_root_check / bouncy_hook_check_tip / bouncy_integrity_check_tip）→ 梆梆安全（Bangcle）检测 SDK（logcat 有 `bangcle-tag`）。
 - 排除：maps/mountinfo 无 magisk/zygisk/lspd 痕迹（ZN just_umount 生效）；Magisk App 包名不可见；DenyList 含 BYD 10 进程（共 20 条两套写法）；ZN 配置同 A9。
 - 对照：① 仅 resetprop boot 状态（verifiedbootstate=green / flash.locked=1 / vbmeta.device_state=locked）→ 弹窗仍在；② 再加 build 属性（ro.build.type=user、ro.build.tags=release-keys、ro.debuggable=0、flavor/display.id 与 product/system/system_ext/vendor/vendor_dlkm/odm 的 build.type/tags）→ **弹窗消失、主页正常**。→ 触发点 = LineageOS userdebug/test-keys/debuggable 构建属性。
