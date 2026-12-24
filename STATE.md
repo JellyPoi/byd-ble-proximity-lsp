@@ -1,6 +1,6 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-> 更新时间：2026-12-24 05:42
+> 更新时间：2026-12-25 00:05
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。
@@ -18,6 +18,15 @@
 **14:05 追加（docs/09 §6）**：主进程确能长期存活（07:11 的 pid 4642 活到 13:47 以后、>6.5h，前台 TabManager，带 Vector+BydProxMod），但启动过关率仅 ~20–30%。kill_fn 加日志跳板后看到 `KILL cat=0x80 magic=0xb6a2888d` 被成功拦截，但还有**不走 kill_fn 的处置路径**：① 主线程补丁后 10–60ms 崩在 libDexHelper+0x7b438/0x7b358（规则/路径字符串解析+容器插入，局部 vector 未初始化，fault 0x6fd…）；② worker 线程在拦截后 ~2.4s 跳到非法地址（GOT 槽 0x101d40 被改成 0x3018dc9d40）；③ 偶发补丁前窗口内 0x88c。BydProxModule v0.2（DO_HOOKS=true、主进程 hook Instrumentation + 探测 BLE）5 次尝试全未过关（hook 安装日志可见，~40ms 后崩）→ E3 未执行到。**设备已回干净基线**：Vector、byd_shell_patch 带 `disable`，ZN 启用，BYD 正常启动存活（pid 3938）。模块 v0.2 已装（Vector 内 enabled+scope，但因 Vector 禁用不生效）。
 
 > **新 APP 叫法**：用户 03:19 定——中文暂时就叫「守候端」（新方案的这个），新英文项目名 `byd-ble-proximity-lsp`，APP 正式名字以后再说，不必过度纠结。
+
+**12-25 00:05 追加（docs/10，Android 15 上 E2/E3 一次通过）**：
+- 3T 已刷 **LineageOS 22.2-20261130（Android 15 / API 35）**；Magisk 30.7 + Zygisk Next 1.5.3 + LSPosed 2.2.3（system server connected）；无 Vector、无 byd_shell_patch、无 service.d 旧脚本；SELinux Enforcing；9.19.0 vc590 已装（未登录）。
+- 重刷坑：Magisk 的 Shell 超级用户开关默认关 → `su: request rejected (2000)`；点亮解锁屏幕 → Magisk App → 超级用户 → 开 `[SharedUID] Shell` 开关 → su 恢复。
+- 装 `BydProxModule-v0.2.apk`（pm install -r）→ 改 `/data/adb/lspd/config/modules_config.db` 三表（modules / modules_state enabled=1 / scope BYD）→ checkpoint 覆盖 + 删 wal/shm → **重启**生效。
+- **结果（00:00:47，pid 7583）**：`BydProxMod: E2 injected proc=com.byd.aeri.caranywhere pid=7583 main=true lpCl=true` → `E2 hook Instrumentation.callApplicationOnCreate installed` → `E2 app created: MyApplication` → 9 个 BLE 类全部 `E3 class OK` → `E3 probe done`；`:tools` 子进程也注入且 `E3 skip non-main`；主进程 + :tools 存活无 tombstone，界面正常（首页 + DiFlutterDialogActivity 弹窗，未登录）。
+- E3 结果：BtKeyService(271) / BydBleChannelManager(53) / BtKeyUtils(76) / BtKeyBleManger(39) / rssi.c(45) / channel.a(30 未打印) 等 9 类；关键可读方法：`androidStartBleScan/androidStopBleScan`、`directConnect/disconnectCurrentLink`、`backgroundDirectConnectWithoutUpdateUI`、`explicitConnectWithUpdateUI`、`imExplicitConnectWithoutUpdateUI`、`BtKeyBleManger.send/sendV2/readRssiPublic/setCustomMtu`、`rssi.c` 的 `computeState/notifyRssiUpdate/notifyStateChanged/calculateEma/getThresholdEnter/getThresholdExit/setRssiThreshold/isMonitoring`。
+- 结论：**A9 上四代 Xposed 全灭的壳检测在 A15 不触发**（同一份 9.19 + 同一模块，A9 注入即 0x88c，A15 正常跑）→ SDK 门控确认。
+- 下一步：用户登录 → 模块升 v0.3（hook rssi.c + BtKeyService + BtKeyBleManger 观察调用/帧）。详见 docs/10。
 
 ## 决策记录
 - 2026-12-24：**旧线 `byd-ble-proximity-guard` 冻结**（maintenance-only，最终守候端 b53 已同步到旧仓 `4b93071` 并标冻结；只修 bug 兜底，不再加功能；旧线在 3T 上的桥接/重签包将被替换）。
@@ -62,7 +71,7 @@
 |---|---|---|
 | H1 | 官方 9.19 能装 3T | ✅ 已装并**能正常启动运行**（2026-12-24 04:56，9.19.0 vc590，uid 10211；修好 dex2oat-flags 后 pid 存活、前台）；登录/激活未验（用户手动） |
 | H0 | 3T root/Zygisk/LSPosed/隐藏环境就绪 | ✅ **已完成**（子代理 03:17）：Magisk 30.7 不动 + Zygisk Next 1.5.3 + LSPosed 2.2.3(7982) + ZN 隐藏(just_umount/anonymous/linker)+prop 伪装；DenyList 10 条 BYD 进程；探针验证 0 痕迹。详见 docs/02 与 <TOOLS>/3t_root_env_report.md |
-| H2 | LSPosed 模块可注入原签 9.19 且不被检测 | ⚠️ **部分**：LSPosed 启用 + ZN 注入下 9.19 可启动（依赖 service.d 删 dex2oat-flags 属性）；但**只要有模块对 BYD 生效（LSPosed 注入进进程），壳立即 0x88c 自杀**（空模块也崩；tombstone 见两块匿名可执行 ELF）。未过关 → 见 docs/04 §5 |
+| H2 | LSPosed 模块可注入原签 9.19 且不被检测 | ⚠️ **部分**：LSPosed 启用 + ZN 注入下 9.19 可启动（依赖 service.d 删 dex2oat-flags 属性）；但**只要有模块对 BYD 生效（LSPosed 注入进进程），壳立即 0x88c 自杀**（空模块也崩；tombstone 见两块匿名可执行 ELF）。未过关 → 见 docs/04 §5 ；**✅ 2026-12-25：刷 Android 15 后已通过（E2 injected + E3 probe done，见 docs/10）** |
 | H3 | 官方进程内可调 BLE 能力（连接/RSSI/9001/9002）且不依赖蓝牙无感开关 | 未验证 |
 | H4 | 独立守候端 ↔ 模块通信 + 官方进程被杀后自愈 | 未验证 |
 | H5 | guard_v3 判定逻辑移植 | 未验证（前身源码可读） |
