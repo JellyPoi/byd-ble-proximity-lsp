@@ -475,6 +475,23 @@ public class BydProxModule implements IXposedHookLoadPackage {
         }
     }
 
+    private void connectDirect(ClassLoader cl, String mac, int rssi) {
+        try {
+            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Object svc = svcCls.getMethod("getInstance").invoke(null);
+            android.bluetooth.BluetoothAdapter adp = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+            if (adp == null) { log("H3 connectDirect adapter=null"); return; }
+            Object dev = adp.getRemoteDevice(mac);
+            Class<?> bCls = Class.forName("com.byd.ble.channel.btkey.connect.b", false, cl);
+            Object req = bCls.getMethod("newDirectConnect", android.bluetooth.BluetoothDevice.class, boolean.class, int.class)
+                    .invoke(null, dev, Boolean.TRUE, Integer.valueOf(rssi));
+            Object ret = svcCls.getMethod("requestConnect", bCls).invoke(svc, req);
+            log("H3 connectDirect(" + mac + "," + rssi + ") requestConnect -> " + ret);
+        } catch (Throwable t) {
+            logE("connectDirect", t);
+        }
+    }
+
     private void runExperiment(final ClassLoader cl, final String why) {
         synchronized (BydProxModule.class) {
             if (expDone) { log("EXP skipped (already ran)"); return; }
@@ -604,7 +621,12 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private void handleCmd(String cmd, Intent intent, ClassLoader cl) {
         try {
             if ("status".equals(cmd)) { logStatus(cl, "CMD status"); return; }
-            if ("connect".equals(cmd)) { connectNow(cl); return; }
+            if ("connect".equals(cmd)) {
+                String mac = intent.getStringExtra("mac");
+                if (mac != null && mac.length() >= 17) connectDirect(cl, mac, intent.getIntExtra("rssi", -70));
+                else connectNow(cl);
+                return;
+            }
             if ("rssi_start".equals(cmd)) { startRssiMonitor(cl); return; }
             if ("rssi_stop".equals(cmd)) { stopRssiMonitor(cl); return; }
             if ("rssi_read".equals(cmd)) { singleRssiRead(cl); return; }

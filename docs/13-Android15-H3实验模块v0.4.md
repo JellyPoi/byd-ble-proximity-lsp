@@ -193,3 +193,19 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 - 约 4 s 后 `CMD send id=9002` → 帧 `TYPE_CTRL_CMD` → 回包 `24e507010000c68c5319dfa66c32f8ca` → `stateChanged(6)`（result=1）→ LOCK 事件 `{2,2,1,2}`→`{2,2,2,2}` → `CMD lockstate` = `lock{2,2,2,2,2}`（四门 LOCKED）。
 - 回包格式对照：9001 回包 `24e5 05 01 …`、9002 回包 `24e5 07 01 …`（byte2 = 控制码 0x05/0x07；byte3 = result 0x01=成功；与 `parseCtrlCmdResult==1` 的判定一致）。
 - 另：`CMD send id=9001` 时 `exp_fast` 未武装也能直接发（`send` 命令路径），但**要求 conn/ready/success=true**（未连时发会静默失败）。
+
+## 17. 第 0 步（最小壳）：息屏三关开跑（04:40–）
+
+**准备**：模块 **v0.7**（`CONNECT` 带 `mac`/`rssi` extras → `newDirectConnect(adapter.getRemoteDevice(mac), true, rssi)`）；新装守候端**探针** `components/guard_app`（包 `com.byd.proxguard`，无 UI；`CTL` 广播控制 PendingIntent 扫描 / callback 扫描，`SCAN_RESULT` 收结果并打 `ProxGuard` 日志；权限 BLUETOOTH_SCAN/CONNECT + 定位 已 `pm grant`）。
+
+### T-D4（息屏 Doze：am start → CONNECT(newImExplicitConnect) → 能否 AUTH_OK）— **失败（预期）**
+- 04:40 屏 `Dozing`；`am start SeaLaunchActivity`（进程起，v0.7 加载）；`CMD connect`（无 mac）→ `requestConnect -> true` → `imExplicitConnectWithoutUpdateUI` → `androidStartBleScan -> true` → **`broadcastBtKeyScanFail(10)`**（10 s 超时）→ 循环重试，**无 `scanToConnect`/`prepareConnect`/`AUTH` 日志**。
+- 结论：Doze 下 App 的 callback 扫描被挂起（dumpsys Suspended~全程），`newImExplicitConnect` 这条「先扫后连」的路径息屏走不通。**T-D4 = FAIL**。
+
+### T-H3-2（息屏 Doze：`newDirectConnect(mac,true,rssi)` 免扫描直连）— **成功**
+- 同样 `Dozing` 状态下：`am broadcast -a com.byd.proxmod.CMD --es cmd connect --es mac <CAR_MAC> --ei rssi -86`
+- 日志：`H3 connectDirect(<CAR_MAC>,-86) requestConnect -> true` → `doConnectOneDevice(…XX:XX,374)` → **`onChannelReady()`** → **`onRecvActionAuthSuccess`**。
+- 结论：**息屏直连可行**（不依赖扫描）；T-H3-2 = PASS。配合 T-D1（G 用 PendingIntent 扫描发现车广播，拿到 RSSI/时刻）→ 息屏靠近解锁链路成立（前提 T-D1 过）。
+
+### T-D2（已连接态息屏 10 min：RSSI 采样是否持续）— 进行中
+- 04:41 `RSSI_START` → `CMD status conn=true ready=true success=true rssiMon=true avg=-85.93 n=14`；`mWakefulness=Dozing`；`GATT Client Map entries=1`；`rssi.onRssiRead` 每秒 1 条（-81/-84/-87…）→ 正在计时 10 min。
