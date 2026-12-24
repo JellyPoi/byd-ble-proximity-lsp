@@ -243,4 +243,13 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 
 **结论**：T-D1 **PASS**（v1 FAIL 确为 `startScan(null,…)` 空过滤造成的假阴性）。**息屏三关（3T/LOS22.2）齐活**：T-D1(PI+UUID filter) + T-H3-2(directConnect) + T-D2(连接态息屏 RSSI 持续)。
 **旧仓印证**：旧 guard `BleWatcher.buildFilters()` 即 `setServiceUuid(ParcelUuid(UUID.fromString(SERVICE_UUID)))`（`SERVICE_UUID="42594420-4155-544f-e0a9-e50e24dcca9e"`，为广告 16B UUID `9ecadc24…` 的反序）；GuardBridge R14 注释「仍属 filtered scan（息屏不挂起）」；失败 fallback `new ScanFilter.Builder().build()` + 客户端按 MAC 比对。**可沿用**：SERVICE_UUID 常量、buildFilters/fallback 结构、按服务 UUID 过滤（与 MAC 无关，rand 车型也适用）。
-**注意/待办**：本次 `deviceidle` 是 INACTIVE（只是熄屏锁屏，未进深睡）；深睡（mState=IDLE）下带 filter 的扫描是否仍出结果未测；FGS 占空比更高但耗电未测；`manufacturerData` 由 MAC 派生（id=<MFR_ID>,data=<MFR_DATA>，已实测匹配车）仅作备选；0x07FF 不是 manufacturerId（07=AD len、ff=AD type）。
+**注意/待办**：本次 `deviceidle` 是 INACTIVE（只是熄屏锁屏，未进深睡）→ 已补 T-D1-IDLE 真深睡复测（下）；FGS 占空比更高但耗电未测；`manufacturerData` 由 MAC 派生（id=<MFR_ID>,data=<MFR_DATA>，已实测匹配车）仅作备选；0x07FF 不是 manufacturerId（07=AD len、ff=AD type，用户已确认误读，以 service UUID filter 为准）。
+
+### T-D1-IDLE 真深睡复测（`force-idle` → `mState=IDLE`，变体 a）— **PASS**
+
+- 背景：上面三变体均在 `mState=INACTIVE`（仅熄屏锁屏、未进深睡）下测得；05:38–05:48 用 `adb shell dumpsys deviceidle force-idle` 进入真 IDLE（`mForceIdle=true`、`mState=IDLE mLightState=OVERRIDE`、`mWakefulness=Dozing`、不充电 82%→81%）重测变体 a（PI + service-UUID filter，无 FGS，无白名单）。
+- 结果：**66 条 / 10 min**（均值 9.2 s/条；latMs min 12 / 中位 20 / p95 24.8 / max 25 ms）；`dumpsys bluetooth_manager`（com.byd.proxguard）：scans 15→16，active 1,549,763→2,163,060 ms（+613 s），**suspend 2,410,572→2,410,572（+0）**，results 538→606（+68）；全程 `mState=IDLE`；无线 adb 全程未断。
+- 簇/间隔（影响新 FSM 参数）：44 簇（1 条 24 / 2 条 18 / 3 条 2，簇内间隔 0.2–2 s）；相邻样本间隔中位 8.9 s、均值 9.2 s、**max 31.6 s**（>15 s 16 次、>20 s 6 次、>25 s 4 次；31.6 s 那次两端 RSSI 都是 -83）→ `PI_FAR_GAP` 不能取 30 s；docs/14 §4 已上调 **40 s**、静默重武装合计 **≥100 s**；PI 去重按簇（<2 s 取最大）。
+- 恢复：`scan_pending_stop` → `dumpsys deviceidle unforce`（`mForceIdle=false`；静止+熄屏下 `mState` 仍 IDLE 属正常 Doze 行为）→ whitelist 无 `com.byd.proxguard` → 删 `/data/local/tmp/td1_idle_unforce.log`。
+- 证据：`docs/evidence/td1_idle_a_summary.md`、`docs/evidence/td1_idle_a.log`。
+- 结论：**T-D1 在真深睡下同样成立**（3T / LOS 22.2，单次 10 min）；**息屏三关齐活（含真 IDLE）**：T-D1（INACTIVE + 真 IDLE）+ T-H3-2 + T-D2。

@@ -1,13 +1,17 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-25 03:28 更新，详见 docs/13 §13–15）
+## ★ 当前状态（2026-12-25 05:55 更新，详见 docs/13 §13–17、docs/14 v0.6）
 
 - 3T = **LineageOS 22.2-20261130（Android 15 / API 35）**；Magisk 30.7 + ZN 1.5.3 + LSPosed 2.2.3 + **ezme-nodebug**；BYD 9.19.0 已登录（海豹06 DM-i）；SELinux Enforcing。**无线 adb**：`<PHONE_IP>:<PORT>`（端口会变，用 `adb mdns services` 查 `_adb-tls-connect._tcp`）。
-- **H3 已跑通并验证（03:08 首通 / 03:26 快路径）**：模块在官方进程内 `requestConnect(newImExplicitConnect)` → 扫到车（-86 dBm，名 `BYD BLE3`，广播 mfr data 含 MAC `<CAR_MAC_HEX>`）→ GATT connect → `RANDOM_EXCHANGE`/`AUTH` 两帧鉴权 → `onRecvActionAuthSuccess` → `rssi.c.startMonitoring()` 20 个样本（avg -88.7）→ `onSendBtKeyCmd(9001)` → 回包 `24e5050100…`（`parseCtrlCmdResult==1`）→ `onBtKeyConnectStateChanged(6)`；车况回调 `lock{LF=1,RF=1,LR=1,RR=1,Rear=2}`（1=UNLOCK 2=LOCKED）→ **四门已解锁**。快路径（auth 成功 → **331 ms** 发 9001）同样成功。
-- **BydProxMod v0.6** 已装：watch（rssi 17 / BtSvc 25 / ChanMgr 9 / BleMgr 6 / Frame 3 / `BtKeyService$g.onScanResult`）+ CMD 广播 `com.byd.proxmod.CMD`（`status / connect / disconnect / lockstate / rssi_start / rssi_stop / rssi_read / send(id) / exp / exp_fast`）；**AUTO_EXP 自 v0.6 默认关**（实验仅 CMD 触发）。
-- **坑（重要）**：① **息屏(Doze) 会挂起扫描**（`dumpsys bluetooth_manager`：Suspended 10048 ms / Active 6 ms / 0 results；亮屏即恢复）；② **连接态车停广播**（GATT Client Map entries=1；扫不到≠远）；③ 开机 40 s 内开 BYD → ezme-nodebug `sleep 30` 未生效 → bouncy「不安全环境」；④ 官方冷启动不一定自动 connect，可用模块 `CMD connect` 强制；⑤ 解锁后 20–30 s 不拉门会自动上锁（≠ 我们发 9002）。
-- **阈值以 guard_v3 `Thresholds.java` 为准**（docs/01、docs/12、NEXT_SESSION_PROMPT 已统一）：锚点 `UNLOCK_FIRE=-75` / `LOCK_FIRE=-85`；派生 `UNLOCK_PREP=-85`、`UNLOCK_DROP=-92`、`LOCK_PREP=-78`、`PULL_ABS=-92`。
-- 第 0 步已跑（docs/13 §17）：**T-D4 FAIL**（Doze 下 App callback 扫描被挂起→隐式 connect 扫不到车）；**T-H3-2 PASS**（Doze 下 `newDirectConnect(mac,true,rssi)`→onChannelReady→auth 成功）；**T-D2 PASS**（Doze 连接态 10 min，RSSI 591 样本、链路未断）；**T-D1 初测 FAIL**（Doze 下 PendingIntent 扫描也被挂起：默认/白名单+LOW_POWER 均 0 条）。→ 下一步试 FGS 窗口变体（B2）。② 息屏 Doze 下 PendingIntent 扫描 10 min 实验（判据 §15.5 / docs/14 §5）；③ 守候端 App（UI + FSM + IPC + 签名校验）；④ 9002 已补测（03:45：`24e50701…` → state 6 → LOCK 全 2）。
+- **第 0 步（最小壳）已完成（docs/13 §17）**：模块 v0.7 + 探针 `com.byd.proxguard` v0.1-step5。
+  - **T-D4 FAIL**（Doze 下 App callback 扫描被挂起 → 隐式 connect 扫不到车）；**T-H3-2 PASS**（`newDirectConnect(mac,true,rssi)` 息屏免扫描直连 → onChannelReady → auth 成功）；**T-D2 PASS**（连接态息屏 10 min：RSSI 591 样本、链路未断）。
+  - **T-D1 PASS**（初测 FAIL 是**空 filter 假阴性**；带 service-UUID filter：变体 a PI+filter 63 条/10 min、latMs 中位 18 ms、无 Suspended；b callback+filter 20 条/2.8 min；c FGS+LOW_LATENCY 83 条/2.8 min；去白名单仍行）→ **息屏三关（3T/LOS22.2）齐活**。
+  - **T-D1-IDLE PASS（真深睡，05:38–05:48）**：`force-idle` → `mState=IDLE` 下变体 a 10 min **66 条**、latMs 中位 20 ms / p95 24.8、dumpsys suspend 增量 0 / active +613 s；实测样本间隔最大 31.6 s → `PI_FAR_GAP` 40 s；已 `unforce` 复原。证据 `docs/evidence/td1_idle_a_summary.md` / `td1_idle_a.log`。
+- **docs/14 升 v0.6（05:55）**：① §4.1–4.4 新采样节奏参数重算（PI ~9.5 s/条 → PI 只做唤醒+粗判；解锁近判交给连接后 LINK RSSI 1 Hz：快速 2 条 ≥-72 / 普通 3 条 ≥-75）；② §4.5 驻留/徘徊 loiter（ArmGate type17+type19 / 60 s tick / 静止 10 min→停扫 IDLE；unlockArmed 解锁 ack→false，仅判远确认或静默 ≥100 s 重新武装；COOLDOWN 60 s / NEAR_COOLDOWN 10 s / ABORT_SUPPRESS 30 s / 重连退避 2 s×8 + 20 s 批间冷却；WATCH_FAR 3 min 超时保持 unarmed）；③ 验收补 SC-26..SC-30；④ `0x07FF` 误读纠正（07=AD len、ff=AD type；manufacturerId=<MFR_ID>=MAC[0..1]，随 MAC 变）→ service UUID filter 为准。
+- 阈值以 guard_v3 `Thresholds.java` 为准（锚点 `UNLOCK_FIRE=-75` / `LOCK_FIRE=-85`；派生 `UNLOCK_PREP=-85`、`UNLOCK_DROP=-92`、`LOCK_PREP=-78`、`PULL_ABS=-92`）。
+- **坑（重要）**：① 息屏 Doze 只挂起**无过滤**扫描（空 filter），带非空 ScanFilter 的 PI/callback 不挂起；② 连接态车停广播；③ 开机 40 s 内开 BYD → bouncy「不安全环境」；④ 解锁后 20–30 s 不拉门自动回锁（≠ 9002）；⑤ 无线 adb 在 force-idle 下 10 min 未断（T-D1-IDLE 实测）。
+- **未决/下一步**：ArmGate 在 Doze 下的唤醒/耗电待实测（SC-30）；FGS 提速窗（变体 c ≈2 s/条）耗电未测（默认关）；小米 13（A17/HyperOS）E7 重测三关；**第 1 步** = G UI + FSM（按 docs/14 §4.1–4.5）+ §9 签名 IPC + 模块 v0.8。
+- 证据落盘新规（用户 05:39）：产出统一进仓库；结论性证据在 `docs/evidence/`（raw 大日志留 `<TOOLS>/znmod/`，见 `docs/evidence/README.md`）；`独立评审角色_交接_20261225.md` 已在 `.gitignore` 排除。
 
 **12-25 03:28 追加（docs/13 §13–15）**：H3 跑通（03:08：扫到 -86 → connect → auth → rssi 20 样本 → 9001 → result=1 → 车况 lock 四门=1 解锁）；v0.6 加 `lockstate/disconnect/exp_fast`、AUTO_EXP 关；9001 回包 `24e5050100c68c5319dfa66c32f8bfd8` → `onBtKeyConnectStateChanged(6)`（成功分支）；快路径 331 ms 成功；离线样本 -58 属离群（guard_v3 用 3 样本中值兜底，新 FSM 要显式离群门）；阈值统一按 guard_v3 代码。
 
@@ -29,7 +33,7 @@
 **07:20 追加（docs/09，老 Xposed 结果 + ZN 原生补丁进行中）**：
 - **EdXposed 也崩**：Riru v26.1.7 只收 API24+ 新协议；降级 Riru v23.9（旧布局 `/data/adb/riru/modules/<id>` + `/system/lib64/libriru_<id>.so`）后 EdXposed 0.5.2.2 正常载入、注入 BYD、空模块 `E2 injected main=true` → 仍 **0x88c 同签名崩**（x14=0xb9）。→ 所有 Xposed 实现（LSPosed 1.9.2/2.2.3、Vector 2.2、EdXposed 0.5.2.2）在 3T 上全灭。Riru/EdXposed 已清理。
 - **拿到 libDexHelper 解密镜像**（正常 app /proc/pid/mem dump）：磁盘文本加密（SMC），内存为明文。反汇编定位：kill_fn=0x32cf0（`(w0=category,w1=magic,w2=0xfff)`，cat 0x80=xposed → magic 0xb6a2888d → 0x88c）；core check 0x338a0（≈sub_432774，调用者 0x33868/0x3455c/0x53bbc/0x644fc/0x64538/0x645e0）；isHooked 0x3380c；批检 0x34144 内含 FORTIFY strlen 陷阱 0x341bc。
-- **ZN 原生模块 `byd_shell_patch` v0.1**（`components/zn_shell_patch/`；源码 `<TOOLS>/znmod/shellpatch.cpp`）：postAppSpecialize 起 watcher（⚠️pre 阶段起线程会弄坏 ZN `setns` → zygote setcontext EPERM → SIGABRT），等 libDexHelper 解密（首字 d107c3ff）后 mprotect 写补丁：0x32cf0→ret、0x3380c/10、0x338a0/a4→mov w0,#0; ret；进程名前缀匹配含 :tools/:pushservice。
+- **ZN 原生模块 `byd_shell_patch` v0.1**（`components/zn_shell_patch/`；源码 `components/zn_shell_patch/shellpatch.cpp`）：postAppSpecialize 起 watcher（⚠️pre 阶段起线程会弄坏 ZN `setns` → zygote setcontext EPERM → SIGABRT），等 libDexHelper 解密（首字 d107c3ff）后 mprotect 写补丁：0x32cf0→ret、0x3380c/10、0x338a0/a4→mov w0,#0; ret；进程名前缀匹配含 :tools/:pushservice。
 - **结果（07:11 开机后）**：主进程 Vector 加载 + `BydProxMod: E2 injected ... main=true` → **存活 ≥90s、ResumedActivity=TabManager**（E2 首次跑通）；:pushservice 存活；但 :tools 多次崩、且主进程概率性崩（补丁后 16–70ms，libDexHelper+0x7b308/0x7b358，壳 ELF/maps 解析函数，x19 count 被写成指针低 32 位）。旧 FORTIFY(0x341c4) 在加 wait-decrypt 后未再见。
 - **设备现状**：ZN 启用、Vector 启用（proxmod enabled+scope）、byd_shell_patch 已装；Riru/EdXposed 已删；frida-server 已 kill（二进制在 /data/local/tmp）。残留：EdXposedManager app、/data/adb/edxp、/data/misc/edxp_*。
 - **下一步**：稳定化（0x7b308 崩溃：疑自检或时机竞争 → 试延迟/少打/跳过该函数）；稳定后 DO_HOOKS=true 做 E3；备选小米 13。
@@ -51,7 +55,7 @@
 - 现象：登录后主页弹「当前为不安全环境，即将关闭APP，如有疑问请致电热线」。文案在 resources.arsc 命中 `string/bouncy_root_close`（同组还有 bouncy_root_check / bouncy_hook_check_tip / bouncy_integrity_check_tip）→ 梆梆安全（Bangcle）检测 SDK（logcat 有 `bangcle-tag`）。
 - 排除：maps/mountinfo 无 magisk/zygisk/lspd 痕迹（ZN just_umount 生效）；Magisk App 包名不可见；DenyList 含 BYD 10 进程（共 20 条两套写法）；ZN 配置同 A9。
 - 对照：① 仅 resetprop boot 状态（verifiedbootstate=green / flash.locked=1 / vbmeta.device_state=locked）→ 弹窗仍在；② 再加 build 属性（ro.build.type=user、ro.build.tags=release-keys、ro.debuggable=0、flavor/display.id 与 product/system/system_ext/vendor/vendor_dlkm/odm 的 build.type/tags）→ **弹窗消失、主页正常**。→ 触发点 = LineageOS userdebug/test-keys/debuggable 构建属性。
-- 持久化：`/data/adb/service.d/byd_env_spoof.sh`（0755，源 `<TOOLS>/znmod/byd_env_spoof.sh`；回滚 rm + 重启）。重启后验证属性 user/release-keys/0/green/1/locked、无弹窗、BydProxMod v0.3 hooks 正常（rssi 17/17, BtSvc 17/18 triggerBtConnect 报 miss, ChanMgr 8/8, BleMgr 6/6）。
+- 持久化：`/data/adb/service.d/byd_env_spoof.sh`（0755，源 `components/env_spoof/byd_env_spoof.sh`；回滚 rm + 重启）。重启后验证属性 user/release-keys/0/green/1/locked、无弹窗、BydProxMod v0.3 hooks 正常（rssi 17/17, BtSvc 17/18 triggerBtConnect 报 miss, ChanMgr 8/8, BleMgr 6/6）。
 - 小米 13 三模块（用户问）：Play Integrity Fork=Google Play Integrity 判定伪造（BYD 不用）；RClone=云盘 rclone 挂载（无关）；TEESimulator=KeyStore/KeyMint attestation 重定向（查 TEE 的强完整性检测才用；本次没动 TEE 弹窗就消失，用不上）。都不是 3T 这个弹窗的解。
 
 ## 决策记录

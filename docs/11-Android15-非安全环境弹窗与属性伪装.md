@@ -3,7 +3,7 @@
 > 2026-12-25 00:08 → 00:20。承接 `docs/10`（A15 上 E2/E3 一次通过）。用户登录后 App 弹窗报非安全环境。
 
 ## 1. 现象
-- 登录后进主页，弹系统样式对话框：**「当前为不安全环境，即将关闭APP，如有疑问请致电热线」**，按钮「关闭」（截图 `<TOOLS>/znmod/s_byd_sec2.png`）。
+- 登录后进主页，弹系统样式对话框：**「当前为不安全环境，即将关闭APP，如有疑问请致电热线」**，按钮「关闭」（截图 `docs/11-shots/s_byd_sec2.png`）。
 - 进程不崩（pid 存活），只是被弹窗拦住。
 
 ## 2. 定位：文案来自哪里
@@ -30,14 +30,14 @@
 | 步骤 | 改动（resetprop，内存值） | 结果 |
 |---|---|---|
 | 0 | 现状：`ro.build.type=userdebug`、`ro.build.tags=test-keys`、`ro.debuggable=1`、flavor/display.id 含 userdebug+test-keys、`ro.boot.verifiedbootstate=orange`、`ro.boot.flash.locked=0` | ❌ 弹窗 |
-| 1 | 仅 boot 状态：`ro.boot.verifiedbootstate=green`、`ro.boot.flash.locked=1`、`ro.boot.vbmeta.device_state=locked` | ❌ 弹窗仍在（截图 `s_step1.png`） |
-| 2 | 再加 build 属性：`ro.build.type=user`、`ro.build.tags=release-keys`、`ro.debuggable=0`、`ro.build.flavor=lineage_oneplus3-user`、`ro.build.display.id=… release-keys`、以及 product/system/system_ext/vendor/vendor_dlkm/odm 的 `.build.type/.build.tags` 全改 user/release-keys | ✅ **弹窗消失**，主页车控正常（截图 `s_step2b.png`） |
+| 1 | 仅 boot 状态：`ro.boot.verifiedbootstate=green`、`ro.boot.flash.locked=1`、`ro.boot.vbmeta.device_state=locked` | ❌ 弹窗仍在（截图 `docs/11-shots/s_step1.png`） |
+| 2 | 再加 build 属性：`ro.build.type=user`、`ro.build.tags=release-keys`、`ro.debuggable=0`、`ro.build.flavor=lineage_oneplus3-user`、`ro.build.display.id=… release-keys`、以及 product/system/system_ext/vendor/vendor_dlkm/odm 的 `.build.type/.build.tags` 全改 user/release-keys | ✅ **弹窗消失**，主页车控正常（截图 `docs/11-shots/s_step2b.png`） |
 
 → 触发点是 **LineageOS 的 userdebug / test-keys / debuggable=1 这组构建属性**（root/环境检测），光伪装 boot 状态不够。
 
 ## 5. 持久化：service.d 脚本
 
-文件：`/data/adb/service.d/byd_env_spoof.sh`（0755 root:root；源文件 `<TOOLS>/znmod/byd_env_spoof.sh`）：
+文件：`/data/adb/service.d/byd_env_spoof.sh`（0755 root:root；仓库副本 `components/env_spoof/byd_env_spoof.sh`）：
 
 ```sh
 #!/system/bin/sh
@@ -66,7 +66,7 @@ $RP ro.odm.build.tags release-keys
 ```
 
 - **回滚**：`su -c 'rm /data/adb/service.d/byd_env_spoof.sh'` + 重启（重启后属性回到 ROM 原值）。
-- 重启后验证（00:19–00:20）：`ro.build.type=user`、`ro.build.tags=release-keys`、`ro.debuggable=0`、`verifiedbootstate=green`、`flash.locked=1`、`vbmeta.device_state=locked`；`getprop | grep -iE 'userdebug|test-keys'` 无输出；启动 BYD → 无弹窗、主页正常（截图 `s_after_reboot3.png`）；BydProxMod v0.3 watch hooks 仍正常安装（`W installed rssi 17/17`、`BtSvc 17/18`（`triggerBtConnect` 报 miss，待查——e3 dump 里有该名，可能是父类/签名差异）、`ChanMgr 8/8`、`BleMgr 6/6`）。
+- 重启后验证（00:19–00:20）：`ro.build.type=user`、`ro.build.tags=release-keys`、`ro.debuggable=0`、`verifiedbootstate=green`、`flash.locked=1`、`vbmeta.device_state=locked`；`getprop | grep -iE 'userdebug|test-keys'` 无输出；启动 BYD → 无弹窗、主页正常（截图 `docs/11-shots/s_after_reboot3.png`）；BydProxMod v0.3 watch hooks 仍正常安装（`W installed rssi 17/17`、`BtSvc 17/18`（`triggerBtConnect` 报 miss，待查——e3 dump 里有该名，可能是父类/签名差异）、`ChanMgr 8/8`、`BleMgr 6/6`）。
 
 ## 6. 附：小米 13 上那三个模块与本问题的关系（用户问）
 
