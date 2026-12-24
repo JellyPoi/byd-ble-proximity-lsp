@@ -1,7 +1,9 @@
-// shellpatch.cpp — Zygisk Next native module (experiment)
-// Target: com.byd.aeri.caranywhere on OnePlus 3T / Android 9
-// Purpose: patch libDexHelper.so kill primitive (offset 0x32cf0) to `ret`
-// after its code page is decrypted, so the shell's anti-xposed kill switch is neutralised.
+// shellpatch4.cpp — Zygisk Next native module (experiment v0.4)
+// Atomic multi-instruction patches to libDexHelper.so (9.19 build) so no thread ever runs a torn instruction sequence.
+//  - kill_fn 0x32cf0: ldr x16, #8 ; br x16   (literal = &kill_stub)  -> logs cat/magic, returns
+//  - isHooked 0x3380c: mov w0,#0 ; ret
+//  - core check 0x338a0: mov w0,#0 ; ret
+// Each site is patched independently as soon as its own original words are decrypted.
 
 #include <jni.h>
 #include <pthread.h>
@@ -17,28 +19,57 @@
 
 #define LOG_TAG "BydShellPatch"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 static const char *kTargetPkg = "com.byd.aeri.caranywhere";
 static const char *kDexHelper = "libDexHelper.so";
+static uintptr_t g_dh_base = 0;
 
-struct Patch {
-    uint32_t off;     // offset in libDexHelper.so
-    uint32_t expect;  // decrypted original word (or already-patched value)
-    uint32_t val;     // replacement word
+extern "C" void kill_logger(uint32_t cat, uint32_t magic, uint32_t a3, uint64_t retaddr) {
+    unsigned long off = (g_dh_base && retaddr >= g_dh_base) ? (unsigned long)(retaddr - g_dh_base) : 0UL;
+    LOGW("KILL cat=%#x magic=%#x a3=%#x caller_off=0x%lx", cat, magic, a3, off);
+}
+
+extern "C" void kill_stub(void);
+
+__asm__(
+    ".text\n"
+    ".globl kill_stub\n"
+    "kill_stub:\n"
+    "sub sp, sp, #64\n"
+    "stp x29, x30, [sp, #16]\n"
+    "mov x3, x30\n"
+    "bl kill_logger\n"
+    "ldp x29, x30, [sp, #16]\n"
+    "add sp, sp, #64\n"
+    "ret\n"
+);
+
+// 32-bit words
+#define W_RET       0xd65f03c0U
+#define W_MOV0      0x52800000U
+#define W_LDRX16_8  0x58000050U
+#define W_BRX16     0xd61f0200U
+
+// pack two words into one 64-bit value (little endian: lo word at lower address)
+static inline uint64_t pk(uint32_t lo, uint32_t hi) { return (uint64_t) lo | ((uint64_t) hi << 32); }
+static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *) a; }
+static inline uint64_t rd64(uintptr_t a) { return *(volatile uint64_t *) a; }
+static inline void wr64(uintptr_t a, uint64_t v) { *(volatile uint64_t *) a = v; }
+
+struct Site {
+    uint32_t off;
+    uint64_t exp;     // original (decrypted) pair
+    uint64_t val;     // patched pair
+    bool literal;     // true if a literal must be written at off+8 first
 };
 
-// Patches (all offsets from 9.19.0 build, md5 eeeac344...):
-//  0x32cf0 kill_fn      -> ret
-//  0x3380c isHooked     -> mov w0,#0 ; ret
-//  0x338a0 core check   -> mov w0,#0 ; ret
-static const Patch kPatches[] = {
-        {0x32cf0, 0xd107c3ffU, 0xd65f03c0U},
-        {0x3380c, 0xa9be4ffcU, 0x52800000U},
-        {0x33810, 0xa9017bfdU, 0xd65f03c0U},
-        {0x338a0, 0xa9ba6ffcU, 0x52800000U},
-        {0x338a4, 0xa90167faU, 0xd65f03c0U},
+static Site g_sites[] = {
+        {0x32cf0, pk(0xd107c3ffU, 0xf900dbfcU), 0, true},
+        {0x3380c, pk(0xa9be4ffcU, 0xa9017bfdU), pk(W_MOV0, W_RET), false},
+        {0x338a0, pk(0xa9ba6ffcU, 0xa90167faU), pk(W_MOV0, W_RET), false},
 };
-static const int kPatchCount = (int) (sizeof(kPatches) / sizeof(kPatches[0]));
+static const int kNSite = (int) (sizeof(g_sites) / sizeof(g_sites[0]));
 
 static uintptr_t find_module_base(const char *name) {
     FILE *f = fopen("/proc/self/maps", "r");
@@ -57,35 +88,41 @@ static uintptr_t find_module_base(const char *name) {
     return base;
 }
 
-static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *) a; }
-
-static void ensure_rwx(uintptr_t addr) {
-    uintptr_t page = addr & ~(uintptr_t) 0xfff;
-    mprotect((void *) page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
+static bool page_writable(uintptr_t addr) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long s = 0, e = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) == 3) {
+            if (addr >= s && addr < e) { ok = (perms[1] == 'w'); break; }
+        }
+    }
+    fclose(f);
+    return ok;
 }
 
-static void apply_all(uintptr_t base, bool logAll) {
-    for (int i = 0; i < kPatchCount; i++) {
-        uintptr_t a = base + kPatches[i].off;
-        uint32_t cur = rd32(a);
-        if (cur == kPatches[i].val) continue;
-        ensure_rwx(a);
-        *(volatile uint32_t *) a = kPatches[i].val;
-        __builtin___clear_cache((char *) a, (char *) a + 4);
-        if (logAll) LOGI("patched off=%x (was %08x)", kPatches[i].off, cur);
+static void apply_site(uintptr_t base, int i, bool logIt) {
+    Site &s = g_sites[i];
+    uintptr_t a = base + s.off;
+    if (!page_writable(a)) {
+        mprotect((void *) (a & ~(uintptr_t) 0xfff), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
     }
-}
-
-static bool all_ready(uintptr_t base) {
-    for (int i = 0; i < kPatchCount; i++) {
-        uint32_t w = rd32(base + kPatches[i].off);
-        if (w != kPatches[i].expect && w != 0xd65f03c0U && w != 0x52800000U) return false;
+    if (s.literal) {
+        uint64_t target = (uint64_t) &kill_stub;
+        wr64(a + 8, target);
+        __builtin___clear_cache((char *) (a + 8), (char *) (a + 8) + 8);
     }
-    return true;
+    wr64(a, s.val);
+    __builtin___clear_cache((char *) a, (char *) a + 8);
+    if (logIt) LOGI("patched off=%x atomic", s.off);
 }
 
 static void *watcher_thread(void *arg) {
     (void) arg;
+    g_sites[0].val = pk(W_LDRX16_8, W_BRX16);
     LOGI("watcher start pid=%d", getpid());
     uintptr_t base = 0;
     for (int i = 0; i < 30000 && !base; i++) {
@@ -93,32 +130,45 @@ static void *watcher_thread(void *arg) {
         if (!base) usleep(2000);
     }
     if (!base) { LOGI("libDexHelper not found in maps, exit"); return nullptr; }
+    g_dh_base = base;
     LOGI("libDexHelper base=%p", (void *) base);
 
-    int waited = 0;
-    while (waited < 5000) {
-        if (all_ready(base)) break;
-        if (waited % 200 == 0) LOGI("waiting decrypt [%x]=%08x", kPatches[0].off, rd32(base + kPatches[0].off));
-        usleep(1000);
-        waited++;
-    }
-    LOGI("post-wait words: %08x %08x %08x waited=%dms", rd32(base + kPatches[0].off),
-         rd32(base + kPatches[1].off), rd32(base + kPatches[3].off), waited);
-    apply_all(base, true);
-    for (int i = 0; i < 300; i++) {
-        for (int j = 0; j < kPatchCount; j++) {
-            uint32_t w = rd32(base + kPatches[j].off);
-            if (w != kPatches[j].val) {
-                LOGI("word changed off=%x -> %08x, re-patch", kPatches[j].off, w);
-                ensure_rwx(base + kPatches[j].off);
-                *(volatile uint32_t *) (base + kPatches[j].off) = kPatches[j].val;
-                __builtin___clear_cache((char *) (base + kPatches[j].off), (char *) (base + kPatches[j].off) + 4);
+    bool done[3] = {false, false, false};
+    int waited[3] = {0, 0, 0};
+    for (int it = 0; it < 6000; it++) {
+        bool all_done = true;
+        for (int i = 0; i < kNSite; i++) {
+            if (done[i]) continue;
+            uint64_t cur = rd64(base + g_sites[i].off);
+            if (cur == g_sites[i].exp) {
+                apply_site(base, i, true);
+                done[i] = true;
+            } else if (cur == g_sites[i].val) {
+                done[i] = true;
+            } else {
+                all_done = false;
             }
         }
-        usleep(20000);
+        if (all_done) break;
+        if (it % 200 == 0) LOGI("waiting decrypt: off0=%08x off1=%08x off2=%08x",
+                                rd32(base + 0x32cf0), rd32(base + 0x3380c), rd32(base + 0x338a0));
+        usleep(1000);
     }
-    LOGI("watcher done words: %08x %08x %08x", rd32(base + kPatches[0].off),
-         rd32(base + kPatches[1].off), rd32(base + kPatches[3].off));
+    for (int i = 0; i < kNSite; i++) LOGI("site off=%x done=%d", g_sites[i].off, (int) done[i]);
+
+    // re-patch if overwritten
+    int extra = 0;
+    for (int it = 0; it < 3000; it++) {
+        for (int i = 0; i < kNSite; i++) {
+            uint64_t cur = rd64(base + g_sites[i].off);
+            if (cur != g_sites[i].val) {
+                apply_site(base, i, true);
+                extra++;
+            }
+        }
+        usleep(10000);
+    }
+    LOGI("watcher done extra=%d", extra);
     return nullptr;
 }
 

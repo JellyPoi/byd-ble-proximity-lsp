@@ -27,7 +27,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static final String TAG = "BydProxMod: ";
     private static final String TARGET = "com.byd.aeri.caranywhere";
 
-    private static final boolean DO_HOOKS = false; // 0.1a: null-module test (log only, no hookAllMethods, no probe)
+    private static final boolean DO_HOOKS = true; // 0.2: hook Instrumentation.callApplicationOnCreate and probe BLE classes (main process only)
     private static volatile boolean probed = false;
 
     private static void log(String s) {
@@ -45,6 +45,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
         log("E2 injected proc=" + lp.processName + " pid=" + Process.myPid()
                 + " main=" + mainProc + " lpCl=" + (lp.classLoader != null));
 
+        if (!mainProc) { log("E3 skip non-main process " + lp.processName); return; }
         if (!DO_HOOKS) { log("E2 null-module mode: no hook installed"); return; }
         try {
             XposedBridge.hookAllMethods(Instrumentation.class, "callApplicationOnCreate",

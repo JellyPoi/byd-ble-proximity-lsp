@@ -64,3 +64,31 @@
 - 已装/启用：ZYGISK Next 1.5.3（enable）、Vector 2.2（enable，`com.byd.proxmod` enabled + scope BYD）、`byd_shell_patch` v0.1。
 - 残留未清：EdXposed Manager（`org.meowcat.edxposed.manager`）、`/data/adb/edxp`、`/data/misc/edxp_GfbTncg6pnnzz9vQ`、`/data/local/tmp/*` 若干。
 - 备份：boot/recovery `<TOOLS>/3t_backup/boot_backup_30700_20261224.img` 等；`fix_dex2oat_flags.sh` 仍在。
+
+## 6. 下午续测（13:47–14:05）：主进程能长期存活，但多数启动仍会崩 + E3 尝试未成功
+- **长期存活实证**：07:11 那次的主进程 `pid 4642`（Vector + BydProxMod v0.1a + 三处补丁）一直活到 13:47 以后（**>6.5 小时**），
+  期间 `ResumedActivity` 是 `…TabManager`，无新 tombstone；`:pushservice`(7972) 也同时存活。说明这条路在“过关后的稳态”下是可行的。
+- **但启动过关率低**：多轮测试（每轮 force-stop + 重启 Activity，观察 22s）里主进程存活约 20–30%；`:tools` 子进程高频崩。
+- **原子补丁（v0.4）+ 日志跳板**：把补丁改成原子写（64 位一次写两条指令；kill_fn 用 `ldr x16,#8; br x16`+字面量、先写字面量再写指令），避免半补丁状态；
+  给 `kill_fn` 换成跳到我们 `kill_stub`（记录 `cat/magic/caller_off` 后返回）。
+  - 日志显示：存活进程里确实会触发 **xposed 检测并调用 kill_fn**：`KILL cat=0x80 magic=0xb6a2888d a3=0xfff caller_off=0x55574`，被成功拦截。
+  - 但多数崩溃发生在 **KILL 日志之前**（还有不走 kill_fn 的处置路径），或在拦截后约 2.4s 由 worker 线程崩。
+- **剩余崩溃形态（tombstone 证据）**：
+  1. **主线程、打补丁后 10–60ms**：pc=`libDexHelper+0x7b438`（`ldr x26,[x8,x24,lsl #3]`）或 `+0x7b358`（`str x25,[x9,w8,sxtw #3]`），
+     都在同一个“路径/规则字符串解析 + 容器插入”代码区（0x7b180–0x7b37c 一带，外层还有 `0x7b380` 的入口）。
+     该处 `vector` 容器结构在栈上、内容未初始化/损坏（count 字段读成了 0x6f…/0x48… 等随机值），
+     fault addr 呈 `0x6fdxxxxx`（同一 boot 内多次完全相同低地址特征，如 0x6fdbd70e8b）或固定值 `0x7d8831eaf8`。
+     固定 sp（如 `0x7fc546ea50`）→ 像是**确定性的某条代码路径用了一个未初始化的局部容器**，而非随机内存踩踏。
+  2. **worker 线程、KILL 拦截后 ~2.4s**：`pc=0x3018dc9d40 / 0x3018ccdd40`（跳向非法地址），`lr` 指向 `libDexHelper+0xafd04`，
+     对应 0xafd00 处的 `bl 0x2dcd0`（PLT trampoline，GOT 槽 0x101d40）。正常进程里该 GOT 值 = `base+0xaf5dc`（库内函数指针），
+     崩溃时变成了 `0x3018dc9d40` → **GOT/内部函数指针表被破坏**（像壳自毁/反篡改处置，或内部状态已被破坏）。
+  3. 偶发旧式 `0x88c`（xposed kill）仍见：发生在 watcher 尚未把 kill_fn 打上补丁的窗口（v0.3 等全部点一起就绪，v0.4 改为按点独立后就绪）。
+- **E3 尝试（BydProxModule v0.2）**：`DO_HOOKS=true`、仅主进程 hook `Instrumentation.callApplicationOnCreate` 再 probe 9 个 BLE 类；
+  装到 3T（`com.byd.proxmod` 新路径，Vector 自动更新 apk_path、enabled+scope 保持）。5 次尝试全部未成功：
+  - 日志可见 `BydProxMod: E2 hook Instrumentation.callApplicationOnCreate installed`（说明 hook 本身安装成功），
+    但随后 ~40ms 内主进程崩（4 次 fault `0x6fdb…` = 上述 0x7b358 型），第 5 次 0.44s 后 worker 线程 `0x88c` 崩。`probe` 从未执行到。
+- **判断**：壳有**不止 kill_fn 的多套处置/自毁路径**（不走 kill_fn 的数据结构破坏、GOT 破坏、另有 0x88c 路径）。
+  靠“补 3 个函数”已能把部分进程（尤其主进程）推过检测并长期运行，但无法让每次启动都稳定过关；规则树/容器那处更像“检测判定/上报数据组装”被中断后走入异常路径。
+- **当前 3T 状态（已回干净基线）**：`zygisksu`（ZN）启用；`zygisk_vector`（Vector）与 `byd_shell_patch` 均带 `disable`；BYD 正常启动存活（pid 3938）。
+  安装的 proxmod 为 v0.2（DO_HOOKS=true），Vector db 里 `com.byd.proxmod` 仍 enabled + scope BYD（Vector 已禁用故不会注入）。
+  注意：`components/lsp_module/build.sh` 每次构建会清空 `build/`，v0.1/v0.1a 的 apk 已被覆盖删除（v0.2 在）。

@@ -15,6 +15,8 @@
 - **设备现状**：ZN 启用、Vector 启用（proxmod enabled+scope）、byd_shell_patch 已装；Riru/EdXposed 已删；frida-server 已 kill（二进制在 /data/local/tmp）。残留：EdXposedManager app、/data/adb/edxp、/data/misc/edxp_*。
 - **下一步**：稳定化（0x7b308 崩溃：疑自检或时机竞争 → 试延迟/少打/跳过该函数）；稳定后 DO_HOOKS=true 做 E3；备选小米 13。
 
+**14:05 追加（docs/09 §6）**：主进程确能长期存活（07:11 的 pid 4642 活到 13:47 以后、>6.5h，前台 TabManager，带 Vector+BydProxMod），但启动过关率仅 ~20–30%。kill_fn 加日志跳板后看到 `KILL cat=0x80 magic=0xb6a2888d` 被成功拦截，但还有**不走 kill_fn 的处置路径**：① 主线程补丁后 10–60ms 崩在 libDexHelper+0x7b438/0x7b358（规则/路径字符串解析+容器插入，局部 vector 未初始化，fault 0x6fd…）；② worker 线程在拦截后 ~2.4s 跳到非法地址（GOT 槽 0x101d40 被改成 0x3018dc9d40）；③ 偶发补丁前窗口内 0x88c。BydProxModule v0.2（DO_HOOKS=true、主进程 hook Instrumentation + 探测 BLE）5 次尝试全未过关（hook 安装日志可见，~40ms 后崩）→ E3 未执行到。**设备已回干净基线**：Vector、byd_shell_patch 带 `disable`，ZN 启用，BYD 正常启动存活（pid 3938）。模块 v0.2 已装（Vector 内 enabled+scope，但因 Vector 禁用不生效）。
+
 > **新 APP 叫法**：用户 03:19 定——中文暂时就叫「守候端」（新方案的这个），新英文项目名 `byd-ble-proximity-lsp`，APP 正式名字以后再说，不必过度纠结。
 
 ## 决策记录
