@@ -28,6 +28,7 @@
 - 后台静默连接 `BydBleChannelManager.triggerBackgroundSilentBtConnect(activity)` 会被拦：未登录 / 蓝牙关 / 定位关 / 不可自动连接。
 
 ## 2. v0.4 模块改了什么（`components/lsp_module`，已装并生效）
+- `BtKeyService.onRecvActionAuthSuccess` 的 hook 单独安装并在日志里打计数（实测 `W installed BtSvc.onRecvActionAuthSuccess hooks=1`，02:04 重编译安装后确认）。
 - watch 增补：`ChanMgr.triggerBtConnect`、`BtSvc.requestConnect/prepareConnect/onChannelReady/onSendBtKeyCmd/stopScanLe`、`Frame = FrameSendRecvWrapper.sendFrameData/sendFrameDataV2/onResponseSuccess`（打字节 hex）。安装结果：`rssi 17/17 · BtSvc 22/22 · ChanMgr 9/9 · BleMgr 6/6 · Frame 3/3`。
 - **命令通道**：模块在官方进程里动态注册广播接收器 `com.byd.proxmod.CMD`（`RECEIVER_EXPORTED`），extra `cmd`：
   `status | connect | rssi_start | rssi_stop | rssi_read | send (int extra id) | exp`。

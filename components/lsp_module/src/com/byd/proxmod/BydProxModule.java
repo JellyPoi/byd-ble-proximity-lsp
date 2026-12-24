@@ -293,7 +293,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             // ---- auth success: the connect + auth finished; hook for H3 experiment ----
             try {
                 Class<?> svc = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
-                XposedBridge.hookAllMethods(svc, "onRecvActionAuthSuccess", new XC_MethodHook() {
+                java.util.Set<XC_MethodHook.Unhook> us = XposedBridge.hookAllMethods(svc, "onRecvActionAuthSuccess", new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam p) {
                         try {
@@ -304,6 +304,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
                         }
                     }
                 });
+                log("W installed BtSvc.onRecvActionAuthSuccess hooks=" + (us == null ? -1 : us.size()));
             } catch (Throwable t) {
                 logE("hook onRecvActionAuthSuccess", t);
             }
