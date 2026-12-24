@@ -1,0 +1,2194 @@
+package com.byd.proxguard;
+
+import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.le.ScanRecord;
+import android.bluetooth.le.ScanResult;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.location.Location;
+import android.location.LocationManager;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.ParcelUuid;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.SparseArray;
+
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Guard app G: FSM + IPC per docs/14 v0.7 (anchored thresholds, PI coarse / LINK fine,
+ * loiter/ArmGate/unlockArmed, cooldown & backoff with door-side BREAK_STRONG,
+ * lock-state linkage s8.1 incl. four-condition manual_lock).
+ * All state mutation happens on one HandlerThread ("guard-fsm").
+ */
+public final class GuardEngine {
+    public static final int ST_IDLE = 0, ST_ARMED = 1, ST_NEAR = 2, ST_LAUNCHED = 3, ST_WATCH_LEFT = 4, ST_COOLDOWN = 5;
+    public static final String[] ST_NAMES = {"IDLE", "ARMED", "NEAR", "LAUNCHED", "WATCH_LEFT", "COOLDOWN"};
+
+    private static final String ACTION_CMD = "com.byd.proxmod.CMD";
+    private static final String PKG_APP = "com.byd.aeri.caranywhere";
+    private static final String ACT_MAIN = "com.byd.aeri.caranywhere/com.byd.aeri.splash.module_splash.activity.SeaLaunchActivity";
+
+    private static volatile GuardEngine sInst = null;
+    private static final SecureRandom RND = new SecureRandom();
+
+    public static GuardEngine get(Context ctx) {
+        if (sInst == null) {
+            synchronized (GuardEngine.class) {
+                if (sInst == null) sInst = new GuardEngine(ctx.getApplicationContext());
+            }
+        }
+        return sInst;
+    }
+
+    public void post(Runnable r) {
+        mH.post(r);
+    }
+
+    // ---------------- fields ----------------
+    private final Context mCtx;
+    private final HandlerThread mThread;
+    private final Handler mH;
+    private final SharedPreferences mSp;
+    private Thresholds mTh;
+    private boolean mEnabled = false;
+    private boolean mAnchorPreheat = false;
+    private boolean mFgsWindowOnPull = false;
+    private boolean mPiNearFallback = true;
+    private BleScan mScan;
+    private ArmGate mGate;
+    private BroadcastReceiver mBtReceiver;
+    private volatile String mStatusText = "";
+
+    // ---- runtime state (fsm thread only, except persisted) ----
+    private int mState = ST_IDLE;
+    private boolean mUnlockArmed = true;
+    private long mLastIssueAt = 0;            // last UNLOCK sent (NEAR_COOLDOWN 10 s)
+    private long mLastUnlockAckAt = 0;        // last CMD_RESULT(9001,result=1) ok
+    private boolean mSeenLock1AfterAck = false;
+    private int mLastKnownLock = 0;           // 0 unknown, 1 UNLOCK, 2 LOCKED
+    private long mLastLockAt = 0;
+    private long mLastLockCmdAt = 0;          // last LOCK(9002) command we sent
+    private int mBackoffLevel = 0;
+    private long mBackoffUntil = 0;
+    private long mLastAmStartAt = 0;
+    private long mCooldownUntil = 0;
+    private String mCooldownReason = "";
+    private String mLastError = "";
+    private boolean mRootOk = false;
+    private boolean mRootChecked = false;
+    private String mAutoMac = "";
+    private byte[] mAutoMacBytes = null;
+    private boolean mMotionActive = false;
+    private long mBootOkAt = 0;
+    private long mLastPreheatAt = 0;
+
+    // PI samples
+    private final ArrayList<Integer> mPiWin = new ArrayList<Integer>();
+    private long mLastPiAt = 0;
+    private long mLastPiRawAt = 0;
+    private int mLastPiRssi = -127;
+    private long mScanStartedAt = 0;
+    private boolean mOutlierHold = false;
+    private boolean mGapLogged = false;
+    private int mPiWeakStreak = 0;
+    private int mPiNearStreak = 0;
+    private long mLastNearIgnoredLogAt = 0;
+    private int mScanFailCount = 0;
+    private long mScanRetryAt = 0;
+
+    // LINK samples
+    private final ArrayList<Integer> mLinkWin = new ArrayList<Integer>();
+    private long mLastLinkAt = 0;
+    private long mLastRssiTs = -1;
+    private int mLastLinkRssi = -127;
+    private int mFastStreak = 0, mNormalStreak = 0, mWeakStreak = 0;
+    private boolean mLinkStaleLogged = false;
+    private boolean mLinkLost = false;
+
+    // session / module state
+    private long mLastSessAt = 0;
+    private boolean mSessAlive = false;
+    private boolean mAuthOk = false;
+    private long mAuthOkAt = 0;
+    private long mLastCmdAt = 0;
+    private boolean mConn = false, mReady = false, mSuccess = false, mRssiMon = false;
+    private float mAvg = 0f;
+    private int mSampleN = 0;
+    private boolean mUnsupported = false;
+    private String mModVer = "";
+    private int mAppVc = -1;
+    private int mConnState = -1;
+    private long mLastRssiStartAskAt = 0;
+
+    // NEAR / LAUNCHED flow
+    private long mNearStartedAt = 0;
+    private int mAmStartAttempts = 0;
+    private long mLastAmStartCalledAt = 0;
+    private boolean mAmStartInFlight = false;
+    private boolean mPidofChecking = false;
+    private long mGateDeadline = 0;
+    private boolean mConnectSent = false;
+    private long mConnectSentAt = 0;
+    private int mConnectAttempts = 0;
+    private long mNextConnectAt = 0;
+    private int mConnFailCount = 0;
+    private boolean mNearIssuedUnlock = false;
+
+    // UNLOCK phases: 0 none, 1 sent awaiting CMD_RESULT, 2 timed out awaiting LOCKSTATE LOCK,
+    // 3 retry scheduled, 4 retry sent awaiting CMD_RESULT
+    private int mUnlockPhase = 0;
+    private long mUnlockSentAt = 0;
+    private int mUnlockRetryCount = 0;
+    private long mUnlockRetryAt = 0;
+    private boolean mUnlockWaitLockstate = false;
+    private long mUnlockLockstateAt = 0;
+    private int mState7Phase = 0;             // 0 none, 1 waiting PING status
+    private long mState7At = 0;
+
+    // WATCH_LEFT
+    private long mWatchStartedAt = 0;
+    private long mRelinkNextAt = 0;
+    private int mRelinkAttempts = 0;
+
+    // lock pull
+    private int mLockQueryPurpose = 0;        // 0 none, 1 pre-lock LOCKSTATE
+    private long mLockQueryAt = 0;
+    private boolean mLockCmdPending = false;
+    private long mLockSentAt = 0;
+    private int mLockAttempts = 0;
+    private long mLockRetryAt = 0;
+
+    private long mLastAbortAt = 0;
+
+    // IPC
+    private String mNonce = "";
+    private int mLastSeq = 0;
+    private int mCmdSeq = 0;
+
+    // FGS window
+    private long mFgsUntil = 0;
+
+    private final Runnable mTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!mEnabled) return;
+            try {
+                tick();
+            } catch (Throwable t) {
+                GuardLog.e("tick ex " + t);
+            }
+            if (mEnabled) mH.postDelayed(this, 1000L);
+        }
+    };
+
+    private GuardEngine(Context ctx) {
+        mCtx = ctx;
+        mThread = new HandlerThread("guard-fsm");
+        mThread.start();
+        mH = new Handler(mThread.getLooper());
+        mSp = mCtx.getSharedPreferences("guard", Context.MODE_PRIVATE);
+        loadConfig();
+        restoreRuntime();
+        mScan = new BleScan(mCtx, new BleScan.Listener() {
+            @Override
+            public void onBatch(List<ScanResult> list, String src) {
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        handlePiBatch(list, src);
+                    }
+                });
+            }
+
+            @Override
+            public void onScanError(final int code, final String src) {
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        GuardLog.w("scan error code=" + code + " src=" + src);
+                    }
+                });
+            }
+        });
+        mGate = new ArmGate(mCtx, mH, new ArmGate.Callback() {
+            @Override
+            public void onMotion(final String why) {
+                onArmMotion(why);
+            }
+
+            @Override
+            public void onStill() {
+                onArmStill();
+            }
+        });
+        rotateNonce();
+        mH.post(new Runnable() {
+            @Override
+            public void run() {
+                registerBtReceiver();
+                GuardLog.i("engine init enabled=" + mEnabled + " armed=" + mUnlockArmed + " lastLock=" + mLastKnownLock);
+                if (mEnabled) {
+                    startTicker();
+                    sendCmd("PING");
+                }
+            }
+        });
+    }
+
+    // ---------------- config / persistence ----------------
+
+    private void loadConfig() {
+        mEnabled = mSp.getBoolean("enabled", false);
+        int u = mSp.getInt("unlock_fire", Thresholds.DEFAULT_UNLOCK_FIRE);
+        int l = mSp.getInt("lock_fire", Thresholds.DEFAULT_LOCK_FIRE);
+        mTh = Thresholds.of(u, l);
+        mAnchorPreheat = mSp.getBoolean("anchor_preheat", false);
+        mFgsWindowOnPull = mSp.getBoolean("fgs_window_on_pull", false);
+        mPiNearFallback = mSp.getBoolean("pi_near_fallback", true);
+        mAutoMac = mSp.getString("auto_mac", "");
+        parseAutoMac(mAutoMac);
+    }
+
+    private void restoreRuntime() {
+        mUnlockArmed = mSp.getBoolean("rt_armed", true);
+        mLastKnownLock = mSp.getInt("rt_last_lock", 0);
+        mLastLockAt = fromWall(mSp.getLong("rt_last_lock_wall", 0));
+        mLastUnlockAckAt = fromWall(mSp.getLong("rt_unlock_ack_wall", 0));
+        mSeenLock1AfterAck = mSp.getBoolean("rt_seen_lock1", false);
+        mLastLockCmdAt = fromWall(mSp.getLong("rt_last_lock_cmd_wall", 0));
+        mBackoffLevel = mSp.getInt("rt_backoff_level", 0);
+        mBackoffUntil = fromWall(mSp.getLong("rt_backoff_until_wall", 0));
+        mLastIssueAt = fromWall(mSp.getLong("rt_last_issue_wall", 0));
+        mLastAmStartAt = fromWall(mSp.getLong("rt_last_am_start_wall", 0));
+    }
+
+    private void persistRuntime(long now) {
+        mSp.edit()
+                .putBoolean("rt_armed", mUnlockArmed)
+                .putInt("rt_last_lock", mLastKnownLock)
+                .putLong("rt_last_lock_wall", toWall(now, mLastLockAt))
+                .putLong("rt_unlock_ack_wall", toWall(now, mLastUnlockAckAt))
+                .putBoolean("rt_seen_lock1", mSeenLock1AfterAck)
+                .putLong("rt_last_lock_cmd_wall", toWall(now, mLastLockCmdAt))
+                .putInt("rt_backoff_level", mBackoffLevel)
+                .putLong("rt_backoff_until_wall", toWall(now, mBackoffUntil))
+                .putLong("rt_last_issue_wall", toWall(now, mLastIssueAt))
+                .putLong("rt_last_am_start_wall", toWall(now, mLastAmStartAt))
+                .putInt("rt_state", mState)
+                .putLong("rt_watch_wall", mState == ST_WATCH_LEFT ? (System.currentTimeMillis() - (now - mWatchStartedAt)) : 0L)
+                .apply();
+    }
+
+    private static long toWall(long now, long elapsed) {
+        if (elapsed <= 0) return 0L;
+        return System.currentTimeMillis() - (now - elapsed);
+    }
+
+    private static long fromWall(long wall) {
+        if (wall <= 0) return 0L;
+        long el = SystemClock.elapsedRealtime() - (System.currentTimeMillis() - wall);
+        return Math.max(0L, el);
+    }
+
+    public void setEnabled(final boolean on) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                doSetEnabled(on);
+            }
+        });
+    }
+
+    private void doSetEnabled(boolean on) {
+        long now = SystemClock.elapsedRealtime();
+        if (on == mEnabled) return;
+        mEnabled = on;
+        mSp.edit().putBoolean("enabled", on).apply();
+        if (on) {
+            mState = ST_IDLE;
+            mUnlockArmed = true;
+            mLastError = "";
+            mBootOkAt = 0;
+            mUnsupported = false;
+            mLastKnownLock = 0;
+            mLastLockAt = 0;
+            mLastUnlockAckAt = 0;
+            mSeenLock1AfterAck = false;
+            mLastLockCmdAt = 0;
+            mBackoffLevel = 0;
+            mBackoffUntil = 0;
+            mCooldownUntil = 0;
+            mCooldownReason = "";
+            mLastIssueAt = 0;
+            mLastAmStartAt = 0;
+            mLastAbortAt = 0;
+            mLockQueryPurpose = 0;
+            mLockCmdPending = false;
+            mLinkLost = false;
+            resetNearFlow();
+            clearPiWindow();
+            clearLinkWin();
+            rotateNonce();
+            persistRuntime(now);
+            GuardLog.i("guard ENABLED");
+            startTicker();
+            if (bootCheckNow()) {
+                startAfterBootGate(now);
+            } else {
+                GuardLog.i("waiting boot gate (elapsed=" + (SystemClock.elapsedRealtime() / 1000) + "s buildType=" + buildType() + ")");
+            }
+            sendCmd("PING");
+            updateStatus(now);
+        } else {
+            GuardLog.i("guard disabling");
+            stopFgsWindowIfAny();
+            if (mSessAlive || mAuthOk) {
+                sendCmd("RSSI_STOP");
+                sendCmd("DISCONNECT");
+            }
+            forceStopApp("guard disabled");
+            stopPiScan();
+            if (mGate != null) mGate.stop();
+            resetNearFlow();
+            mLockQueryPurpose = 0;
+            mLockCmdPending = false;
+            mLockRetryAt = 0;
+            mState = ST_IDLE;
+            mUnlockArmed = true;
+            mBackoffLevel = 0;
+            mBackoffUntil = 0;
+            mCooldownUntil = 0;
+            mFgsUntil = 0;
+            persistRuntime(SystemClock.elapsedRealtime());
+            updateStatus(SystemClock.elapsedRealtime());
+        }
+    }
+
+    public void applyConfig(final int unlockFire, final int lockFire, final boolean preheat,
+                            final boolean fgsWindow, final boolean piNear) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                int u = unlockFire, l = lockFire;
+                boolean invalid = !Thresholds.validAnchors(u, l);
+                if (invalid) {
+                    u = Thresholds.DEFAULT_UNLOCK_FIRE;
+                    l = Thresholds.DEFAULT_LOCK_FIRE;
+                    GuardLog.w("anchors invalid (" + unlockFire + "/" + lockFire + ") -> defaults");
+                }
+                mTh = Thresholds.of(u, l);
+                mAnchorPreheat = preheat;
+                mFgsWindowOnPull = fgsWindow;
+                mPiNearFallback = piNear;
+                mSp.edit().putInt("unlock_fire", u).putInt("lock_fire", l)
+                        .putBoolean("anchor_preheat", preheat)
+                        .putBoolean("fgs_window_on_pull", fgsWindow)
+                        .putBoolean("pi_near_fallback", piNear).apply();
+                GuardLog.i("config anchors UNLOCK_FIRE=" + mTh.unlockFire + " LOCK_FIRE=" + mTh.lockFire
+                        + " -> PREP=" + mTh.unlockPrep + " PULL=" + mTh.pullAbs + " GATE=" + mTh.connectGate
+                        + " LOCK_PREP=" + mTh.lockPrep + " FAST=" + mTh.nearFast + " BREAK=" + mTh.breakStrong
+                        + " preheat=" + preheat + " fgsWindow=" + fgsWindow + " piNear=" + piNear);
+                updateStatus(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public Thresholds thresholds() {
+        return mTh;
+    }
+
+    public boolean isEnabled() {
+        return mEnabled;
+    }
+
+    public String statusText() {
+        return mStatusText;
+    }
+
+    public int state() {
+        return mState;
+    }
+
+    private void startTicker() {
+        mH.removeCallbacks(mTickRunnable);
+        mH.postDelayed(mTickRunnable, 200L);
+    }
+
+    private void startAfterBootGate(long now) {
+        mGate.start();
+        long watchWall = mSp.getLong("rt_watch_wall", 0);
+        if (mState == ST_IDLE && mSp.getInt("rt_state", ST_IDLE) == ST_WATCH_LEFT && watchWall > 0
+                && System.currentTimeMillis() - watchWall < Thresholds.WATCH_LEFT_MAX_MS) {
+            mState = ST_WATCH_LEFT;
+            mWatchStartedAt = fromWall(watchWall);
+            mAuthOk = true;
+            mLastLinkAt = now;
+            mLinkLost = false;
+            mLinkStaleLogged = false;
+            GuardLog.i("restored WATCH_LEFT (age " + ((System.currentTimeMillis() - watchWall) / 1000) + "s)");
+            sendCmd("PING");
+        } else {
+            mState = ST_ARMED;
+            GuardLog.i("-> ARMED (start)");
+            startPiScan();
+        }
+        persistRuntime(now);
+        updateStatus(now);
+    }
+
+    // ---------------- boot gate / env ----------------
+
+    private String buildType() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object v = sp.getMethod("get", String.class).invoke(null, "ro.build.type");
+            return String.valueOf(v);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private boolean bootCheckNow() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String bc = (String) sp.getMethod("get", String.class).invoke(null, "sys.boot_completed");
+            String bt = String.valueOf(sp.getMethod("get", String.class).invoke(null, "ro.build.type"));
+            boolean ok = "1".equals(bc) && "user".equals(bt) && SystemClock.elapsedRealtime() >= 40000L;
+            if (ok) {
+                mBootOkAt = SystemClock.elapsedRealtime();
+                GuardLog.i("boot gate ok: ro.build.type=user elapsed=" + (SystemClock.elapsedRealtime() / 1000) + "s");
+            }
+            return ok;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean bootReady() {
+        return mBootOkAt > 0;
+    }
+
+    private boolean btOn() {
+        try {
+            BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
+            return ad != null && ad.isEnabled();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean locationOn() {
+        try {
+            LocationManager lm = (LocationManager) mCtx.getSystemService(Context.LOCATION_SERVICE);
+            return lm != null && lm.isLocationEnabled();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean notifGranted() {
+        try {
+            return mCtx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private boolean batteryIgnored() {
+        try {
+            PowerManager pm = (PowerManager) mCtx.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(mCtx.getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void registerBtReceiver() {
+        if (mBtReceiver != null) return;
+        mBtReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int st = intent == null ? -1 : intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleBtState(st);
+                    }
+                });
+            }
+        };
+        mCtx.registerReceiver(mBtReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+    }
+
+    private void handleBtState(int st) {
+        GuardLog.i("BT state=" + st + " state=" + ST_NAMES[mState]);
+        if (st == BluetoothAdapter.STATE_ON) {
+            if (mEnabled && mState == ST_ARMED && bootReady() && !mScan.isPiScanning()) startPiScan();
+        } else if (st == BluetoothAdapter.STATE_OFF) {
+            stopFgsWindowIfAny();
+            if (mScan.isPiScanning()) {
+                mScan.stopPi();
+                GuardLog.w("PI scan stopped (BT off)");
+            }
+        }
+    }
+
+    // ---------------- ArmGate callbacks ----------------
+
+    private void onArmMotion(String why) {
+        long now = SystemClock.elapsedRealtime();
+        mMotionActive = true;
+        GuardLog.i("ArmGate motion (" + why + ")");
+        if (!mEnabled) return;
+        if (mState == ST_IDLE) {
+            if (!bootReady()) {
+                GuardLog.w("motion but boot gate not ready");
+                return;
+            }
+            mState = ST_ARMED;
+            GuardLog.i("-> ARMED (motion)");
+            startPiScan();
+            maybePreheat(now);
+        } else if (mState == ST_ARMED || mState == ST_COOLDOWN) {
+            if (!mScan.isPiScanning()) startPiScan();
+            maybePreheat(now);
+        } else {
+            GuardLog.i("session active, disarm deferred");
+        }
+        updateStatus(now);
+    }
+
+    private void onArmStill() {
+        long now = SystemClock.elapsedRealtime();
+        mMotionActive = false;
+        GuardLog.i("ArmGate still (10 min)");
+        if (!mEnabled) return;
+        if (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT) {
+            GuardLog.i("session active, disarm deferred");
+            return;
+        }
+        stopFgsWindowIfAny();
+        stopPiScan();
+        if (mState != ST_IDLE) {
+            mState = ST_IDLE;
+            GuardLog.i("-> IDLE (still)");
+        }
+        updateStatus(now);
+    }
+
+    private void maybePreheat(long now) {
+        if (!mAnchorPreheat || !mUnlockArmed) return;
+        if (now < mBackoffUntil) return;
+        if (mLastPreheatAt > 0 && now - mLastPreheatAt < 600000L) return;
+        try {
+            long lat = mSp.getLong("anchor_lat_e6", Long.MIN_VALUE);
+            long lng = mSp.getLong("anchor_lng_e6", Long.MIN_VALUE);
+            long at = mSp.getLong("anchor_at", 0);
+            if (lat == Long.MIN_VALUE || at == 0 || System.currentTimeMillis() - at > 30L * 86400000L) {
+                GuardLog.i("preheat skipped: no anchor");
+                return;
+            }
+            LocationManager lm = (LocationManager) mCtx.getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null) return;
+            Location cur = lastLocation(lm);
+            if (cur == null) {
+                GuardLog.i("preheat skipped: no current location");
+                return;
+            }
+            float[] d = new float[1];
+            Location.distanceBetween(lat / 1e6, lng / 1e6, cur.getLatitude(), cur.getLongitude(), d);
+            if (d[0] <= 150f) {
+                mLastPreheatAt = now;
+                GuardLog.i("preheat: " + (int) d[0] + "m <= 150m -> am start");
+                doAmStart(now, "anchor preheat");
+            } else {
+                GuardLog.i("preheat skipped: " + (int) d[0] + "m > 150m");
+            }
+        } catch (Throwable t) {
+            GuardLog.w("preheat ex " + t);
+        }
+    }
+
+    private Location lastLocation(LocationManager lm) {
+        Location best = null;
+        try {
+            for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+                try {
+                    Location l = lm.getLastKnownLocation(p);
+                    if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
+                } catch (Throwable t) {
+                }
+            }
+        } catch (Throwable t) {
+        }
+        return best;
+    }
+
+    private void recordAnchorLocation() {
+        try {
+            LocationManager lm = (LocationManager) mCtx.getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null) return;
+            Location cur = lastLocation(lm);
+            if (cur != null) {
+                mSp.edit().putLong("anchor_lat_e6", (long) (cur.getLatitude() * 1e6))
+                        .putLong("anchor_lng_e6", (long) (cur.getLongitude() * 1e6))
+                        .putLong("anchor_at", System.currentTimeMillis()).apply();
+                GuardLog.i("anchor location recorded");
+            }
+        } catch (Throwable t) {
+        }
+    }
+
+    // ---------------- tick ----------------
+
+    private void tick() {
+        long now = SystemClock.elapsedRealtime();
+        if (mBootOkAt == 0) {
+            if (!bootCheckNow()) {
+                updateStatus(now);
+                return;
+            }
+            startAfterBootGate(now);
+        }
+
+        // 1. session liveness (HB 1 Hz during session, HELLO on PING)
+        if (mSessAlive && now - mLastSessAt > Thresholds.HB_DEAD_MS) {
+            mSessAlive = false;
+            GuardLog.w("SESSION LOST (no HELLO/HB for " + (now - mLastSessAt) + "ms)");
+        }
+        // 2. keepalive PING in session states (keeps M's lastGuardCmdAt fresh -> HB 1 Hz)
+        if ((mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT)
+                && now - mLastCmdAt >= Thresholds.PING_KEEPALIVE_MS) {
+            sendCmd("PING");
+        }
+        // 3. PI silence / no-sample gap (only while PI scanning and LINK not active)
+        boolean linkActive = (mState == ST_WATCH_LEFT && !mLinkLost);
+        if (mScan.isPiScanning() && !linkActive) {
+            long ref = Math.max(mScanStartedAt, mLastPiRawAt);
+            if (mLastPiRawAt == 0) ref = mScanStartedAt;
+            long gap = now - ref;
+            if (gap >= Thresholds.PI_NO_SAMPLE_GAP && !mGapLogged) {
+                mGapLogged = true;
+                mPiWin.clear();
+                mPiWeakStreak = 0;
+                mOutlierHold = false;
+                GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000) + "s: clear window only (not LEFT, no re-arm)");
+                if (mState == ST_WATCH_LEFT && mLinkLost) {
+                    onLeftConfirmed(now, "no-sample-fallback");
+                }
+            }
+            if (gap >= Thresholds.SILENCE_REARM_MS && !mUnlockArmed && !mSessAlive) {
+                mUnlockArmed = true;
+                persistRuntime(now);
+                GuardLog.i("silence re-arm: no sample for " + (gap / 1000) + "s -> unlockArmed=true");
+            }
+        }
+        // 4. cooldown expiry
+        if (mState == ST_COOLDOWN && now >= mCooldownUntil) {
+            mState = ST_ARMED;
+            mCooldownUntil = 0;
+            String r = mCooldownReason;
+            mCooldownReason = "";
+            GuardLog.i("cooldown end (" + r + ") -> ARMED");
+            if (mEnabled && !mScan.isPiScanning()) startPiScan();
+        }
+        // 5. NEAR / LAUNCHED
+        if (mState == ST_NEAR) tickNear(now);
+        if (mState == ST_LAUNCHED) tickLaunched(now);
+        // 6. unlock phases
+        tickUnlock(now);
+        // 7. lock query / lock cmd
+        if (mLockQueryPurpose == 1 && now - mLockQueryAt > Thresholds.LOCKSTATE_TIMEOUT_MS) {
+            resolvePrelockQuery(-1, now, "timeout");
+        }
+        if (mLockCmdPending && now - mLockSentAt > Thresholds.LOCK_TIMEOUT_MS) {
+            onLockTimeout(now);
+        }
+        if (mLockRetryAt > 0 && now >= mLockRetryAt) {
+            mLockRetryAt = 0;
+            sendLockCmd(now);
+        }
+        // 8. WATCH_LEFT
+        if (mState == ST_WATCH_LEFT) tickWatch(now);
+        // 9. FGS window expiry
+        if (mFgsUntil > 0 && now >= mFgsUntil) stopFgsWindowIfAny();
+        // 10. scan retry
+        if (mScanRetryAt > 0 && now >= mScanRetryAt) {
+            mScanRetryAt = 0;
+            startPiScan();
+        }
+        updateStatus(now);
+    }
+
+    private void tickNear(long now) {
+        if (mConnectSent) return;
+        if (mSessAlive) {
+            if (mGateDeadline == 0) {
+                onSessionReady(now);
+            } else if (now > mGateDeadline) {
+                gateTimeout(now);
+            }
+            return;
+        }
+        if (mAmStartInFlight || mPidofChecking) return;
+        if (mAmStartAttempts == 0) {
+            doAmStart(now, "PULL");
+            return;
+        }
+        long since = now - mLastAmStartCalledAt;
+        if (mAmStartAttempts <= Thresholds.AM_START_RETRIES) {
+            if (since >= LockRules.amStartRetryDelayMs(mAmStartAttempts)) {
+                doAmStart(now, "retry " + mAmStartAttempts);
+            }
+        } else if (since >= 8000L) {
+            mPidofChecking = true;
+            RootShell.exec("pidof " + PKG_APP, new RootShell.Cb() {
+                @Override
+                public void onDone(final int code, final String out) {
+                    post(new Runnable() {
+                        @Override
+                        public void run() {
+                            mPidofChecking = false;
+                            if (mState != ST_NEAR || mConnectSent) return;
+                            boolean alive = out != null && out.trim().length() > 0;
+                            mLastError = alive ? "模块未加载（App 在跑但无 HELLO）" : "App 启动失败/被杀";
+                            GuardLog.w("no session after am start x4: pidof alive=" + alive + " -> cooldown 60s");
+                            enterCooldown(SystemClock.elapsedRealtime(), Thresholds.COOLDOWN_MS, "no session");
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    private void tickLaunched(long now) {
+        if (mAuthOk) return;
+        if (mNextConnectAt > 0) {
+            if (now >= mNextConnectAt) {
+                mNextConnectAt = 0;
+                sendConnect(now, "retry");
+            }
+        } else if (mConnectSent && now - mConnectSentAt > Thresholds.AUTH_TIMEOUT_MS) {
+            onConnectTimeout(now);
+        }
+    }
+
+    private void tickUnlock(long now) {
+        if (mState7Phase == 1 && now - mState7At > 400L) {
+            mState7Phase = 0;
+            if (!mSuccess) {
+                GuardLog.w("state7: success=false -> reconnect (CONNECT)");
+                if (mState == ST_LAUNCHED || mState == ST_NEAR) sendConnect(now, "state7 reconnect");
+            } else {
+                if (mUnlockRetryCount < 1) scheduleUnlockRetry(now, 10000L, "state7");
+                else {
+                    mUnlockPhase = 0;
+                    enterCooldown(now, Thresholds.UNLOCK_FAIL_COOLDOWN_MS, "state7");
+                }
+            }
+        }
+        if ((mUnlockPhase == 1 || mUnlockPhase == 4) && now - mUnlockSentAt > Thresholds.UNLOCK_TIMEOUT_MS) {
+            if (mUnlockPhase == 1) {
+                GuardLog.w("UNLOCK timeout 1.5s -> LOCKSTATE check");
+                mUnlockPhase = 2;
+                mUnlockWaitLockstate = true;
+                mUnlockLockstateAt = now;
+                sendCmd("LOCKSTATE");
+            } else {
+                GuardLog.w("UNLOCK retry timeout 1.5s");
+                mUnlockPhase = 0;
+                mLastError = "解锁超时";
+                enterCooldown(now, Thresholds.UNLOCK_FAIL_COOLDOWN_MS, "unlock timeout");
+            }
+        } else if (mUnlockPhase == 2 && mUnlockWaitLockstate && now - mUnlockLockstateAt > Thresholds.LOCKSTATE_TIMEOUT_MS) {
+            mUnlockWaitLockstate = false;
+            GuardLog.w("UNLOCK timeout: LOCKSTATE unknown");
+            resolveUnlockUnknown(now);
+        }
+        if (mUnlockRetryAt > 0 && now >= mUnlockRetryAt) {
+            mUnlockRetryAt = 0;
+            mUnlockRetryCount++;
+            mUnlockPhase = 4;
+            mUnlockSentAt = now;
+            mLastIssueAt = now;
+            GuardLog.i("UNLOCK retry #" + mUnlockRetryCount);
+            sendCmd("UNLOCK");
+        }
+    }
+
+    private void tickWatch(long now) {
+        if (!mLinkLost) {
+            long ref = mLastLinkAt > 0 ? mLastLinkAt : mWatchStartedAt;
+            if (!mLinkStaleLogged && mAuthOk && now - ref > Thresholds.LINK_STALE_LOG_MS) {
+                mLinkStaleLogged = true;
+                GuardLog.w("LINK_STALE (5s without RSSI)");
+            }
+            if (now - ref > Thresholds.LINK_STALE_MS) {
+                onLinkLost(now, "RSSI stale 10s");
+            }
+        } else {
+            if (now >= mRelinkNextAt) relinkStep(now);
+        }
+        if (now - mWatchStartedAt >= Thresholds.WATCH_LEFT_MAX_MS) {
+            watchTimeout(now);
+        }
+    }
+
+    // ---------------- PI scan control ----------------
+
+    private void startPiScan() {
+        long now = SystemClock.elapsedRealtime();
+        if (mScan.isPiScanning()) return;
+        if (!bootReady()) {
+            GuardLog.w("scan start blocked: boot gate");
+            return;
+        }
+        if (!btOn()) {
+            GuardLog.w("scan start: bluetooth off");
+            return;
+        }
+        boolean ok = mScan.startPi();
+        if (ok) {
+            mScanStartedAt = now;
+            mLastPiRawAt = now;
+            mGapLogged = false;
+            mScanFailCount = 0;
+            mScanRetryAt = 0;
+            GuardLog.i("PI scan started (UUID filter, LOW_POWER)");
+        } else {
+            mScanFailCount++;
+            long delay = mScanFailCount == 1 ? 5000L : (mScanFailCount == 2 ? 10000L : 20000L);
+            mScanRetryAt = now + delay;
+            GuardLog.w("PI scan start FAILED (" + mScanFailCount + ") -> retry in " + (delay / 1000) + "s");
+        }
+    }
+
+    private void stopPiScan() {
+        if (mScan.isPiScanning()) {
+            mScan.stopPi();
+            GuardLog.i("PI scan stopped");
+        }
+        clearPiWindow();
+        mGapLogged = false;
+    }
+
+    private void startFgsWindow(long now) {
+        if (mFgsUntil > 0) {
+            mFgsUntil = now + Thresholds.FGS_WINDOW_MS;
+            return;
+        }
+        if (!bootReady()) return;
+        if (mScan.startFgsWindow()) {
+            mFgsUntil = now + Thresholds.FGS_WINDOW_MS;
+            GuardLog.i("FGS speed window start (<=2 min, LOW_LATENCY callback)");
+        } else {
+            GuardLog.w("FGS speed window start failed");
+        }
+    }
+
+    private void stopFgsWindowIfAny() {
+        if (mFgsUntil > 0 || mScan.isFgsOn()) {
+            mScan.stopFgsWindow();
+            mFgsUntil = 0;
+            GuardLog.i("FGS speed window stop");
+        }
+    }
+
+    // ---------------- PI samples ----------------
+
+    public void onBatchFromReceiver(final List<ScanResult> list, final String src) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                handlePiBatch(list, src);
+            }
+        });
+    }
+
+    private void handlePiBatch(List<ScanResult> list, String src) {
+        if (!mEnabled || list == null || list.isEmpty()) return;
+        if (!bootReady()) return;
+        long now = SystemClock.elapsedRealtime();
+        int best = -127;
+        for (ScanResult r : list) {
+            try {
+                if (isOurCar(r) && r.getRssi() > best) best = r.getRssi();
+            } catch (Throwable t) {
+            }
+        }
+        if (best == -127) return;
+        acceptPi(best, now, src);
+    }
+
+    private boolean isOurCar(ScanResult r) {
+        if (r == null) return false;
+        ScanRecord rec = r.getScanRecord();
+        if (rec == null) return false;
+        List<ParcelUuid> uuids = rec.getServiceUuids();
+        boolean uuidHit = false;
+        if (uuids != null) {
+            for (ParcelUuid u : uuids) {
+                if (u != null && BleScan.SERVICE_UUID.equalsIgnoreCase(u.toString())) {
+                    uuidHit = true;
+                    break;
+                }
+            }
+        }
+        if (!uuidHit) return false; // service UUID MUST match (A2)
+        byte[] mac = mAutoMacBytes;
+        if (mac == null) return true; // autoMac not yet known -> UUID alone
+        SparseArray<byte[]> mfr = rec.getManufacturerSpecificData();
+        if (mfr == null) return false;
+        int wantId = (mac[0] & 0xff) | ((mac[1] & 0xff) << 8);
+        for (int k = 0; k < mfr.size(); k++) {
+            int id = mfr.keyAt(k);
+            byte[] data = mfr.valueAt(k);
+            if (id != wantId || data == null) continue;
+            if (data.length >= 6 && data[0] == mac[0] && data[1] == mac[1] && data[2] == mac[2]
+                    && data[3] == mac[3] && data[4] == mac[4] && data[5] == mac[5]) return true;
+            if (data.length >= 4 && data[0] == mac[2] && data[1] == mac[3] && data[2] == mac[4] && data[3] == mac[5]) return true;
+        }
+        return false;
+    }
+
+    private void acceptPi(int rssi, long now, String src) {
+        // cluster dedupe: same batch is already collapsed to max; within PI_DEDUP_MS of last accepted sample = same cluster
+        if (mLastPiAt > 0 && now - mLastPiAt < Thresholds.PI_DEDUP_MS && mLastPiRssi > -127) {
+            if (rssi > mLastPiRssi) {
+                mLastPiRssi = rssi;
+                if (!mPiWin.isEmpty()) mPiWin.set(mPiWin.size() - 1, rssi);
+                mLastPiRawAt = now;
+                GuardLog.i("PI " + src + " merge-cluster rssi=" + rssi + " med=" + piMed());
+                evaluatePi(rssi, now, false);
+            } else {
+                mLastPiRawAt = now;
+            }
+            return;
+        }
+        int med = piMed();
+        if (mPiWin.size() >= 3 && Math.abs(rssi - med) > Thresholds.OUTLIER_DB) {
+            mOutlierHold = true;
+            GuardLog.w("OUTLIER rssi=" + rssi + " med=" + med + " (>" + Thresholds.OUTLIER_DB + "dB) dropped");
+            return;
+        }
+        if (mOutlierHold) {
+            if (Math.abs(rssi - med) <= Thresholds.OUTLIER_RECOVER_DB) {
+                mOutlierHold = false;
+                mLastPiAt = now;
+                mLastPiRssi = rssi;
+                mLastPiRawAt = now;
+                addPiWin(rssi);
+                GuardLog.i("OUTLIER recover rssi=" + rssi + " med=" + piMed() + " (window only)");
+            } else {
+                GuardLog.w("OUTLIER hold rssi=" + rssi + " med=" + med + " dropped");
+            }
+            return;
+        }
+        mLastPiAt = now;
+        mLastPiRssi = rssi;
+        mLastPiRawAt = now;
+        mGapLogged = false;
+        addPiWin(rssi);
+        GuardLog.i("PI " + src + " rssi=" + rssi + " med=" + piMed() + " n=" + mPiWin.size());
+        evaluatePi(rssi, now, true);
+    }
+
+    private void evaluatePi(int rssi, long now, boolean isNew) {
+        if (mState == ST_IDLE) return;
+        boolean connected = (mState == ST_WATCH_LEFT && !mLinkLost);
+        if (isNew) {
+            if (rssi <= mTh.lockPrep) mPiWeakStreak++;
+            else mPiWeakStreak = 0;
+            if (rssi >= mTh.unlockFire) mPiNearStreak++;
+            else mPiNearStreak = 0;
+        }
+        int med = piMed();
+        if (!mUnlockArmed) {
+            if (!connected && isNew && mPiWeakStreak >= 3) {
+                GuardLog.i("LEFT_PI: 3 samples <= " + mTh.lockPrep + " (med=" + med + ")");
+                if (mState == ST_WATCH_LEFT) {
+                    onLeftConfirmed(now, "LEFT_PI");
+                    return;
+                }
+                mUnlockArmed = true;
+                persistRuntime(now);
+                GuardLog.i("unlockArmed=true (LEFT_PI)");
+            }
+            if (rssi >= mTh.pullAbs) logNearIgnored(now, rssi);
+            return;
+        }
+        boolean broke = false;
+        if (rssi >= mTh.breakStrong) broke = breakStrong(now, rssi);
+        if (mState == ST_COOLDOWN) return;
+        if (mState == ST_WATCH_LEFT) {
+            if (mLinkLost && isNew && mPiWeakStreak >= 3) onLeftConfirmed(now, "LEFT_PI");
+            return;
+        }
+        if (mState == ST_NEAR) {
+            if (!mConnectSent) {
+                if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && rssi >= mTh.connectGate) {
+                    sendConnect(now, "gate sample");
+                } else if (isNew && mPiWeakStreak >= 3) {
+                    cancelNear(now, "3 weak samples <= " + mTh.lockPrep);
+                }
+            }
+            return;
+        }
+        if (mState == ST_LAUNCHED) {
+            if (mAuthOk && mPiNearFallback && mPiNearStreak >= 2 && med >= mTh.unlockFire
+                    && mLastLinkAt > 0 && now - mLastLinkAt > Thresholds.LINK_STALE_MS) {
+                GuardLog.i("PI_NEAR fallback: 2 samples >= " + mTh.unlockFire + " (med=" + med + "), LINK stale");
+                onLinkNear(now, "pi_near");
+            }
+            return;
+        }
+        if (mState == ST_ARMED) {
+            if (!broke && now < mBackoffUntil) return;
+            if (mAuthOk && mPiNearFallback && mPiNearStreak >= 2 && med >= mTh.unlockFire
+                    && mLastLinkAt > 0 && now - mLastLinkAt > Thresholds.LINK_STALE_MS) {
+                GuardLog.i("PI_NEAR fallback: 2 samples >= " + mTh.unlockFire + " (med=" + med + "), LINK stale");
+                onLinkNear(now, "pi_near");
+                return;
+            }
+            if (rssi >= mTh.pullAbs) {
+                if (mSessAlive) {
+                    enterNear(now, rssi, false);
+                } else if (broke || now - mLastAmStartAt >= Thresholds.PULL_GAP_MS) {
+                    enterNear(now, rssi, true);
+                } else {
+                    GuardLog.i("PULL suppressed: am start gap (" + ((now - mLastAmStartAt) / 1000) + "s < 30s)");
+                }
+            }
+        }
+    }
+
+    private boolean breakStrong(long now, int rssi) {
+        boolean acted = false;
+        if (mBackoffLevel > 0 || mBackoffUntil > now) {
+            mBackoffLevel = 0;
+            mBackoffUntil = 0;
+            acted = true;
+        }
+        if (mLastAmStartAt > now - Thresholds.PULL_GAP_MS) mLastAmStartAt = now - Thresholds.PULL_GAP_MS;
+        if (mState == ST_COOLDOWN) {
+            mState = ST_ARMED;
+            mCooldownUntil = 0;
+            mCooldownReason = "";
+            acted = true;
+            GuardLog.i("BREAK_STRONG ends cooldown early");
+        }
+        GuardLog.i("BREAK_STRONG rssi=" + rssi + " (>= " + mTh.breakStrong + ")" + (acted ? " (cleared backoff/cooldown)" : ""));
+        return acted;
+    }
+
+    private void logNearIgnored(long now, int rssi) {
+        if (now - mLastNearIgnoredLogAt >= 5000L) {
+            mLastNearIgnoredLogAt = now;
+            GuardLog.i("near ignored (unlock not armed) rssi=" + rssi);
+        }
+    }
+
+    private void addPiWin(int rssi) {
+        mPiWin.add(rssi);
+        while (mPiWin.size() > 3) mPiWin.remove(0);
+    }
+
+    private int piMed() {
+        int n = mPiWin.size();
+        if (n == 0) return 0;
+        int[] v = new int[n];
+        for (int i = 0; i < n; i++) v[i] = mPiWin.get(i);
+        return Thresholds.median(v, n);
+    }
+
+    private void clearPiWindow() {
+        mPiWin.clear();
+        mOutlierHold = false;
+        mPiWeakStreak = 0;
+        mPiNearStreak = 0;
+        mLastPiAt = 0;
+        mLastPiRssi = -127;
+    }
+
+    private void clearLinkWin() {
+        mLinkWin.clear();
+        mFastStreak = 0;
+        mNormalStreak = 0;
+        mWeakStreak = 0;
+        mLastRssiTs = -1;
+        mLastLinkRssi = -127;
+    }
+
+    private void addLinkWin(int rssi) {
+        mLinkWin.add(rssi);
+        while (mLinkWin.size() > 3) mLinkWin.remove(0);
+    }
+
+    private int linkMed() {
+        int n = mLinkWin.size();
+        if (n == 0) return 0;
+        int[] v = new int[n];
+        for (int i = 0; i < n; i++) v[i] = mLinkWin.get(i);
+        return Thresholds.median(v, n);
+    }
+
+    // ---------------- LINK RSSI ----------------
+
+    private void onRssiEvent(int rssi, long ts, float avg, String state, int n, long now) {
+        if (ts > 0 && ts == mLastRssiTs) return;
+        mLastRssiTs = ts;
+        mLastLinkAt = now;
+        mLastLinkRssi = rssi;
+        mLinkStaleLogged = false;
+        mAvg = avg;
+        mSampleN = n;
+        addLinkWin(rssi);
+        int med = linkMed();
+        GuardLog.i("RSSI " + rssi + " med=" + med + " avg=" + avg + " st=" + state + " n=" + n);
+        if (rssi >= mTh.nearFast) mFastStreak++;
+        else if (rssi < mTh.nearFast - Thresholds.HYST_DB) mFastStreak = 0;
+        if (rssi >= mTh.unlockFire) mNormalStreak++;
+        else if (rssi < mTh.unlockFire - Thresholds.HYST_DB) mNormalStreak = 0;
+        if (rssi <= mTh.lockFire) mWeakStreak++;
+        else mWeakStreak = 0;
+
+        if (mAuthOk && (mState == ST_LAUNCHED || mState == ST_ARMED)) {
+            boolean fast = mFastStreak >= 2 && med >= mTh.nearFast;
+            boolean normal = mNormalStreak >= 3 && med >= mTh.unlockFire;
+            if (fast || normal) onLinkNear(now, fast ? "fast" : "normal");
+        } else if (mState == ST_WATCH_LEFT && !mLinkLost) {
+            if (mWeakStreak >= 3 && med <= mTh.lockFire) {
+                if (now - mLastAbortAt < Thresholds.ABORT_SUPPRESS_MS) {
+                    GuardLog.i("LEFT_LINK candidate suppressed (ABORT_SUPPRESS 30s)");
+                } else {
+                    onLeftConfirmed(now, "LEFT_LINK");
+                }
+            }
+        }
+    }
+
+    private void onLinkNear(long now, String kind) {
+        if (!mAuthOk) return;
+        if (!mUnlockArmed) {
+            logNearIgnored(now, mLastLinkRssi);
+            return;
+        }
+        if (now - mLastIssueAt < Thresholds.NEAR_COOLDOWN_MS) {
+            GuardLog.i("near ignored, cooldown (" + kind + ")");
+            return;
+        }
+        if (mNearIssuedUnlock) return;
+        boolean fresh = mLastLockAt > 0 && now - mLastLockAt <= Thresholds.LOCK_FRESH_MS;
+        if (LockRules.skipAlreadyUnlocked(fresh, mLastKnownLock)) {
+            GuardLog.i("skip:already_unlocked (lastLock fresh " + (now - mLastLockAt) + "ms, lock=1)");
+            mUnlockArmed = false;
+            persistRuntime(now);
+            enterWatchLeft(now, "skip:already_unlocked");
+            return;
+        }
+        sendUnlock(now, kind);
+    }
+
+    private void sendUnlock(long now, String why) {
+        mNearIssuedUnlock = true;
+        mLastIssueAt = now;
+        mUnlockPhase = 1;
+        mUnlockSentAt = now;
+        mUnlockRetryCount = 0;
+        mUnlockRetryAt = 0;
+        mUnlockWaitLockstate = false;
+        GuardLog.i("UNLOCK send (" + why + ")");
+        sendCmd("UNLOCK");
+    }
+
+    private void scheduleUnlockRetry(long now, long delay, String why) {
+        mUnlockPhase = 3;
+        mUnlockRetryAt = now + delay;
+        GuardLog.i("UNLOCK retry scheduled in " + (delay / 1000) + "s (" + why + ")");
+    }
+
+    private void resolveUnlockUnknown(long now) {
+        if (mUnlockRetryCount < 1) {
+            scheduleUnlockRetry(now, 1000L, "lockstate unknown");
+        } else {
+            mUnlockPhase = 0;
+            mLastError = "解锁超时";
+            enterCooldown(now, Thresholds.UNLOCK_FAIL_COOLDOWN_MS, "unlock timeout");
+        }
+    }
+
+    private void resolveUnlockLockstate(int lock, long now) {
+        mUnlockWaitLockstate = false;
+        if (lock == 1) {
+            GuardLog.i("UNLOCK ack lost but lock=1 -> success");
+            onUnlockAck(now);
+        } else {
+            GuardLog.w("UNLOCK timeout: lock=" + lock + " -> " + (mUnlockRetryCount < 1 ? "retry once" : "fail"));
+            resolveUnlockUnknown(now);
+        }
+    }
+
+    // ---------------- NEAR / CONNECT / AUTH ----------------
+
+    private void resetNearFlow() {
+        mAmStartAttempts = 0;
+        mAmStartInFlight = false;
+        mPidofChecking = false;
+        mGateDeadline = 0;
+        mConnectSent = false;
+        mConnectSentAt = 0;
+        mNextConnectAt = 0;
+        mConnectAttempts = 0;
+        mConnFailCount = 0;
+        mNearIssuedUnlock = false;
+        mNearStartedAt = 0;
+        mUnlockPhase = 0;
+        mUnlockRetryAt = 0;
+        mUnlockWaitLockstate = false;
+        mState7Phase = 0;
+    }
+
+    private void enterNear(long now, int rssi, boolean launch) {
+        resetNearFlow();
+        mState = ST_NEAR;
+        mNearStartedAt = now;
+        mAuthOk = false;
+        mGateDeadline = 0;
+        if (mLastPiAt == 0) {
+            mLastPiAt = now;
+            mLastPiRssi = rssi;
+        }
+        GuardLog.i("-> NEAR rssi=" + rssi + (launch ? " (am start)" : " (session alive)"));
+        if (launch && mFgsWindowOnPull) startFgsWindow(now);
+        if (launch) {
+            doAmStart(now, "PULL rssi=" + rssi);
+        }
+        if (mSessAlive) onSessionReady(now);
+    }
+
+    private void onSessionReady(long now) {
+        if (mGateDeadline != 0) return;
+        mGateDeadline = now + Thresholds.CONNECT_WAIT_MS;
+        GuardLog.i("session ready (valid HELLO/HB) -> CONNECT gate open 60s");
+        evaluateConnectGate(now);
+    }
+
+    private void evaluateConnectGate(long now) {
+        if (mState != ST_NEAR || mConnectSent) return;
+        if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && mLastPiRssi >= mTh.connectGate) {
+            sendConnect(now, "gate rssi=" + mLastPiRssi);
+        }
+    }
+
+    private void gateTimeout(long now) {
+        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> force-stop + backoff");
+        forceStopApp("gate timeout");
+        enterBackoff(now, "gate timeout");
+        stopFgsWindowIfAny();
+        resetNearFlow();
+        mState = ST_ARMED;
+    }
+
+    private void enterBackoff(long now, String why) {
+        long wait = LockRules.backoffIntervalMs(mBackoffLevel);
+        mBackoffLevel = LockRules.nextBackoffLevel(mBackoffLevel);
+        mBackoffUntil = now + wait;
+        persistRuntime(now);
+        GuardLog.w("am start backoff " + (wait / 1000) + "s (level " + mBackoffLevel + ") reason=" + why);
+    }
+
+    private void sendConnect(long now, String why) {
+        if (mState == ST_WATCH_LEFT) {
+            // relink inside WATCH_LEFT: do not change state
+        } else if (mState == ST_NEAR) {
+            mState = ST_LAUNCHED;
+        } else if (mState != ST_LAUNCHED) {
+            GuardLog.w("sendConnect ignored in state " + ST_NAMES[mState]);
+            return;
+        }
+        mConnectSent = true;
+        mConnectSentAt = now;
+        mConnectAttempts++;
+        mNextConnectAt = 0;
+        mGateDeadline = 0;
+        mAuthOk = false;
+        GuardLog.i("CONNECT (" + why + ") attempt=" + mConnectAttempts + " max=" + Thresholds.CONNECT_MAX_ATTEMPTS
+                + " mac=" + maskMac(mAutoMac) + " rssi=" + mLastPiRssi);
+        sendCmdConnect(mLastPiRssi);
+    }
+
+    private void onConnectTimeout(long now) {
+        if (mConnectAttempts < Thresholds.CONNECT_MAX_ATTEMPTS) {
+            mConnectSent = false;
+            mNextConnectAt = now + Thresholds.CONNECT_RETRY_INTERVAL_MS;
+            GuardLog.w("CONNECT/AUTH timeout 12s -> retry in 1s (attempt " + mConnectAttempts + "/" + Thresholds.CONNECT_MAX_ATTEMPTS + ")");
+        } else {
+            failConnect(now, "timeout");
+        }
+    }
+
+    private void failConnect(long now, String reason) {
+        mLastError = "连接失败(" + reason + ")";
+        GuardLog.w("CONNECT failed (" + reason + ") -> cooldown 30s");
+        enterCooldown(now, Thresholds.CONNECT_FAIL_COOLDOWN_MS, "connect fail " + reason);
+    }
+
+    private void cancelNear(long now, String why) {
+        GuardLog.w("NEAR cancel (" + why + ")");
+        if (mLastAmStartAt > 0 || mSessAlive) forceStopApp("near cancel");
+        stopFgsWindowIfAny();
+        enterBackoff(now, "near cancel: " + why);
+        resetNearFlow();
+        mState = ST_ARMED;
+        clearPiWindow();
+    }
+
+    private void enterCooldown(long now, long ms, String reason) {
+        mState = ST_COOLDOWN;
+        mCooldownUntil = now + ms;
+        mCooldownReason = reason;
+        mGateDeadline = 0;
+        mConnectSent = false;
+        mNextConnectAt = 0;
+        mUnlockPhase = 0;
+        mUnlockRetryAt = 0;
+        mUnlockWaitLockstate = false;
+        mNearIssuedUnlock = false;
+        mState7Phase = 0;
+        GuardLog.w("-> COOLDOWN " + (ms / 1000) + "s (" + reason + "); PI scan keeps running");
+        if (mEnabled && !mScan.isPiScanning()) startPiScan();
+    }
+
+    private void onAuthOk(long now) {
+        boolean wasLinked = mAuthOk;
+        mAuthOk = true;
+        mAuthOkAt = now;
+        mSessAlive = true;
+        mLastSessAt = now;
+        mConnectAttempts = 0;
+        mConnFailCount = 0;
+        mNextConnectAt = 0;
+        mConnectSent = false;
+        GuardLog.i("AUTH_OK -> RSSI_START");
+        sendCmd("RSSI_START");
+        mLastRssiStartAskAt = now;
+        mLastLinkAt = now;
+        mLinkStaleLogged = false;
+        clearLinkWin();
+        if (mState == ST_WATCH_LEFT) {
+            if (mLinkLost) {
+                GuardLog.i("WATCH_LEFT relinked (AUTH_OK)");
+                mLinkLost = false;
+                mRelinkAttempts = 0;
+                mRelinkNextAt = 0;
+                stopPiScan();
+            }
+        }
+    }
+
+    // ---------------- WATCH_LEFT / lock pull ----------------
+
+    private void enterWatchLeft(long now, String why) {
+        mState = ST_WATCH_LEFT;
+        mWatchStartedAt = now;
+        mLinkLost = false;
+        mLinkStaleLogged = false;
+        mRelinkAttempts = 0;
+        mRelinkNextAt = 0;
+        mFastStreak = 0;
+        mNormalStreak = 0;
+        mWeakStreak = 0;
+        if (mLastLinkAt == 0) mLastLinkAt = now;
+        GuardLog.i("-> WATCH_LEFT (" + why + ") 3min max, PI scan paused, LINK kept");
+        stopPiScan();
+        stopFgsWindowIfAny();
+        persistRuntime(now);
+    }
+
+    private void onLinkLost(long now, String why) {
+        if (mLinkLost) return;
+        mLinkLost = true;
+        mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
+        mRelinkAttempts = 0;
+        clearPiWindow();
+        clearLinkWin();
+        mLastPiRawAt = now;
+        mGapLogged = false;
+        GuardLog.w("WATCH_LEFT link lost (" + why + ") -> 60s broadcast grace, PI scan on, relink queue");
+        startPiScan();
+        mLastPiRawAt = now;
+        mScanStartedAt = now;
+    }
+
+    private void relinkStep(long now) {
+        if (!mSessAlive) {
+            if (now - mLastAmStartAt >= 10000L) doAmStart(now, "relink");
+        } else if (!mConnectSent || now - mConnectSentAt > 8000L) {
+            sendConnect(now, "relink");
+        }
+        mRelinkAttempts++;
+        if (mRelinkAttempts >= Thresholds.RELINK_MAX_ATTEMPTS) {
+            mRelinkAttempts = 0;
+            mRelinkNextAt = now + Thresholds.RELINK_GIVEUP_COOLDOWN_MS;
+            GuardLog.i("relink batch done (8 x 2s) -> 20s cooldown");
+        } else {
+            mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
+        }
+    }
+
+    private void watchTimeout(long now) {
+        GuardLog.w("WATCH_LEFT timeout 3min (loiter) -> force-stop + stop scan -> IDLE, unlockArmed stays false");
+        mUnlockArmed = false;
+        persistRuntime(now);
+        finishLeft(now, "watch timeout", false);
+    }
+
+    private void onLeftConfirmed(long now, String why) {
+        if (mState != ST_WATCH_LEFT) {
+            GuardLog.i("LEFT_CONFIRMED (" + why + ")");
+            finishLeft(now, why, true);
+            return;
+        }
+        if (mLockQueryPurpose == 1 || mLockCmdPending) return;
+        if (now - mLastAbortAt < Thresholds.ABORT_SUPPRESS_MS) {
+            GuardLog.i("LEFT(" + why + ") suppressed (ABORT_SUPPRESS 30s)");
+            return;
+        }
+        mLockAttempts = 0;
+        mLockQueryPurpose = 1;
+        mLockQueryAt = now;
+        GuardLog.i("LEFT_CONFIRMED (" + why + ") -> LOCKSTATE pre-check");
+        sendCmd("LOCKSTATE");
+    }
+
+    private void resolvePrelockQuery(int lock, long now, String why) {
+        if (mLockQueryPurpose != 1) return;
+        mLockQueryPurpose = 0;
+        GuardLog.i("pre-lock LOCKSTATE -> lock=" + lock + " (" + why + ")");
+        if (lock == 2) {
+            GuardLog.i("auto_relock: lock already 2 -> skip 9002");
+            finishLeft(now, "auto_relock", true);
+            return;
+        }
+        sendLockCmd(now);
+    }
+
+    private void sendLockCmd(long now) {
+        mLockCmdPending = true;
+        mLockSentAt = now;
+        mLockAttempts++;
+        mLastLockCmdAt = now;
+        persistRuntime(now);
+        GuardLog.i("LOCK send (9002) attempt=" + mLockAttempts + " (LOCK_MIN_AFTER_UNLOCK " + (now - mLastUnlockAckAt) + "ms)");
+        sendCmd("LOCK");
+    }
+
+    private void onLockTimeout(long now) {
+        mLockCmdPending = false;
+        GuardLog.w("LOCK 9002 timeout (attempt " + mLockAttempts + ")");
+        if (mLockAttempts < 2) {
+            mLockRetryAt = now + 1000L;
+        } else {
+            mLastError = "上锁超时";
+            finishLeft(now, "LOCK timeout", false);
+        }
+    }
+
+    private void onLockResult(int result, long now) {
+        if (!mLockCmdPending) {
+            GuardLog.i("LOCK result ignored (no pending 9002)");
+            return;
+        }
+        mLockCmdPending = false;
+        if (result == 1) {
+            finishLeft(now, "LOCK 9002 ok", true);
+        } else {
+            GuardLog.w("LOCK 9002 failed result=" + result + " (attempt " + mLockAttempts + ")");
+            mLastError = "上锁失败(result=" + result + ")";
+            if (mLockAttempts < 2) {
+                mLockRetryAt = now + 1000L;
+            } else {
+                finishLeft(now, "LOCK failed result=" + result, false);
+            }
+        }
+    }
+
+    private void finishLeft(long now, String why, boolean rearm) {
+        mLockQueryPurpose = 0;
+        mLockCmdPending = false;
+        mLockRetryAt = 0;
+        mBackoffLevel = 0;
+        mBackoffUntil = 0;
+        mUnlockArmed = rearm;
+        persistRuntime(now);
+        releaseApp(now, "left:" + why);
+        stopPiScan();
+        stopFgsWindowIfAny();
+        resetNearFlow();
+        clearLinkWin();
+        mAuthOk = false;
+        mLinkLost = false;
+        mState = ST_IDLE;
+        GuardLog.i("LEFT done (" + why + ") -> unlockArmed=" + rearm + ", state=IDLE");
+        updateStatus(now);
+    }
+
+    // ---------------- manual_lock / lock events ----------------
+
+    private void onLockEvent(int lock, String src, long now) {
+        if (lock != 1 && lock != 2) {
+            GuardLog.i("LOCK(" + src + ") unknown/placeholder ignored (lock=" + lock + ")");
+            if (mLockQueryPurpose == 1) {
+                resolvePrelockQuery(-1, now, "unknown from " + src);
+            } else if (mUnlockPhase == 2 && mUnlockWaitLockstate) {
+                mUnlockWaitLockstate = false;
+                GuardLog.w("UNLOCK timeout: LOCKSTATE unknown (" + src + ")");
+                resolveUnlockUnknown(now);
+            }
+            return;
+        }
+        int prev = mLastKnownLock;
+        mLastKnownLock = lock;
+        mLastLockAt = now;
+        if (lock == 1 && mLastUnlockAckAt > 0) mSeenLock1AfterAck = true;
+        persistRuntime(now);
+        GuardLog.i("LOCK(" + src + ") lock=" + lock + " prev=" + prev);
+        if (mLockQueryPurpose == 1) {
+            resolvePrelockQuery(lock, now, src);
+            return;
+        }
+        if (mUnlockPhase == 2 && mUnlockWaitLockstate) {
+            resolveUnlockLockstate(lock, now);
+            return;
+        }
+        boolean posOk = mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT
+                || (mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && mLastPiRssi >= mTh.unlockPrep);
+        if (LockRules.isManualLock(posOk, prev, lock, now, mLastUnlockAckAt, mSeenLock1AfterAck, mLastLockCmdAt)) {
+            onManualLock(now, lock);
+        }
+    }
+
+    private void onManualLock(long now, int lock) {
+        GuardLog.w("manual_lock: lastKnownLock 1->2, cond3 ok, not own 9002 within 10s (state=" + ST_NAMES[mState] + ")");
+        if (mUnlockPhase == 1 || mUnlockPhase == 4) GuardLog.w("manual_lock cancels pending UNLOCK");
+        resetNearFlow();
+        mLockQueryPurpose = 0;
+        mLockCmdPending = false;
+        mLockRetryAt = 0;
+        mUnlockArmed = false;
+        persistRuntime(now);
+        releaseApp(now, "manual_lock");
+        stopPiScan();
+        stopFgsWindowIfAny();
+        mAuthOk = false;
+        mLinkLost = false;
+        mState = ST_IDLE;
+        GuardLog.w("manual_lock -> force-stop + stop scan -> IDLE, unlockArmed=false (re-arm only by LEFT_PI / 100s silence)");
+        updateStatus(now);
+    }
+
+    // ---------------- app lifecycle ----------------
+
+    private void doAmStart(long now, String why) {
+        if (!bootReady()) {
+            GuardLog.w("am start blocked: boot gate");
+            return;
+        }
+        mAmStartAttempts++;
+        mLastAmStartCalledAt = now;
+        mLastAmStartAt = now;
+        mAmStartInFlight = true;
+        GuardLog.i("am start (" + why + ") attempt=" + mAmStartAttempts);
+        RootShell.exec("am start -n " + ACT_MAIN, new RootShell.Cb() {
+            @Override
+            public void onDone(final int code, final String out) {
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mAmStartInFlight = false;
+                        mRootChecked = true;
+                        if (code == 0) {
+                            mRootOk = true;
+                        } else {
+                            mRootOk = false;
+                            mLastError = "am start failed code=" + code;
+                            GuardLog.w("am start failed code=" + code + " out=" + out);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void forceStopApp(String why) {
+        GuardLog.i("force-stop App (" + why + ")");
+        RootShell.exec("am force-stop " + PKG_APP, new RootShell.Cb() {
+            @Override
+            public void onDone(final int code, final String out) {
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mRootChecked = true;
+                        if (code == 0) mRootOk = true;
+                        else {
+                            GuardLog.w("force-stop failed code=" + code + " out=" + out);
+                            mLastError = "force-stop failed code=" + code;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void releaseApp(long now, String why) {
+        if (mSessAlive || mAuthOk) {
+            sendCmd("RSSI_STOP");
+            mH.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    sendCmd("DISCONNECT");
+                }
+            }, 250L);
+            final String fwhy = why;
+            mH.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    forceStopApp(fwhy);
+                }
+            }, 600L);
+        } else {
+            forceStopApp(why);
+        }
+    }
+
+    // ---------------- IPC: events in ----------------
+
+    public void onEventIntent(final Intent intent) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                handleEvent(intent);
+            }
+        });
+    }
+
+    private void handleEvent(Intent it) {
+        if (it == null) return;
+        String ev = it.getStringExtra("ev");
+        if (ev == null) return;
+        String nonce = it.getStringExtra("nonce");
+        int seq = it.getIntExtra("seq", 0);
+        long now = SystemClock.elapsedRealtime();
+        if (nonce == null || nonce.length() == 0) {
+            GuardLog.i("EV " + ev + " without nonce (cold HELLO?) -> nonce rotate + PING handshake");
+            if ("HELLO".equals(ev)) {
+                rotateNonce();
+                sendCmd("PING");
+            }
+            return;
+        }
+        if (!nonce.equals(mNonce)) {
+            if (mEnabled) GuardLog.i("EV " + ev + " dropped (nonce mismatch)");
+            return;
+        }
+        if (seq <= mLastSeq) {
+            GuardLog.i("EV " + ev + " dropped (seq " + seq + " <= " + mLastSeq + ")");
+            return;
+        }
+        mLastSeq = seq;
+        mLastSessAt = now;
+        mSessAlive = true;
+        if (!mEnabled) return;
+        try {
+            if ("HELLO".equals(ev)) {
+                onHello(it, now);
+            } else if ("HB".equals(ev)) {
+                onHb(it, now);
+            } else if ("AUTH_OK".equals(ev)) {
+                onAuthOk(now);
+            } else if ("CONN".equals(ev)) {
+                onConn(it.getIntExtra("state", -1), it.getIntExtra("errNo", -1), it.getIntExtra("subErrNo", -1), now);
+            } else if ("CONN_FAIL".equals(ev)) {
+                onConnFail(it.getIntExtra("code", -1), now);
+            } else if ("SCAN_FAIL".equals(ev)) {
+                onScanFail(it.getIntExtra("code", -1), now);
+            } else if ("RSSI".equals(ev)) {
+                onRssiEvent(it.getIntExtra("rssi", 0), it.getLongExtra("ts", 0), it.getFloatExtra("avg", 0f),
+                        String.valueOf(it.getStringExtra("state")), it.getIntExtra("n", 0), now);
+            } else if ("LOCK".equals(ev)) {
+                onLockEvent(it.getIntExtra("lock", -1), String.valueOf(it.getStringExtra("src")), now);
+            } else if ("CMD_RESULT".equals(ev)) {
+                onCmdResult(it.getIntExtra("id", 0), it.getIntExtra("result", -1), it.getIntExtra("state", -1), now);
+            } else if ("ERR".equals(ev)) {
+                onErr(String.valueOf(it.getStringExtra("code")), now);
+            } else {
+                GuardLog.w("EV unknown " + ev);
+            }
+        } catch (Throwable t) {
+            GuardLog.e("handleEvent " + ev + " ex " + t);
+        }
+    }
+
+    private void onHello(Intent it, long now) {
+        String modver = it.getStringExtra("modver");
+        int vc = it.getIntExtra("vc", -1);
+        if (modver != null) mModVer = modver;
+        if (vc > 0) mAppVc = vc;
+        String mac = it.getStringExtra("autoMac");
+        if (mac != null && mac.length() >= 17 && !mac.equals(mAutoMac)) {
+            mAutoMac = mac;
+            parseAutoMac(mac);
+            mSp.edit().putString("auto_mac", mac).apply();
+            GuardLog.i("HELLO autoMac set (" + maskMac(mac) + ")");
+        }
+        GuardLog.i("HELLO modver=" + mModVer + " vc=" + mAppVc + " autoMac=" + maskMac(mAutoMac));
+        if (mState == ST_NEAR && !mConnectSent && mGateDeadline == 0) onSessionReady(now);
+    }
+
+    private void onHb(Intent it, long now) {
+        mConn = it.getBooleanExtra("conn", false);
+        mReady = it.getBooleanExtra("ready", false);
+        mSuccess = it.getBooleanExtra("success", false);
+        mRssiMon = it.getBooleanExtra("rssiMon", false);
+        mAvg = it.getFloatExtra("avg", 0f);
+        mSampleN = it.getIntExtra("n", 0);
+        if (mState == ST_NEAR && !mConnectSent && mGateDeadline == 0) onSessionReady(now);
+        if (mState == ST_WATCH_LEFT && !mLinkLost && mSuccess && !mRssiMon
+                && now - mLastRssiStartAskAt > Thresholds.PING_KEEPALIVE_MS) {
+            mLastRssiStartAskAt = now;
+            GuardLog.i("HB says rssiMon=false while linked -> RSSI_START");
+            sendCmd("RSSI_START");
+        }
+    }
+
+    private void onConn(int state, int errNo, int subErrNo, long now) {
+        mConnState = state;
+        GuardLog.i("CONN state=" + state + " errNo=" + errNo + " subErrNo=" + subErrNo);
+        if (state == 5) {
+            if (!mAuthOk) onAuthOk(now);
+        } else if (state == 3) {
+            if (mState == ST_WATCH_LEFT && !mLinkLost) {
+                onLinkLost(now, "CONN(3)");
+            }
+        } else if (state == 1) {
+            if (mState == ST_LAUNCHED && !mAuthOk) onConnFail(errNo > 0 ? errNo : 1, now);
+        } else if (state == 7) {
+            onConnState7(now, errNo, subErrNo);
+        }
+    }
+
+    private void onConnState7(long now, int errNo, int subErrNo) {
+        boolean unlockPending = (mUnlockPhase == 1 || mUnlockPhase == 4);
+        if (unlockPending) {
+            mUnlockPhase = 0;
+            mUnlockRetryAt = 0;
+            mUnlockWaitLockstate = false;
+            mState7Phase = 1;
+            mState7At = now;
+            GuardLog.w("CONN(7, errNo=" + errNo + ", sub=" + subErrNo + ") during UNLOCK -> PING status check");
+            sendCmd("PING");
+        }
+    }
+
+    private void onConnFail(int code, long now) {
+        GuardLog.w("CONN_FAIL code=" + code);
+        if (mState == ST_LAUNCHED && !mAuthOk) {
+            mConnFailCount++;
+            if (mConnectAttempts < Thresholds.CONNECT_MAX_ATTEMPTS) {
+                mLastError = "连接失败(" + code + ")";
+                mConnectSent = false;
+                mNextConnectAt = now + Thresholds.CONN_FAIL_RETRY_DELAY_MS;
+                GuardLog.w("CONN_FAIL " + code + " -> retry CONNECT in 10s (attempt " + mConnectAttempts + "/" + Thresholds.CONNECT_MAX_ATTEMPTS + ")");
+            } else {
+                failConnect(now, String.valueOf(code));
+            }
+        } else if (mState == ST_WATCH_LEFT && mLinkLost) {
+            // relink attempt failed: keep relink queue
+            GuardLog.w("CONN_FAIL " + code + " during relink");
+        }
+    }
+
+    private void onScanFail(int code, long now) {
+        GuardLog.w("SCAN_FAIL code=" + code);
+        if (mState == ST_LAUNCHED && !mAuthOk) {
+            onConnFail(code == 0 ? 10 : code, now);
+        }
+    }
+
+    private void onCmdResult(int id, int result, int state, long now) {
+        GuardLog.i("CMD_RESULT id=" + id + " result=" + result + " state=" + state);
+        if (id == 9001) {
+            onUnlockResult(result, now);
+        } else if (id == 9002) {
+            onLockResult(result, now);
+        }
+    }
+
+    private void onUnlockResult(int result, long now) {
+        if (mUnlockPhase != 1 && mUnlockPhase != 4) {
+            GuardLog.i("UNLOCK result ignored (no pending unlock)");
+            return;
+        }
+        if (result == 1) {
+            onUnlockAck(now);
+            return;
+        }
+        GuardLog.w("UNLOCK result=" + result + " (failed)");
+        mLastError = "解锁失败(result=" + result + ")";
+        if (result == 65 && mUnlockRetryCount < 1) {
+            scheduleUnlockRetry(now, 1000L, "result 65");
+        } else {
+            mUnlockPhase = 0;
+            enterCooldown(now, Thresholds.UNLOCK_FAIL_COOLDOWN_MS, "unlock result " + result);
+        }
+    }
+
+    private void onUnlockAck(long now) {
+        mUnlockPhase = 0;
+        mUnlockRetryAt = 0;
+        mUnlockWaitLockstate = false;
+        mLastUnlockAckAt = now;
+        mSeenLock1AfterAck = false;
+        mBackoffLevel = 0;
+        mBackoffUntil = 0;
+        mUnlockArmed = false;
+        persistRuntime(now);
+        GuardLog.i("UNLOCK ack ok (9001 result=1) -> unlockArmed=false");
+        recordAnchorLocation();
+        enterWatchLeft(now, "unlock ack ok");
+    }
+
+    private void onErr(String code, long now) {
+        GuardLog.w("ERR " + code);
+        if ("E_UNSUPPORTED".equals(code)) {
+            mUnsupported = true;
+            mLastError = "该车型/钥匙类型不支持 (E_UNSUPPORTED)";
+            mUnlockArmed = false;
+            stopFgsWindowIfAny();
+            stopPiScan();
+            resetNearFlow();
+            mState = ST_IDLE;
+            persistRuntime(now);
+        }
+    }
+
+    private void rotateNonce() {
+        byte[] b = new byte[16];
+        RND.nextBytes(b);
+        StringBuilder sb = new StringBuilder();
+        for (byte x : b) sb.append(String.format("%02x", x));
+        mNonce = sb.toString();
+        mLastSeq = 0;
+        mCmdSeq = 0;
+        GuardLog.i("nonce rotated (seq reset)");
+    }
+
+    private void sendCmd(String cmd) {
+        sendCmdConnectInternal(cmd, null, 0);
+    }
+
+    private void sendCmdConnect(int rssi) {
+        if (mAutoMac != null && mAutoMac.length() >= 17) {
+            sendCmdConnectInternal("CONNECT", mAutoMac, rssi);
+        } else {
+            sendCmdConnectInternal("CONNECT", null, 0);
+        }
+    }
+
+    private void sendCmdConnectInternal(String cmd, String mac, int rssi) {
+        try {
+            if (mNonce.length() == 0) rotateNonce();
+            Intent i = new Intent(ACTION_CMD);
+            i.setPackage(PKG_APP);
+            i.putExtra("cmd", cmd);
+            i.putExtra("nonce", mNonce);
+            i.putExtra("seq", ++mCmdSeq);
+            if (mac != null) {
+                i.putExtra("mac", mac);
+                i.putExtra("rssi", rssi);
+            }
+            mCtx.sendBroadcast(i);
+            mLastCmdAt = SystemClock.elapsedRealtime();
+            GuardLog.i("CMD -> " + cmd + (mac != null ? " (mac " + maskMac(mac) + ", rssi=" + rssi + ")" : ""));
+        } catch (Throwable t) {
+            GuardLog.e("sendCmd " + cmd + " ex " + t);
+        }
+    }
+
+    // ---------------- MAC helpers ----------------
+
+    private void parseAutoMac(String mac) {
+        try {
+            if (mac == null || mac.length() < 17) {
+                mAutoMacBytes = null;
+                return;
+            }
+            String[] p = mac.split(":");
+            if (p.length != 6) {
+                mAutoMacBytes = null;
+                return;
+            }
+            byte[] b = new byte[6];
+            for (int i = 0; i < 6; i++) b[i] = (byte) Integer.parseInt(p[i], 16);
+            mAutoMacBytes = b;
+        } catch (Throwable t) {
+            mAutoMacBytes = null;
+        }
+    }
+
+    static String maskMac(String mac) {
+        if (mac == null || mac.length() < 5) return String.valueOf(mac);
+        return "**:**:**:" + mac.substring(mac.length() - 5);
+    }
+
+    // ---------------- status ----------------
+
+    private static long remain(long until, long now) {
+        return Math.max(0L, (until - now + 999) / 1000);
+    }
+
+    private void updateStatus(long now) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("state=").append(ST_NAMES[mState]).append(mUnlockArmed ? " ARMED" : " unarmed");
+        if (mState == ST_COOLDOWN) sb.append(" cd=").append(remain(mCooldownUntil, now)).append("s(").append(mCooldownReason).append(")");
+        if (mBackoffUntil > now) sb.append(" backoff=").append(remain(mBackoffUntil, now)).append("s L").append(mBackoffLevel);
+        if (mUnsupported) sb.append(" UNSUPPORTED");
+        sb.append('\n');
+        sb.append("ArmGate: ").append(mGate != null ? "running" : "-").append(mMotionActive ? " motion" : " still")
+                .append("  bootGate=").append(bootReady() ? "ok" : "wait(" + buildType() + ")");
+        sb.append('\n');
+        sb.append("session: ").append(mSessAlive ? "alive" : "dead")
+                .append(" conn=").append(mConn).append(" ready=").append(mReady).append(" success=").append(mSuccess)
+                .append(" rssiMon=").append(mRssiMon).append(" avg=").append(String.format("%.1f", mAvg)).append(" n=").append(mSampleN);
+        sb.append('\n');
+        sb.append("PI: last=").append(mLastPiAt > 0 ? (mLastPiRssi + " (" + ((now - mLastPiAt) / 1000) + "s)") : "-")
+                .append(" med=").append(piMed()).append(" n=").append(mPiWin.size())
+                .append(" scan=").append(mScan != null && mScan.isPiScanning() ? "on" : "off");
+        sb.append('\n');
+        sb.append("LINK: last=").append(mLastLinkAt > 0 ? (mLastLinkRssi + " (" + ((now - mLastLinkAt) / 1000) + "s)") : "-")
+                .append(" med=").append(linkMed()).append(" n=").append(mLinkWin.size()).append(mLinkLost ? " LOST" : "");
+        sb.append('\n');
+        sb.append("lock: ").append(mLastKnownLock == 0 ? "unknown" : (mLastKnownLock == 1 ? "UNLOCK(1)" : "LOCKED(2)"))
+                .append(mLastLockAt > 0 ? " age=" + ((now - mLastLockAt) / 1000) + "s" : "")
+                .append(" ackAge=").append(mLastUnlockAckAt > 0 ? ((now - mLastUnlockAckAt) / 1000) + "s" : "-")
+                .append(mSeenLock1AfterAck ? " seen1" : "");
+        sb.append('\n');
+        sb.append("anchors: U=").append(mTh.unlockFire).append(" L=").append(mTh.lockFire)
+                .append(" | PULL=").append(mTh.pullAbs).append(" GATE=").append(mTh.connectGate)
+                .append(" LOCK_PREP=").append(mTh.lockPrep).append(" FAST=").append(mTh.nearFast).append(" BREAK=").append(mTh.breakStrong);
+        sb.append('\n');
+        sb.append("mac: ").append(maskMac(mAutoMac)).append("  mod=").append(mModVer.isEmpty() ? "-" : mModVer)
+                .append(" vc=").append(mAppVc).append("  nonce=").append(mNonce.length() >= 6 ? mNonce.substring(0, 6) + ".." : "-");
+        sb.append('\n');
+        sb.append("env: bt=").append(btOn() ? "on" : "OFF").append(" loc=").append(locationOn() ? "on" : "OFF")
+                .append(" root=").append(mRootChecked ? (mRootOk ? "ok" : "FAIL") : "-")
+                .append(" notif=").append(notifGranted() ? "ok" : "no")
+                .append(" battIgn=").append(batteryIgnored() ? "yes" : "no");
+        if (mLastError != null && mLastError.length() > 0) sb.append("\nerr: ").append(mLastError);
+        mStatusText = sb.toString();
+    }
+
+    // ---------------- manual buttons (UI) ----------------
+
+    public void manualConnect() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("manual CONNECT");
+                mLastPiRssi = mLastPiRssi == -127 ? -70 : mLastPiRssi;
+                mConnectSent = true;
+                mConnectSentAt = SystemClock.elapsedRealtime();
+                mConnectAttempts = 1;
+                sendCmdConnect(mLastPiRssi);
+            }
+        });
+    }
+
+    public void manualUnlock() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                GuardLog.i("manual UNLOCK (unlockArmed=true)");
+                mUnlockArmed = true;
+                persistRuntime(now);
+                sendUnlock(now, "manual");
+            }
+        });
+    }
+
+    public void manualLock() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                GuardLog.i("manual LOCK (9002)");
+                mLastLockCmdAt = now;
+                persistRuntime(now);
+                sendCmd("LOCK");
+            }
+        });
+    }
+
+    public void manualDisconnect() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("manual DISCONNECT");
+                sendCmd("DISCONNECT");
+            }
+        });
+    }
+
+    public void manualLockState() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("manual LOCKSTATE");
+                sendCmd("LOCKSTATE");
+            }
+        });
+    }
+
+    // ---------------- debug hooks (BuildFlags.DEBUG only; CtlReceiver) ----------------
+
+    public void debugInjectPi(final int rssi) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                acceptPi(rssi, SystemClock.elapsedRealtime(), "DBG");
+            }
+        });
+    }
+
+    public void debugInjectLock(final int lock) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onLockEvent(lock, "dbg", SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectRssi(final int rssi) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                onRssiEvent(rssi, now, rssi, "NORMAL", 0, now);
+            }
+        });
+    }
+
+    public void debugInjectAuthOk() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onAuthOk(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectCmdResult(final int id, final int result) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onCmdResult(id, result, 6, SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectHello(final String mac) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                mSessAlive = true;
+                mLastSessAt = now;
+                if (mac != null && mac.length() >= 17) {
+                    mAutoMac = mac;
+                    parseAutoMac(mac);
+                }
+                GuardLog.i("DEBUG HELLO autoMac=" + maskMac(mAutoMac));
+                if (mState == ST_NEAR && !mConnectSent && mGateDeadline == 0) onSessionReady(now);
+            }
+        });
+    }
+
+    public void debugSetSession(final boolean alive, final boolean success) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                mSessAlive = alive;
+                mLastSessAt = alive ? now : 0;
+                mSuccess = success;
+                GuardLog.i("DEBUG session alive=" + alive + " success=" + success);
+            }
+        });
+    }
+
+    public void debugSetArmed(final boolean armed) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                mUnlockArmed = armed;
+                persistRuntime(SystemClock.elapsedRealtime());
+                GuardLog.i("DEBUG unlockArmed=" + armed);
+            }
+        });
+    }
+
+    public void debugForceScan() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("DEBUG startPiScan");
+                mScanRetryAt = 0;
+                startPiScan();
+            }
+        });
+    }
+
+    public void debugStopScan() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("DEBUG stopPiScan");
+                stopPiScan();
+            }
+        });
+    }
+
+    public void debugSetState(final int st) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                mState = st;
+                GuardLog.i("DEBUG state=" + ST_NAMES[st]);
+                updateStatus(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugDumpStatus() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                updateStatus(now);
+                GuardLog.i("STATUS\n" + mStatusText);
+            }
+        });
+    }
+}

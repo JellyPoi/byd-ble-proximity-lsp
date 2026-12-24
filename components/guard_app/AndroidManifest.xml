@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.byd.proxguard"
-    android:versionCode="1"
-    android:versionName="0.1-step0">
+    android:versionCode="2"
+    android:versionName="0.2">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
-    <!-- 探针所需：BLE 扫描/连接 + 定位（Android 11 及以下/部分 ROM 要求） -->
+    <!-- 与模块同签名（bydprox.p12）→ 系统自动授予；G 用它发 CMD 广播（模块接收器要求此权限） -->
+    <uses-permission android:name="com.byd.proxmod.permission.CMD" />
+
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission
@@ -14,15 +16,53 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:allowBackup="false"
-        android:label="ProxGuardProbe">
+        android:label="ProxGuard">
 
-        <!-- adb 控制入口（step0 探针；正式版移除或换签名权限） -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="ProxGuard">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 模块事件（com.byd.proxguard.EV）；nonce/seq 在引擎里校验 -->
+        <receiver
+            android:name=".EventReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.byd.proxguard.EV" />
+            </intent-filter>
+        </receiver>
+
+        <!-- PendingIntent 扫描结果（系统按创建者身份投递） -->
+        <receiver
+            android:name=".ScanResultReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.byd.proxguard.SCAN_RESULT" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- debug-only 控制入口；release 构建（BuildFlags.DEBUG=false）里直接忽略 -->
         <receiver
             android:name=".CtlReceiver"
             android:exported="true">
@@ -31,14 +71,6 @@
             </intent-filter>
         </receiver>
 
-        <!-- PendingIntent 扫描结果接收（系统按创建者身份投递） -->
-        <receiver
-            android:name=".ScanResultReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.byd.proxguard.SCAN_RESULT" />
-            </intent-filter>
-        </receiver>
         <service
             android:name=".GuardFgsService"
             android:exported="false"

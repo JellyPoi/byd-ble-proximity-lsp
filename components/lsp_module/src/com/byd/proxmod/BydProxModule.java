@@ -29,6 +29,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   - CMD lockstate -> btInquiryCarCondition() query, waits for callback <=3s (else lock=unknown)
  *   - after onRecvActionAuthSuccess: auto query car condition once (parallel with G LINK near logic)
  *   - logs thread/pid/latency/cached-before/query caller stack (for docs/13 car-side test)
+ * v0.9 IPC (docs/14 s2/s9):
+ *   - CMD receiver is registered with broadcastPermission com.byd.proxmod.permission.CMD
+ *     (signature-level; only same-signature G can send); every CMD must carry a nonce
+ *   - every event echoes nonce + monotonically increasing seq (per nonce)
+ *   - events: HELLO (init / autoMac change / PING), HB 1 Hz while G sent a CMD <=60 s ago,
+ *     AUTH_OK, CONN, CONN_FAIL, SCAN_FAIL, RSSI, LOCK, CMD_RESULT, ERR
+ *   - lockstate query ignores all-zero placeholder frames (lock=-1) and waits for a real state
  * v0.4: H3 experiment harness (all inside the official process, everything happens in this module):
  *   - more watch hooks: ChanMgr.triggerBtConnect, BtSvc.requestConnect/prepareConnect/onChannelReady/
  *     onSendBtKeyCmd/stopScanLe, FrameSendRecvWrapper.sendFrameData/onResponseSuccess (hex frames)
@@ -62,6 +69,19 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static Object sCarCondProxy = null;            // strong ref: weak-list in BtKeyService would drop it otherwise
     private static volatile ClassLoader sCl = null;
 
+    // ---- v0.9 IPC / events ----
+    private static final String MODVER = "0.9";
+    private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
+    private static final Object EV_LOCK = new Object();
+    private static volatile String sNonce = null;
+    private static int sEvSeq = 0;
+    private static volatile long sLastGuardCmdAt = 0;
+    private static volatile int sLastConnState = -1;
+    private static volatile String sHelloAutoMac = null;
+    private static volatile String sHookSummary = "";
+    private static volatile boolean sHbStarted = false;
+    private static volatile boolean sUnsupportedReported = false;
+
     // ---- v0.8 lock linkage ----
     private static final String ACTION_EV = "com.byd.proxguard.EV";
     private static final String GUARD_PKG = "com.byd.proxguard";
@@ -77,6 +97,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
         volatile Object status;
         volatile long cbAt;
         volatile String cbThread;
+        volatile boolean valid;
     }
 
     private static void log(String s) {
@@ -277,6 +298,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     }
 
     private void installWatch(final ClassLoader cl) {
+        if (!checkSupported(cl)) return;
         try {
             // ---- official RSSI state machine: com.byd.ble.rssi.c ----
             watch(cl, "rssi", "com.byd.ble.rssi.c", new String[]{
@@ -378,6 +400,12 @@ public class BydProxModule implements IXposedHookLoadPackage {
                         try {
                             log("W BtSvc.onRecvActionAuthSuccess");
                             long authAt = android.os.SystemClock.elapsedRealtime();
+                            try {
+                                Intent ai = newEvent("AUTH_OK");
+                                ai.putExtra("ts", System.currentTimeMillis());
+                                sendEvent(ai);
+                                log("EV AUTH_OK");
+                            } catch (Throwable ta) { }
                             // v0.8: auto query car condition once (parallel with G LINK near logic)
                             try { queryCarCondition(cl, "auto"); } catch (Throwable tq) { logE("auth auto query", tq); }
                             if (expFastNext) {
@@ -416,9 +444,114 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 });
             } catch (Throwable t) { logE("hook btInquiryCarCondition", t); }
 
+            // ---- v0.9: CONN / CONN_FAIL / SCAN_FAIL / RSSI / CMD_RESULT events ----
+            try {
+                Class<?> chCls = Class.forName("com.byd.ble.channel.BydBleChannelManager", false, cl);
+                XposedBridge.hookAllMethods(chCls, "onBtKeyConnectStateChanged", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            int st = intArg(p.args, 0, -1);
+                            int err = intArg(p.args, 1, -1);
+                            int sub = intArg(p.args, 2, -1);
+                            sLastConnState = st;
+                            Intent i = newEvent("CONN");
+                            i.putExtra("state", st);
+                            i.putExtra("errNo", err);
+                            i.putExtra("subErrNo", sub);
+                            sendEvent(i);
+                            log("EV CONN state=" + st + " errNo=" + err + " sub=" + sub);
+                        } catch (Throwable t) { }
+                    }
+                });
+                Class<?> svcCls2 = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                XposedBridge.hookAllMethods(svcCls2, "broadcastBtKeyConnectFail", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            int code = intArg(p.args, 0, -1);
+                            Intent i = newEvent("CONN_FAIL");
+                            i.putExtra("code", code);
+                            sendEvent(i);
+                            log("EV CONN_FAIL code=" + code);
+                        } catch (Throwable t) { }
+                    }
+                });
+                XposedBridge.hookAllMethods(svcCls2, "broadcastBtKeyScanFail", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            int code = intArg(p.args, 0, -1);
+                            Intent i = newEvent("SCAN_FAIL");
+                            i.putExtra("code", code);
+                            sendEvent(i);
+                            log("EV SCAN_FAIL code=" + code);
+                        } catch (Throwable t) { }
+                    }
+                });
+                log("W installed v0.9 CONN/CONN_FAIL/SCAN_FAIL hooks");
+            } catch (Throwable t) { logE("hook CONN events", t); }
+            try {
+                final Class<?> rssiClsEv = Class.forName("com.byd.ble.rssi.c", false, cl);
+                XposedBridge.hookAllMethods(rssiClsEv, "onRssiRead", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            int rssi = intArg(p.args, 0, 0);
+                            Object inst = p.thisObject;
+                            float avg = 0f; int n = 0; String st = "NORMAL";
+                            try {
+                                if (inst != null) {
+                                    avg = ((Number) rssiClsEv.getMethod("getAverageRssi").invoke(inst)).floatValue();
+                                    n = ((Number) rssiClsEv.getMethod("getSampleCount").invoke(inst)).intValue();
+                                    Object s = rssiClsEv.getMethod("getCurrentState").invoke(inst);
+                                    if (s != null && String.valueOf(s).contains("OVER")) st = "OVER";
+                                }
+                            } catch (Throwable t2) { }
+                            Intent i = newEvent("RSSI");
+                            i.putExtra("ts", android.os.SystemClock.elapsedRealtime());
+                            i.putExtra("rssi", rssi);
+                            i.putExtra("avg", avg);
+                            i.putExtra("state", st);
+                            i.putExtra("n", n);
+                            sendEvent(i);
+                        } catch (Throwable t) { }
+                    }
+                });
+                log("W installed v0.9 rssi.onRssiRead event hook");
+            } catch (Throwable t) { logE("hook rssi event", t); }
+            try {
+                Class<?> frameCls = Class.forName("com.byd.ble.channel.btkey.DataSendRecv.FrameSendRecvWrapper", false, cl);
+                XposedBridge.hookAllMethods(frameCls, "onResponseSuccess", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            byte[] b = null;
+                            if (p.args != null && p.args.length > 0 && p.args[0] instanceof byte[]) b = (byte[]) p.args[0];
+                            if (b == null || b.length < 8) return;
+                            if ((b[0] & 0xff) != 0x24 || (b[1] & 0xff) != 0xe5) return;
+                            int code = b[2] & 0xff;
+                            int result = b[3] & 0xff;
+                            int id = code == 0x05 ? 9001 : (code == 0x07 ? 9002 : 0);
+                            if (id == 0) return;
+                            Intent i = newEvent("CMD_RESULT");
+                            i.putExtra("id", id);
+                            i.putExtra("result", result);
+                            i.putExtra("state", result == 1 ? 6 : (sLastConnState > 0 ? sLastConnState : 7));
+                            i.putExtra("raw", hexOf(b, 32));
+                            i.putExtra("ts", System.currentTimeMillis());
+                            sendEvent(i);
+                            log("EV CMD_RESULT id=" + id + " result=" + result + " raw=" + hexOf(b, 32));
+                        } catch (Throwable t) { }
+                    }
+                });
+                log("W installed v0.9 CMD_RESULT hook");
+            } catch (Throwable t) { logE("hook CMD_RESULT", t); }
+
             // ---- v0.8: register car-condition listener once at startup (change -> LOCK event) ----
             ensureCarCondListener(cl, "install");
 
+            sHookSummary = "installed";
             log("W all installed");
         } catch (Throwable t) {
             logE("installWatch", t);
@@ -648,9 +781,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static void emitLockEvent(String src, Object cc) {
         try {
             int lock = lockOf(cc);
-            Intent i = new Intent(ACTION_EV);
-            i.setPackage(GUARD_PKG);
-            i.putExtra("ev", "LOCK");
+            Intent i = newEvent("LOCK");
             i.putExtra("lock", lock);
             i.putExtra("src", src);
             i.putExtra("ts", System.currentTimeMillis());
@@ -670,8 +801,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 i.putExtra("readyLight", intOf(cc, "getReadyLight"));
                 i.putExtra("desc", describeCarCondition(cc));
             }
-            Context ctx = sAppCtx;
-            if (ctx != null) ctx.sendBroadcast(i);
+            sendEvent(i);
             log("EV LOCK lock=" + lock + " src=" + src + (cc == null ? " (no status)" : " " + describeCarCondition(cc)));
         } catch (Throwable t) {
             logE("emitLockEvent", t);
@@ -697,15 +827,21 @@ public class BydProxModule implements IXposedHookLoadPackage {
                                 String desc = describeCarCondition(cc);
                                 log("LOCK cb lock=" + lockOf(cc) + " t=" + now + " thread=" + Thread.currentThread().getName()
                                         + " pid=" + Process.myPid() + " " + desc);
+                                int lk = lockOf(cc);
                                 QueryWaiter w = sQueryWaiter;
                                 if (w != null) {
                                     w.status = cc;
                                     w.cbAt = now;
                                     w.cbThread = Thread.currentThread().getName();
-                                    w.latch.countDown();
-                                } else if (!desc.equals(sLastDesc)) {
-                                    sLastDesc = desc;
-                                    emitLockEvent("cb", cc);
+                                    if (lk == 1 || lk == 2) { w.valid = true; w.latch.countDown(); }
+                                    // lock=-1 placeholder frame: keep waiting for the real state (docs/13 s18)
+                                } else if (lk == 1 || lk == 2) {
+                                    if (!desc.equals(sLastDesc)) {
+                                        sLastDesc = desc;
+                                        emitLockEvent("cb", cc);
+                                    }
+                                } else {
+                                    log("LOCK cb placeholder lock=-1 ignored");
                                 }
                             } else {
                                 log("LOCK cb " + method.getName());
@@ -760,13 +896,13 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 boolean got = w.latch.await(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 long dt = android.os.SystemClock.elapsedRealtime() - t0;
                 sQueryWaiter = null;
-                if (got && w.status != null) {
+                if (got && w.valid && w.status != null) {
                     String desc = describeCarCondition(w.status);
                     sLastDesc = desc;
                     log("LOCKQ done src=" + src + " dt=" + dt + "ms cbThread=" + w.cbThread + " lock=" + lockOf(w.status) + " " + desc);
                     emitLockEvent(src, w.status);
                 } else {
-                    log("LOCKQ timeout src=" + src + " dt=" + dt + "ms -> lock=unknown");
+                    log("LOCKQ timeout src=" + src + " dt=" + dt + "ms (no valid lock frame) -> lock=unknown");
                     emitLockEvent("unknown:" + src, null);
                 }
             } catch (Throwable t) {
@@ -811,6 +947,19 @@ public class BydProxModule implements IXposedHookLoadPackage {
 
     private void handleCmd(String cmd, Intent intent, ClassLoader cl) {
         try {
+            if ("PING".equals(cmd) || "SELFCHECK".equals(cmd)) { emitHello(cmd); return; }
+            if ("UNLOCK".equals(cmd)) { sendBtKeyCmd(cl, 9001); return; }
+            if ("LOCK".equals(cmd)) { sendBtKeyCmd(cl, 9002); return; }
+            if ("CONNECT".equals(cmd)) {
+                String mac = intent.getStringExtra("mac");
+                if (mac != null && mac.length() >= 17) connectDirect(cl, mac, intent.getIntExtra("rssi", -70));
+                else connectNow(cl);
+                return;
+            }
+            if ("RSSI_START".equals(cmd)) { startRssiMonitor(cl); return; }
+            if ("RSSI_STOP".equals(cmd)) { stopRssiMonitor(cl); return; }
+            if ("LOCKSTATE".equals(cmd)) { queryCarCondition(cl, "query"); return; }
+            if ("DISCONNECT".equals(cmd)) { disconnectNow(cl); return; }
             if ("status".equals(cmd)) { logStatus(cl, "CMD status"); return; }
             if ("connect".equals(cmd)) {
                 String mac = intent.getStringExtra("mac");
@@ -841,7 +990,20 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     try {
                         String cmd = intent.getStringExtra("cmd");
                         if (cmd == null) cmd = "";
-                        log("CMD rx: " + cmd + " id=" + intent.getIntExtra("id", 0));
+                        String nonce = intent.getStringExtra("nonce");
+                        if (nonce == null || nonce.length() == 0 || nonce.length() > 64) {
+                            log("IPC reject: missing/invalid nonce cmd=" + cmd);
+                            return;
+                        }
+                        synchronized (EV_LOCK) {
+                            if (!nonce.equals(sNonce)) {
+                                sNonce = nonce;
+                                sEvSeq = 0;
+                                log("IPC nonce updated (seq reset)");
+                            }
+                        }
+                        sLastGuardCmdAt = android.os.SystemClock.elapsedRealtime();
+                        log("CMD rx: " + cmd);
                         final String fcmd = cmd;
                         final Intent fintent = intent;
                         final ClassLoader cl = sCl;
@@ -857,16 +1019,188 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 }
             };
             IntentFilter f = new IntentFilter(ACTION_CMD);
-            try {
-                Method m = Context.class.getMethod("registerReceiver",
-                        BroadcastReceiver.class, IntentFilter.class, int.class);
-                m.invoke(ctx, r, f, 0x2 /* RECEIVER_EXPORTED */);
-            } catch (NoSuchMethodException e) {
-                ctx.registerReceiver(r, f);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(r, f, CMD_PERM, null, Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(r, f, CMD_PERM, null);
             }
-            log("CMD receiver registered action=" + ACTION_CMD);
+            log("CMD receiver registered action=" + ACTION_CMD + " perm=" + CMD_PERM);
+            startHbLoop();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try { Thread.sleep(600L); } catch (Throwable t) { }
+                    emitHello("init");
+                }
+            }, "proxmod-hello").start();
         } catch (Throwable t) {
             logE("register CMD receiver", t);
         }
+    }
+
+    // ---------------- v0.9 helpers: events / nonce / HB / capability ----------------
+
+    /** build an event Intent: package-scoped, echoes current nonce + next seq (if a nonce exists) */
+    private static Intent newEvent(String ev) {
+        Intent i = new Intent(ACTION_EV);
+        i.setPackage(GUARD_PKG);
+        i.putExtra("ev", ev);
+        synchronized (EV_LOCK) {
+            String n = sNonce;
+            if (n != null && n.length() > 0) {
+                i.putExtra("nonce", n);
+                i.putExtra("seq", ++sEvSeq);
+            }
+        }
+        return i;
+    }
+
+    private static void sendEvent(Intent i) {
+        try {
+            Context ctx = sAppCtx;
+            if (ctx != null) ctx.sendBroadcast(i);
+            else log("EV drop (ctx null) ev=" + i.getStringExtra("ev"));
+        } catch (Throwable t) {
+            logE("sendEvent", t);
+        }
+    }
+
+    private static String autoMac() {
+        try {
+            ClassLoader cl = sCl;
+            if (cl == null) return "";
+            Class<?> utilCls = Class.forName("com.byd.ble.channel.BtKeyUtils", false, cl);
+            Object m = utilCls.getMethod("getAutoBtMac").invoke(null);
+            return m == null ? "" : String.valueOf(m);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static int appVc() {
+        try {
+            Context ctx = sAppCtx;
+            if (ctx == null) return -1;
+            return ctx.getPackageManager().getPackageInfo(TARGET, 0).versionCode;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static void emitHello(String why) {
+        try {
+            int vc = appVc();
+            String mac = autoMac();
+            Intent i = newEvent("HELLO");
+            i.putExtra("vc", vc);
+            i.putExtra("pid", Process.myPid());
+            i.putExtra("modver", MODVER);
+            i.putExtra("hooks", sHookSummary);
+            i.putExtra("autoMac", mac);
+            sHelloAutoMac = mac;
+            sendEvent(i);
+            log("EV HELLO(" + why + ") vc=" + vc + " modver=" + MODVER + " autoMac=" + mac
+                    + " hooks=" + sHookSummary + " nonce=" + (sNonce != null && sNonce.length() > 0));
+        } catch (Throwable t) {
+            logE("emitHello", t);
+        }
+    }
+
+    private static int intArg(Object[] args, int idx, int def) {
+        try {
+            if (args == null || idx >= args.length || args[idx] == null) return def;
+            Object v = args[idx];
+            if (v instanceof Number) return ((Number) v).intValue();
+            if (v instanceof Boolean) return ((Boolean) v) ? 1 : 0;
+        } catch (Throwable t) { }
+        return def;
+    }
+
+    private static String hexOf(byte[] b, int max) {
+        if (b == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < b.length && k < max; k++) sb.append(String.format("%02x", b[k]));
+        return sb.toString();
+    }
+
+    /** v0.9: verify the BLE-key entry points exist; missing -> ERR(E_UNSUPPORTED), no hooks (docs/14 s9) */
+    private boolean checkSupported(ClassLoader cl) {
+        try {
+            Class<?> svc = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Class.forName("com.byd.ble.rssi.c", false, cl);
+            Class.forName("com.byd.ble.channel.btkey.connect.b", false, cl);
+            boolean hasSend = false, hasReq = false;
+            for (Method m : svc.getDeclaredMethods()) {
+                if (m.getName().equals("onSendBtKeyCmd")) hasSend = true;
+                if (m.getName().equals("requestConnect")) hasReq = true;
+            }
+            if (!hasSend || !hasReq) throw new Throwable("BtKeyService methods missing send=" + hasSend + " req=" + hasReq);
+            return true;
+        } catch (Throwable t) {
+            log("E_UNSUPPORTED: " + t);
+            if (!sUnsupportedReported) {
+                sUnsupportedReported = true;
+                try {
+                    Intent i = newEvent("ERR");
+                    i.putExtra("code", "E_UNSUPPORTED");
+                    i.putExtra("detail", String.valueOf(t));
+                    sendEvent(i);
+                } catch (Throwable t2) { }
+            }
+            return false;
+        }
+    }
+
+    /** HB 1 Hz only while G sent a CMD within the last 60 s; also re-reports HELLO when autoMac changes */
+    private static void startHbLoop() {
+        if (sHbStarted) return;
+        sHbStarted = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(1000L);
+                    } catch (Throwable te) { return; }
+                    try {
+                        ClassLoader cl = sCl;
+                        if (cl == null) continue;
+                        String mac = autoMac();
+                        if (!mac.equals(sHelloAutoMac)) emitHello("autoMac change");
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (sLastGuardCmdAt <= 0 || now - sLastGuardCmdAt > 60000L) continue;
+                        boolean conn = false, ready = false, ok = false, mon = false;
+                        float avg = 0f; int n = 0;
+                        try {
+                            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                            Object svc = svcCls.getMethod("getInstance").invoke(null);
+                            if (svc != null) {
+                                conn = (Boolean) svcCls.getMethod("isBleConnected").invoke(svc);
+                                ready = (Boolean) svcCls.getMethod("isBleReady").invoke(svc);
+                                ok = (Boolean) svcCls.getMethod("isBtKeyServiceHasSuccess").invoke(svc);
+                            }
+                            Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
+                            Object r = rssiCls.getMethod("getInstance").invoke(null);
+                            if (r != null) {
+                                mon = (Boolean) rssiCls.getMethod("isMonitoring").invoke(r);
+                                avg = ((Number) rssiCls.getMethod("getAverageRssi").invoke(r)).floatValue();
+                                n = ((Number) rssiCls.getMethod("getSampleCount").invoke(r)).intValue();
+                            }
+                        } catch (Throwable t2) { }
+                        Intent i = newEvent("HB");
+                        i.putExtra("conn", conn);
+                        i.putExtra("ready", ready);
+                        i.putExtra("success", ok);
+                        i.putExtra("rssiMon", mon);
+                        i.putExtra("avg", avg);
+                        i.putExtra("n", n);
+                        i.putExtra("ts", System.currentTimeMillis());
+                        sendEvent(i);
+                    } catch (Throwable t3) { }
+                }
+            }
+        }, "proxmod-hb");
+        t.setDaemon(true);
+        t.start();
     }
 }

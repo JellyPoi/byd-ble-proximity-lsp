@@ -6,12 +6,9 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
 import android.os.IBinder;
-import android.util.Log;
 
-/** Step-0 FGS variant (c): short foreground service so scan isn't downgraded/suspended. */
+/** Short foreground service for the optional FGS speed window (default OFF; <= 2 min per window). */
 public class GuardFgsService extends Service {
-    private static final String TAG = CtlReceiver.TAG;
-
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         try {
@@ -19,22 +16,23 @@ public class GuardFgsService extends Service {
             if (nm != null) {
                 nm.createNotificationChannel(new NotificationChannel("proxg", "ProxGuard", NotificationManager.IMPORTANCE_LOW));
                 Notification n = new Notification.Builder(this, "proxg")
-                        .setContentTitle("ProxGuard probe")
-                        .setContentText("scan probe FGS")
+                        .setContentTitle("ProxGuard")
+                        .setContentText("附近解锁提速窗口（<=2 分钟）")
                         .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                        .setOngoing(true)
                         .build();
                 startForeground(1, n);
             }
-            Log.i(TAG, "FGS started");
+            GuardLog.i("FGS started");
         } catch (Throwable t) {
-            Log.e(TAG, "FGS start ex " + t, t);
+            GuardLog.e("FGS start ex " + t);
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        Log.i(TAG, "FGS destroyed");
+        GuardLog.i("FGS destroyed");
         super.onDestroy();
     }
 

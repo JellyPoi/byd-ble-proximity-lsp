@@ -2,9 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.byd.proxmod"
     android:versionCode="1"
-    android:versionName="0.1">
+    android:versionName="0.9">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+
+    <!-- v0.9: signature-level permission protecting the CMD receiver (only same-key G can send) -->
+    <permission
+        android:name="com.byd.proxmod.permission.CMD"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.byd.proxmod.permission.CMD" />
 
     <application
         android:allowBackup="false"
@@ -15,7 +21,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="byd-ble-proximity-lsp module v0.1 (inject + probe)" />
+            android:value="byd-ble-proximity-lsp module v0.9 (BLE-key guard bridge)" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

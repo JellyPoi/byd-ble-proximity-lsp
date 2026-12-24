@@ -1,0 +1,114 @@
+package com.byd.proxguard;
+
+/**
+ * Anchored thresholds (docs/14 s4.0). Pure Java (host-testable).
+ * Only UNLOCK_FIRE and LOCK_FIRE are configurable anchors; everything else is derived.
+ */
+public final class Thresholds {
+    public static final int DEFAULT_UNLOCK_FIRE = -75;
+    public static final int DEFAULT_LOCK_FIRE = -85;
+
+    public static final int MIN_RSSI = -100;
+    public static final int MAX_RSSI = -30;
+
+    // offsets / relative constants
+    public static final int OFFSET_UNLOCK_PREP = 10;      // UNLOCK_PREP = U - 10
+    public static final int OFFSET_PULL_ABS = 17;         // UNLOCK_DROP = PULL_ABS = U - 17
+    public static final int OFFSET_LOCK_PREP = 7;         // LOCK_PREP = L + 7
+    public static final int STRONG_MARGIN = 3;            // NEAR_FAST = U + 3
+    public static final int OFFSET_BREAK_STRONG = 0;      // BREAK_STRONG = U + 0
+    public static final int OUTLIER_DB = 12;
+    public static final int OUTLIER_RECOVER_DB = 6;
+    public static final int HYST_DB = 5;
+
+    // time constants (ms)
+    public static final long ABORT_SUPPRESS_MS = 30000L;
+    public static final long HB_DEAD_MS = 6000L;
+    public static final long LOCK_FRESH_MS = 10000L;
+    public static final long MANUAL_LOCK_MIN_AFTER_UNLOCK_MS = 5000L;
+    public static final long PI_NO_SAMPLE_GAP = 60000L;
+    public static final long SILENCE_REARM_MS = 100000L;
+    public static final long BACKOFF_START_MS = 30000L;
+    public static final long BACKOFF_MAX_MS = 300000L;
+    public static final long PI_DEDUP_MS = 2000L;
+    public static final long PI_FRESH_MS = 30000L;
+    public static final long CONNECT_WAIT_MS = 60000L;
+    public static final long PI_SESSION_END_MS = 120000L;
+    public static final long PULL_GAP_MS = 30000L;
+    public static final long NEAR_COOLDOWN_MS = 10000L;
+    public static final long COOLDOWN_MS = 60000L;
+    public static final long LOCK_MIN_AFTER_UNLOCK_MS = 10000L;
+    public static final long WATCH_LEFT_MAX_MS = 180000L;
+    public static final long LINK_STALE_LOG_MS = 5000L;
+    public static final long LINK_STALE_MS = 10000L;
+    public static final long RELINK_RETRY_MS = 2000L;
+    public static final int RELINK_MAX_ATTEMPTS = 8;
+    public static final long RELINK_GIVEUP_COOLDOWN_MS = 20000L;
+    public static final long AUTH_TIMEOUT_MS = 12000L;
+    public static final long UNLOCK_TIMEOUT_MS = 1500L;
+    public static final long LOCK_TIMEOUT_MS = 1500L;
+    public static final long LOCKSTATE_TIMEOUT_MS = 3000L;
+    public static final long PING_KEEPALIVE_MS = 5000L;
+    public static final int CONNECT_MAX_ATTEMPTS = 3;     // initial + 2 retries
+    public static final long CONNECT_RETRY_INTERVAL_MS = 1000L;
+    public static final long CONN_FAIL_RETRY_DELAY_MS = 10000L;
+    public static final int AM_START_RETRIES = 3;         // initial + 3 retries (2/4/8 s)
+    public static final long UNLOCK_FAIL_COOLDOWN_MS = 30000L;
+    public static final long CONNECT_FAIL_COOLDOWN_MS = 30000L;
+    public static final long SCAN_FAIL_COOLDOWN_MS = 15000L;
+    public static final long FGS_WINDOW_MS = 120000L;
+
+    public final int unlockFire;
+    public final int lockFire;
+    public final int unlockPrep;
+    public final int unlockDrop;
+    public final int pullAbs;
+    public final int connectGate;
+    public final int lockPrep;
+    public final int nearFast;
+    public final int breakStrong;
+
+    private Thresholds(int u, int l) {
+        unlockFire = u;
+        lockFire = l;
+        unlockPrep = u - OFFSET_UNLOCK_PREP;
+        unlockDrop = u - OFFSET_PULL_ABS;
+        pullAbs = unlockDrop;
+        connectGate = unlockPrep;
+        lockPrep = l + OFFSET_LOCK_PREP;
+        nearFast = u + STRONG_MARGIN;
+        breakStrong = u + OFFSET_BREAK_STRONG;
+    }
+
+    /** validAnchors (guard_v3 Thresholds.java): LOCK_FIRE in [UNLOCK_FIRE-17, UNLOCK_FIRE-7] and both in [-100,-30] */
+    public static boolean validAnchors(int u, int l) {
+        if (u < MIN_RSSI || u > MAX_RSSI || l < MIN_RSSI || l > MAX_RSSI) return false;
+        if (l < u - OFFSET_PULL_ABS) return false;
+        if (l > u - OFFSET_LOCK_PREP) return false;
+        return true;
+    }
+
+    /** build derived thresholds; invalid anchors fall back to defaults */
+    public static Thresholds of(int u, int l) {
+        if (!validAnchors(u, l)) return new Thresholds(DEFAULT_UNLOCK_FIRE, DEFAULT_LOCK_FIRE);
+        return new Thresholds(u, l);
+    }
+
+    public static Thresholds defaults() {
+        return new Thresholds(DEFAULT_UNLOCK_FIRE, DEFAULT_LOCK_FIRE);
+    }
+
+    public boolean isDefault() {
+        return unlockFire == DEFAULT_UNLOCK_FIRE && lockFire == DEFAULT_LOCK_FIRE;
+    }
+
+    public static int median(int[] v, int n) {
+        if (n <= 0) return 0;
+        if (n == 1) return v[0];
+        int[] a = new int[n];
+        System.arraycopy(v, 0, a, 0, n);
+        java.util.Arrays.sort(a);
+        if ((n & 1) == 1) return a[n / 2];
+        return (a[n / 2 - 1] + a[n / 2]) / 2;
+    }
+}

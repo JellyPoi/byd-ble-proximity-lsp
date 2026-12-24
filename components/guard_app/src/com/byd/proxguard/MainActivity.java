@@ -1,0 +1,309 @@
+package com.byd.proxguard;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.util.TypedValue;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Single-Activity minimal UI (docs/14 s11): enable switch, anchors, switches, status, logs (200 lines), manual buttons. */
+public class MainActivity extends Activity {
+    private GuardEngine mEng;
+    private TextView mStatus, mDerived, mLogs;
+    private Switch mEnable, mPreheat, mFgs, mPiNear;
+    private EditText mUnlockFire, mLockFire;
+    private ScrollView mLogScroll;
+    private final Handler mUi = new Handler(Looper.getMainLooper());
+    private boolean mRefreshing = false;
+
+    private final Runnable mRefresh = new Runnable() {
+        @Override
+        public void run() {
+            refresh();
+            mUi.postDelayed(this, 1000L);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        mEng = GuardEngine.get(this);
+        requestNeededPermissions();
+        setContentView(buildViews());
+        mUi.post(mRefresh);
+    }
+
+    @Override
+    protected void onDestroy() {
+        mUi.removeCallbacks(mRefresh);
+        super.onDestroy();
+    }
+
+    private void requestNeededPermissions() {
+        List<String> req = new ArrayList<String>();
+        String[] ps = new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACTIVITY_RECOGNITION,
+                Manifest.permission.POST_NOTIFICATIONS};
+        for (String p : ps) {
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) req.add(p);
+        }
+        if (!req.isEmpty()) {
+            try {
+                requestPermissions(req.toArray(new String[0]), 100);
+            } catch (Throwable t) {
+                GuardLog.w("requestPermissions ex " + t);
+            }
+        }
+    }
+
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    private TextView label(String s) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setPadding(0, dp(6), 0, dp(2));
+        return t;
+    }
+
+    private View buildViews() {
+        ScrollView root = new ScrollView(this);
+        root.setFillViewport(true);
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setPadding(dp(12), dp(12), dp(12), dp(24));
+        root.addView(ll, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView title = new TextView(this);
+        title.setText("ProxGuard · byd-ble-proximity-lsp");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        ll.addView(title);
+
+        // status
+        mStatus = new TextView(this);
+        mStatus.setTypeface(Typeface.MONOSPACE);
+        mStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        mStatus.setBackgroundColor(Color.parseColor("#22000000"));
+        mStatus.setPadding(dp(6), dp(6), dp(6), dp(6));
+        mStatus.setText("—");
+        ll.addView(mStatus);
+
+        // enable
+        mEnable = new Switch(this);
+        mEnable.setText("启用守候（armed by default；扫描/拉起 App 需 root + 开机 ≥40 s + ro.build.type=user）");
+        mEnable.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mEnable.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (mRefreshing) return;
+                mEng.setEnabled(isChecked);
+            }
+        });
+        ll.addView(mEnable);
+
+        // anchors
+        ll.addView(label("阈值锚点（只暴露 UNLOCK_FIRE / LOCK_FIRE；其余自动派生）"));
+        LinearLayout rowA = new LinearLayout(this);
+        rowA.setOrientation(LinearLayout.HORIZONTAL);
+        mUnlockFire = new EditText(this);
+        mUnlockFire.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        mUnlockFire.setHint("UNLOCK_FIRE (-75)");
+        mUnlockFire.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mLockFire = new EditText(this);
+        mLockFire.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        mLockFire.setHint("LOCK_FIRE (-85)");
+        mLockFire.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        rowA.addView(mUnlockFire, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rowA.addView(mLockFire, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button apply = new Button(this);
+        apply.setText("应用锚点");
+        apply.setAllCaps(false);
+        apply.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                applyAnchorsFromUi();
+            }
+        });
+        rowA.addView(apply);
+        ll.addView(rowA);
+        mDerived = new TextView(this);
+        mDerived.setTypeface(Typeface.MONOSPACE);
+        mDerived.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        mDerived.setText("derived: —");
+        ll.addView(mDerived);
+
+        // feature switches
+        mPreheat = new Switch(this);
+        mPreheat.setText("anchor_preheat（定位锚点 150 m + motion 预热；默认关）");
+        mPreheat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        ll.addView(mPreheat);
+        mFgs = new Switch(this);
+        mFgs.setText("fgs_window_on_pull（FGS 提速窗 ≤2 min；默认关，耗电未测）");
+        mFgs.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        ll.addView(mFgs);
+        mPiNear = new Switch(this);
+        mPiNear.setText("pi_near_fallback（LINK 断时 PI 2 条 ≥ UNLOCK_FIRE 兜底；默认开）");
+        mPiNear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        ll.addView(mPiNear);
+        CompoundButton.OnCheckedChangeListener sw = new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (mRefreshing) return;
+                pushConfigToEngine();
+            }
+        };
+        mPreheat.setOnCheckedChangeListener(sw);
+        mFgs.setOnCheckedChangeListener(sw);
+        mPiNear.setOnCheckedChangeListener(sw);
+
+        // manual buttons
+        ll.addView(label("手动（需模块已注入且会话可用）"));
+        LinearLayout rowB = new LinearLayout(this);
+        rowB.setOrientation(LinearLayout.HORIZONTAL);
+        String[] names = {"连接", "解锁", "上锁", "断开", "读锁态"};
+        View.OnClickListener[] acts = {
+                new View.OnClickListener() { public void onClick(View v) { mEng.manualConnect(); } },
+                new View.OnClickListener() { public void onClick(View v) { mEng.manualUnlock(); } },
+                new View.OnClickListener() { public void onClick(View v) { mEng.manualLock(); } },
+                new View.OnClickListener() { public void onClick(View v) { mEng.manualDisconnect(); } },
+                new View.OnClickListener() { public void onClick(View v) { mEng.manualLockState(); } }
+        };
+        for (int i = 0; i < names.length; i++) {
+            Button b = new Button(this);
+            b.setText(names[i]);
+            b.setAllCaps(false);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            b.setPadding(0, 0, 0, 0);
+            b.setOnClickListener(acts[i]);
+            rowB.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        ll.addView(rowB);
+
+        // logs
+        LinearLayout rowL = new LinearLayout(this);
+        rowL.setOrientation(LinearLayout.HORIZONTAL);
+        TextView lh = label("日志（最近 200 行）");
+        rowL.addView(lh, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button clear = new Button(this);
+        clear.setText("清空");
+        clear.setAllCaps(false);
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                GuardLog.clear();
+                refresh();
+            }
+        });
+        rowL.addView(clear);
+        Button copy = new Button(this);
+        copy.setText("复制");
+        copy.setAllCaps(false);
+        copy.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(ClipData.newPlainText("ProxGuard", GuardLog.recent()));
+                    Toast.makeText(MainActivity.this, "日志已复制", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) {
+                }
+            }
+        });
+        rowL.addView(copy);
+        ll.addView(rowL);
+
+        mLogScroll = new ScrollView(this);
+        mLogs = new TextView(this);
+        mLogs.setTypeface(Typeface.MONOSPACE);
+        mLogs.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        mLogScroll.addView(mLogs);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300));
+        ll.addView(mLogScroll, lp);
+
+        return root;
+    }
+
+    private void applyAnchorsFromUi() {
+        try {
+            int u = Integer.parseInt(mUnlockFire.getText().toString().trim());
+            int l = Integer.parseInt(mLockFire.getText().toString().trim());
+            mEng.applyConfig(u, l, mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+            Toast.makeText(this, "已应用（越界回默认）", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "输入无效", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void pushConfigToEngine() {
+        Thresholds th = mEng.thresholds();
+        int u = th.unlockFire, l = th.lockFire;
+        try {
+            if (mUnlockFire.getText().length() > 0) u = Integer.parseInt(mUnlockFire.getText().toString().trim());
+            if (mLockFire.getText().length() > 0) l = Integer.parseInt(mLockFire.getText().toString().trim());
+        } catch (Throwable t) {
+        }
+        mEng.applyConfig(u, l, mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+    }
+
+    private void refresh() {
+        try {
+            mRefreshing = true;
+            mStatus.setText(mEng.statusText());
+            Thresholds th = mEng.thresholds();
+            mDerived.setText("derived: UNLOCK_PREP=" + th.unlockPrep + " UNLOCK_DROP=" + th.unlockDrop
+                    + " PULL_ABS=" + th.pullAbs + " CONNECT_GATE=" + th.connectGate
+                    + " LOCK_PREP=" + th.lockPrep + " NEAR_FAST=" + th.nearFast + " BREAK_STRONG=" + th.breakStrong);
+            boolean en = mEng.isEnabled();
+            if (mEnable.isChecked() != en) mEnable.setChecked(en);
+            if (mUnlockFire.getText().length() == 0 || !mUnlockFire.hasFocus()) {
+                if (mUnlockFire.getText().length() == 0) mUnlockFire.setText(String.valueOf(th.unlockFire));
+            }
+            if (mLockFire.getText().length() == 0) mLockFire.setText(String.valueOf(th.lockFire));
+            syncSwitch(mPreheat, "anchor_preheat", false);
+            syncSwitch(mFgs, "fgs_window_on_pull", false);
+            syncSwitch(mPiNear, "pi_near_fallback", true);
+            String logs = GuardLog.recent();
+            if (!logs.contentEquals(mLogs.getText())) {
+                mLogs.setText(logs);
+                mLogScroll.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mLogScroll.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
+            }
+        } catch (Throwable t) {
+        } finally {
+            mRefreshing = false;
+        }
+    }
+
+    private void syncSwitch(Switch sw, String key, boolean def) {
+        boolean v = getSharedPreferences("guard", MODE_PRIVATE).getBoolean(key, def);
+        if (sw.isChecked() != v) sw.setChecked(v);
+    }
+}
