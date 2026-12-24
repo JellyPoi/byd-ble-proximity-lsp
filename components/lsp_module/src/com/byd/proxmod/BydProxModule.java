@@ -105,6 +105,9 @@ public class BydProxModule implements IXposedHookLoadPackage {
                                 if (probed) return;
                                 probed = true;
                                 Object app = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                                if (app instanceof Context) {
+                                    try { sAppCtx = ((Context) app).getApplicationContext(); } catch (Throwable ts) { }
+                                }
                                 ClassLoader cl = null;
                                 if (app != null) cl = app.getClass().getClassLoader();
                                 if (cl == null) cl = lp.classLoader;
@@ -657,6 +660,14 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 i.putExtra("lr", intOf(cc, "getDoorLockLeftRear"));
                 i.putExtra("rr", intOf(cc, "getDoorLockRightRear"));
                 i.putExtra("rear", intOf(cc, "getDoorLockRearDoor"));
+                i.putExtra("door_lf", intOf(cc, "getDoorLeftFront"));
+                i.putExtra("door_rf", intOf(cc, "getDoorRightFront"));
+                i.putExtra("door_lr", intOf(cc, "getDoorLeftRear"));
+                i.putExtra("door_rr", intOf(cc, "getDoorRightRear"));
+                i.putExtra("door_rear", intOf(cc, "getDoorRearDoor"));
+                i.putExtra("carStatus", intOf(cc, "getCarStatus"));
+                i.putExtra("powerGear", intOf(cc, "getPowerGear"));
+                i.putExtra("readyLight", intOf(cc, "getReadyLight"));
                 i.putExtra("desc", describeCarCondition(cc));
             }
             Context ctx = sAppCtx;
@@ -813,7 +824,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             if ("send".equals(cmd)) { sendBtKeyCmd(cl, intent.getIntExtra("id", 9001)); return; }
             if ("exp".equals(cmd)) { expSlowNext = true; log("EXP armed (slow): next auth success -> 20s RSSI -> 9001"); return; }
             if ("exp_fast".equals(cmd)) { expFastNext = true; log("EXP armed (fast): next auth success -> 9001 in ~0.3s"); return; }
-            if ("lockstate".equals(cmd)) { doQuery(cl, "query"); return; }
+            if ("lockstate".equals(cmd)) { queryCarCondition(cl, "query"); return; }
             if ("disconnect".equals(cmd)) { disconnectNow(cl); return; }
             log("CMD unknown: " + cmd);
         } catch (Throwable t) {

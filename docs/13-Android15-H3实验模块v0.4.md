@@ -254,28 +254,48 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 - 证据：`docs/evidence/td1_idle_a_summary.md`、`docs/evidence/td1_idle_a.log`。
 - 结论：**T-D1 在真深睡下同样成立**（3T / LOS 22.2，单次 10 min）；**息屏三关齐活（含真 IDLE）**：T-D1（INACTIVE + 真 IDLE）+ T-H3-2 + T-D2。
 
-## 18. 车边锁态实测（v0.8 / A7 需求）— **待执行（设备暂不可达）**
+## 18. 车边锁态实测（v0.8 / A7 需求）— **已完成（2026-12-25 06:59–07:01，3T）**
 
-**目的（用户 06:37 B 项）**：验证 `AUTH_OK` 后调 `btInquiryCarCondition()` 的锁态查询行为，记入本文件：
-1. 锁态多久回来（`AUTH_OK`→query→`LOCK` 回调的 dt；`LOCKSTATE` 命令的 dt）；
-2. 查询前 `mCarConditionStatus` 有没有缓存值（`LOCKQ start cached=`）；
-3. 回调用哪个线程 / 是否在主进程（`LOCK cb … thread=… pid=…`）；
-4. 确认 lock 值 1=UNLOCK、2=LOCKED；
-5. 9001 之后官方是否会自己查车况（`BtKeyService.handleCmdSuccessResult` 的「新RKE查询车况」分支 → `W BtSvc.btInquiryCarCondition CALLED stack=…`）。
+**结论速览**（模块 v0.8，main 进程 pid 16006；原始模块日志 `_local/evidence/td_lockquery_raw_20261225.log`，脱敏摘要 `docs/evidence/td_lockquery_summary.md`）：
 
-**模块 v0.8 已构建就绪**（`components/lsp_module/build/BydProxModule-v0.8.apk`；源码 `BydProxModule.java`）：
-- 车况回调（`OnCarConditionStatusListener`）变化 → 广播 `com.byd.proxguard.EV`（`ev=LOCK`、`lock`、`src`、`ts`、`lf/rf/lr/rr/rear`、`desc`）+ 日志 `LOCK cb lock=… thread=… pid=…`；
-- `LOCKSTATE` 命令 → 先 `LOCKQ start src=query cached=…` → `btInquiryCarCondition()` → 等回调 ≤3 s → `LOCKQ done src=query dt=…ms cbThread=…` 或 `LOCKQ timeout … → lock=unknown`；
-- `AUTH_OK` 后自动 `queryCarCondition(cl, "auto")` 一次（`LOCKQ start src=auto cached=…`）；
-- 新增 hook：`btInquiryCarCondition` 调用栈（`W BtSvc.btInquiryCarCondition CALLED thread=… stack=…`）、`handleCmdSuccessResult`、`checkAndInquiryCarCondition`、`checkCarConditionIsSatisfied`、`onActionCarConditionStatus`。
-- 反编译依据：`btInquiryCarCondition()`（public void）→ `BtKeyUtils.getCarConditionInquiryFrame()` → `FrameSendRecvWrapper.sendFrameData(frame, d())`；车况回包走本地广播 `ACTION_CAR_CONDITION_STATUS` → `onActionCarConditionStatus`（`Rx3Scheduler.io()`）→ 更新 `mCarConditionStatus` → `loopNotifyOnCarConditionStatusListeners`（`Rx3Scheduler.main()` 调度各 listener）；`addOnCarConditionStatusListener` 会把当前缓存值异步回调一次。
+1. **锁态回包延迟**：`AUTH_OK` 自动查询 07:00:19.916 发出 → 首帧回调 07:00:21.773（`dt=1858ms`，但该帧是全 0 占位 `lock=-1`）→ 真实锁态 `lock=2` 于 07:00:21.887 到（查询后 ~1.97 s）；`CMD lockstate` 查询 `dt=1132ms`。均 ≤3 s。
+2. **查询前 `mCarConditionStatus` 缓存**：AUTH_OK 后首次查询前 `cached=null`（此前无缓存）；之后 `CMD lockstate` 时 `cached=lock{LF=2,...,Rear=2}`（已有缓存值）。
+3. **回调线程 / 进程**：`LOCK cb … thread=main pid=16006` —— 主线程（`Rx3Scheduler.main()` 调度）、主进程内（模块只注入 main 进程）。`addOnCarConditionStatusListener` 会把当前缓存值立刻异步回放一次（首次注册时缓存 null 无回放；日志里的 `LOCK cb toString` 是 `checkListenerExist` 对代理调 `toString`，忽略）。
+4. **lock 取值确认**：`1=UNLOCK`、`2=LOCKED`。9001 前为 `lock{2,2,2,2,Rear=2}`；9001 回包后车端主动推多帧 `3d000101…` 车况帧 → `lock{1,1,1,1,Rear=2}` → `lock=1`（**Rear 解锁后仍=2，故 `lock` 只看四门 LF/RF/LR/RR，不看 Rear**）。另：车况帧里会出现全 0 过渡帧（`lock{LF=0,…}` → `lock=-1` unknown），**G 必须把 `lock=-1` 按 unknown 处理（不触发 `skip:already_unlocked` / `manual_lock`）**。
+5. **9001 之后官方是否自己查车况**：**否**。9001 回包 `24e50501…` 后 `W BtSvc.handleCmdSuccessResult(false,5,null)`（`isSupportVehicleStatusQuery=true` 走旧分支，未进「新RKE查询车况」分支），日志中无 `checkAndInquiryCarCondition`、无 `btInquiryCarCondition CALLED`（全程仅两次：auto 查询与 lockstate 查询）；但车端会主动推车况帧更新 `mCarConditionStatus` → 回调拿到 lock=1。
+6. 其他：解锁后约 17 s 旧进程 16006 在后台被杀（`am_proc_died 07:00:58`，非崩溃/tombstone；07:01:08 pushservice 拉起新进程 16805），BLE 链路随之断开 —— 与 G 设计里「WATCH_LEFT 断链重连」场景一致，记作观察项。
 
-**执行步骤（设备恢复后）**：
-1. 装 v0.8：`adb install -r components/lsp_module/build/BydProxModule-v0.8.apk`（同签名覆盖；LSPosed 自动指向新 apk_path）。
-2. 开 BYD（`am start`，息屏 Doze）→ `CMD connect mac/rssi`（或守候端直连）→ 等 `AUTH_OK`。
-3. 采集 logcat：`BydProxMod: W BtSvc.btInquiryCarCondition`、`LOCKQ`、`LOCK cb`、`W BtSvc.handleCmdSuccessResult`、`W BtSvc.onRecvActionAuthSuccess`。
-4. 发 `LOCKSTATE`（G 或 debug CTL），量 `LOCKQ`→`LOCKQ done` 的 dt；观测 `cached`。
-5. 发 9001（`CMD send id=9001`）→ 看 `W BtSvc.handleCmdSuccessResult` 之后是否出现 `btInquiryCarCondition CALLED`（stack 是否 `lambda$checkAndInquiryCarCondition$19`）与 `LOCK` 回调的 lock 值（1/2）。
-6. 9002 后再读一次确认 2=LOCKED。
+**执行时间线（2026-12-25 CST）**
 
-**BLOCKED（2026-12-25 06:40）**：3T 无线 adb 不可达（ping 超时、`adb mdns services` 无结果），本轮无法安装 v0.8 / 执行实测。**结论栏暂空，不填推测值**；恢复后按上述步骤执行并回填。
+| 时间 | 事件 |
+|---|---|
+| 06:58:53 | 安装 `BydProxModule-v0.8.apk`；force-stop BYD |
+| 06:59:22–27 | `am start SeaLaunchActivity` → 注入 pid 16006；`W installed BtSvc 29/29`；`install cond listener added thread=main` |
+| 06:59:53 | `CMD status` → `conn=false … autoMac=<CAR_MAC> rand=false` |
+| 06:59:5x | `CMD connect mac <CAR_MAC> rssi -80` → directConnect → onChannelReady → RANDOM_EXCHANGE → AUTH |
+| 07:00:19.879 | `W BtSvc.onRecvActionAuthSuccess` |
+| 07:00:19.916 | `LOCKQ start src=auto cached=null t=17860224`；`btInquiryCarCondition CALLED thread=proxmod-lockq-auto stack=…BydProxModule$5.beforeHookedMethod…`；发查询帧 `5bb5da05e0df…` |
+| 07:00:21.773 | `LOCK cb lock=-1 t=17862072 thread=main pid=16006 lock{LF=0,RF=0,LR=0,RR=0,Rear=0} …`（首帧全 0） |
+| 07:00:21.776 | `LOCKQ done src=auto dt=1858ms cbThread=main lock=-1`；`EV LOCK lock=-1 src=auto` |
+| 07:00:21.887 | `LOCK cb lock=2 t=17862185 thread=main … lock{LF=2,RF=2,LR=2,RR=2,Rear=2}` → `EV LOCK lock=2 src=cb` |
+| 07:00:32.303 | `CMD lockstate` → `LOCKQ start src=query cached=lock{LF=2,…,Rear=2}… t=17872609`；`btInquiryCarCondition CALLED thread=proxmod-lockq-query` |
+| 07:00:33.437 | `LOCK cb lock=2 …` → `LOCKQ done src=query dt=1132ms cbThread=main lock=2` → `EV LOCK lock=2 src=query` |
+| 07:00:40.417 | `CMD send id=9001` → `onSendBtKeyCmd(9001)` → 帧 `5bb54926…` |
+| 07:00:40.912 | 回包 `24e5050100c68c5319dfa66c32f8bfd8`（result=1） |
+| 07:00:40.924 | `W BtSvc.handleCmdSuccessResult(false,5,null)`（无「新RKE查询车况」、无 `checkAndInquiryCarCondition`、无 `btInquiryCarCondition CALLED`） |
+| 07:00:41.179 | `LOCK cb lock=-1 … lock{0,0,0,0,Rear=0}`（过渡帧） |
+| 07:00:41.513 | `LOCK cb lock=2 …`（车端推的过渡帧，尚未解锁） |
+| 07:00:41.609 | `LOCK cb lock=1 … lock{LF=1,RF=1,LR=1,RR=1,Rear=2}` → `EV LOCK lock=1 src=cb`（**锁已开**） |
+| 07:00:41.8x | 后续 `LOCK cb lock=1` 若干（值不变 → 不重复发 `EV LOCK`，变化才发） |
+| 07:00:58.257 | `am_proc_died 16006`（后台被杀；无 tombstone） |
+| 07:01:08–16 | `pushservice` 拉起 16805 → `W all installed` → `CMD receiver registered` |
+| 07:01:2x | 清理：`am force-stop com.byd.aeri.caranywhere`（无 BYD 进程）；探针扫描未启动（stop 已确认） |
+
+**回答 B 的 5 个问题**：
+① 锁态多久回：auto 首帧 1858 ms（全 0 占位）/ 真实锁态 ~1.97 s；`LOCKSTATE` 1132 ms。
+② 查询前缓存：首次 `null`；有缓存后为上次车况 `lock{2,2,2,2,Rear=2}`。
+③ 回调线程/进程：`main` 线程、主进程（pid 16006）。
+④ lock 值：1=UNLOCK（LF..RR=1）、2=LOCKED（LF..RR=2）；Rear 在解锁时仍为 2，不参与判定。
+⑤ 9001 后官方不自查：`handleCmdSuccessResult(false,5,null)` 后无 `btInquiryCarCondition` 调用（仅车端主动推帧更新锁态）。
+
+**附**：本机 3T 的无线 adb 于 06:37–06:54 失联，经查明是 05:37 `force-idle` 深睡测试遗留的 Doze IDLE 状态（`device_idle_off_phase net`）所致，非 WiFi 设置问题；开屏解锁后 `device_idle [0, unlocked]` 即恢复（`device_idle` events 佐证；`wifi_sleep_policy=2` 已是「永不休眠」）。
