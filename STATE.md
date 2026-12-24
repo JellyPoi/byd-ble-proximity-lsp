@@ -13,7 +13,9 @@
 - `AUTO_EXP`（一次/进程）：`onRecvActionAuthSuccess` 后自动 `startMonitoring` → 20 s RSSI → `onSendBtKeyCmd(9001)` → 8 s → done。**待车边实测**（步骤见 docs/13 §4）。
 - 设备改动仅：装 v0.4（LSPosed 自动更新 apk_path）、`/data/local/tmp` 临时文件、重启 1 次。未写脚本、未改系统文件。
 
-> 更新时间：2026-12-25 02:05
+**12-25 02:18 事故记录（docs/13 §7）**：02:03 重启后 **2 秒就 am start BYD**（boot 02:03:18，Start proc 3763 @02:03:20.551）→ ezme-nodebug 的 `sleep 30` 还没跑，属性仍 userdebug/test-keys → bouncy 再弹「不安全环境」→ 用户关掉App → 02:06 重开显示「登录失效，请重新登录」（需用户手动重新登录）。**规则：开机后 ≥40 s 或确认 ro.build.type=user 再开 BYD**（ezme 有此窗口）。非隐藏失效、非模块改动引起。
+
+> 更新时间：2026-12-25 02:18
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。

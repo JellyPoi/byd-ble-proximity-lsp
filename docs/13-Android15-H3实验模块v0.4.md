@@ -70,3 +70,14 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 1. **车边 H3 实测**（§4）——拿到 `rssi.onRssiRead` 序列与 9001 发送/响应日志后，H3 从「部分」转「已验证」。
 2. 若 9001 成功：把 `AUTO_EXP` 改成由守候端触发（E4 正式 IPC，带校验，不再用裸广播），进入 E5 判定 FSM 移植。
 3. 若连接/鉴权卡住：按 `onBtKeyConnectStateChanged` 错误码与 `onBtKeyConnectFail` 查；必要时试 `newExplicitConnect` / `newDirectConnect(device,…)` 路径。
+
+## 7. 02:03 事故：启动过早 → 「不安全环境」复现 + 登录失效（非隐藏失效）
+
+- 现象：02:07 用户报「又提示不安全环境了，然后跳成了登录失败」（界面弹「登录失效，请重新登录」）。
+- 原因（实锤）：02:04 那轮刷完 v0.4 重启后，**我在 `sys.boot_completed=1` 后 2 秒（02:03:20）就 `am start` 了 BYD**。
+  - logcat 起点 02:03:18；`Start proc 3763 … SeaLaunchActivity` 在 **02:03:20.551**（logcat `lc_0207.txt` 第 424 行）。
+  - `ezme-nodebug/service.sh` 末尾是 `sleep 30` 才 `resetprop -n --file system.prop` → 开机前 ~35–40 s 内 `ro.build.type` 仍是 `userdebug`、`ro.build.tags` 仍是 `test-keys`。
+  - App 在这一窗口内跑 bouncy root 检测 → `SafetyCheckUtil` 调 `rootWhiteValidate`（服务端 root 白名单）→ 非白名单 → 弹「当前为不安全环境，即将关闭APP」→ 用户关闭后 App 退出 → 02:06:27 重开时弹「登录失效，请重新登录」。
+  - 现在属性已是 `user / release-keys`（02:18 核对），弹窗原因本身已消除；登录态需用户手动重新登录（模块只 hook BLE 类，不碰账号逻辑；登录失效是这次 unsafe 弹窗/退出的连带后果，不是模块造成）。
+- 规则（以后照做）：**开机后等 ≥40 s（或先 `getprop ro.build.type` 确认=`user`）再启动 BYD**；`ezme-nodebug` 的 sleep 30 窗口期内手动开 BYD 同样会触发。
+- 附带线索：App 自带日志在 `files/applog/*.2nd`（加密二进制，不可直接读）；`SafetyCheckUtil` 的 `rootWhiteValidate` 走 `getRootWhiteList` 接口，白名单命中才放行 rooted 设备（`rootCheckResult==0`），否则 `bouncy_root_close`。
