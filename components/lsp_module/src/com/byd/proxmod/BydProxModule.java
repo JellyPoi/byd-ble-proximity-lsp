@@ -12,7 +12,11 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -20,6 +24,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * E2: prove injection into official 9.19.0 (com.byd.aeri.caranywhere, SecNeo/爱加密 shell) on Android 15.
  * E3: reflectively probe the BLE-key classes/methods (v0.2, done).
  * v0.3: read-only WATCH hooks on the BLE key / RSSI pipeline (no behaviour change; logs capped per method).
+ * v0.8 (A7 lock linkage):
+ *   - car-condition callback (OnCarConditionStatusListener) pushes LOCK events to G (change only)
+ *   - CMD lockstate -> btInquiryCarCondition() query, waits for callback <=3s (else lock=unknown)
+ *   - after onRecvActionAuthSuccess: auto query car condition once (parallel with G LINK near logic)
+ *   - logs thread/pid/latency/cached-before/query caller stack (for docs/13 car-side test)
  * v0.4: H3 experiment harness (all inside the official process, everything happens in this module):
  *   - more watch hooks: ChanMgr.triggerBtConnect, BtSvc.requestConnect/prepareConnect/onChannelReady/
  *     onSendBtKeyCmd/stopScanLe, FrameSendRecvWrapper.sendFrameData/onResponseSuccess (hex frames)
@@ -52,6 +61,23 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile boolean expSlowNext = false;   // set by CMD exp: after next auth success run 20s RSSI then 9001
     private static Object sCarCondProxy = null;            // strong ref: weak-list in BtKeyService would drop it otherwise
     private static volatile ClassLoader sCl = null;
+
+    // ---- v0.8 lock linkage ----
+    private static final String ACTION_EV = "com.byd.proxguard.EV";
+    private static final String GUARD_PKG = "com.byd.proxguard";
+    private static final long QUERY_TIMEOUT_MS = 3000L;
+    private static volatile Context sAppCtx = null;
+    private static volatile Object sCondListenerAdded = null;  // BtKeyService instance ref (per-process guard)
+    private static final Object QUERY_LOCK = new Object();
+    private static volatile QueryWaiter sQueryWaiter = null;
+    private static volatile String sLastDesc = null;
+
+    private static final class QueryWaiter {
+        final CountDownLatch latch = new CountDownLatch(1);
+        volatile Object status;
+        volatile long cbAt;
+        volatile String cbThread;
+    }
 
     private static void log(String s) {
         XposedBridge.log(TAG + s);
@@ -271,7 +297,9 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     "onSendBtKeyCmd",
                     "broadcastBtKeyConnectFail", "broadcastBtKeyScanFail",
                     "handleScanFailedByErrorCode", "callbackScanConnect",
-                    "checkMacMatch", "checkCarConditionIsSatisfied"
+                    "checkMacMatch", "checkCarConditionIsSatisfied",
+                    "handleCmdSuccessResult", "checkAndInquiryCarCondition",
+                    "btInquiryCarCondition", "onActionCarConditionStatus"
             }, WATCH_CAP);
 
             // ---- channel manager: entry points / state ----
@@ -347,6 +375,8 @@ public class BydProxModule implements IXposedHookLoadPackage {
                         try {
                             log("W BtSvc.onRecvActionAuthSuccess");
                             long authAt = android.os.SystemClock.elapsedRealtime();
+                            // v0.8: auto query car condition once (parallel with G LINK near logic)
+                            try { queryCarCondition(cl, "auto"); } catch (Throwable tq) { logE("auth auto query", tq); }
                             if (expFastNext) {
                                 expFastNext = false;
                                 runFastExperiment(cl, authAt);
@@ -363,6 +393,28 @@ public class BydProxModule implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 logE("hook onRecvActionAuthSuccess", t);
             }
+
+            // ---- v0.8: btInquiryCarCondition caller stack (who triggers car-condition query) ----
+            try {
+                Class<?> svc2 = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                XposedBridge.hookAllMethods(svc2, "btInquiryCarCondition", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            StackTraceElement[] st = Thread.currentThread().getStackTrace();
+                            StringBuilder sb = new StringBuilder("W BtSvc.btInquiryCarCondition CALLED thread=")
+                                    .append(Thread.currentThread().getName()).append(" stack=");
+                            for (int i = 2; i < Math.min(st.length, 9); i++) {
+                                sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append(" <- ");
+                            }
+                            log(sb.toString());
+                        } catch (Throwable t) { }
+                    }
+                });
+            } catch (Throwable t) { logE("hook btInquiryCarCondition", t); }
+
+            // ---- v0.8: register car-condition listener once at startup (change -> LOCK event) ----
+            ensureCarCondListener(cl, "install");
 
             log("W all installed");
         } catch (Throwable t) {
@@ -567,6 +619,152 @@ public class BydProxModule implements IXposedHookLoadPackage {
         return sb.toString();
     }
 
+    private static int intOf(Object o, String name) {
+        try {
+            Object v = o.getClass().getMethod(name).invoke(o);
+            if (v instanceof Number) return ((Number) v).intValue();
+            return Integer.parseInt(String.valueOf(v));
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** lock: 1=UNLOCK, 2=LOCKED (four doors; rear door ignored), -1=unknown */
+    private static int lockOf(Object cc) {
+        if (cc == null) return -1;
+        int lf = intOf(cc, "getDoorLockLeftFront");
+        int rf = intOf(cc, "getDoorLockRightFront");
+        int lr = intOf(cc, "getDoorLockLeftRear");
+        int rr = intOf(cc, "getDoorLockRightRear");
+        if (lf == 1 || rf == 1 || lr == 1 || rr == 1) return 1;
+        if (lf == 2 && rf == 2 && lr == 2 && rr == 2) return 2;
+        return -1;
+    }
+
+    /** broadcast LOCK event to G (package-scoped; v0.8 has no signature-permission/nonce yet) */
+    private static void emitLockEvent(String src, Object cc) {
+        try {
+            int lock = lockOf(cc);
+            Intent i = new Intent(ACTION_EV);
+            i.setPackage(GUARD_PKG);
+            i.putExtra("ev", "LOCK");
+            i.putExtra("lock", lock);
+            i.putExtra("src", src);
+            i.putExtra("ts", System.currentTimeMillis());
+            if (cc != null) {
+                i.putExtra("lf", intOf(cc, "getDoorLockLeftFront"));
+                i.putExtra("rf", intOf(cc, "getDoorLockRightFront"));
+                i.putExtra("lr", intOf(cc, "getDoorLockLeftRear"));
+                i.putExtra("rr", intOf(cc, "getDoorLockRightRear"));
+                i.putExtra("rear", intOf(cc, "getDoorLockRearDoor"));
+                i.putExtra("desc", describeCarCondition(cc));
+            }
+            Context ctx = sAppCtx;
+            if (ctx != null) ctx.sendBroadcast(i);
+            log("EV LOCK lock=" + lock + " src=" + src + (cc == null ? " (no status)" : " " + describeCarCondition(cc)));
+        } catch (Throwable t) {
+            logE("emitLockEvent", t);
+        }
+    }
+
+    /** register OnCarConditionStatusListener once per process; callbacks push LOCK (change only) or answer a pending query */
+    private void ensureCarCondListener(ClassLoader cl, String tag) {
+        try {
+            final Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            final Object svc = svcCls.getMethod("getInstance").invoke(null);
+            if (svc == null) { log(tag + " cond listener: svc=null"); return; }
+            if (sCarCondProxy != null && svc == sCondListenerAdded) return;
+            if (sCarCondProxy == null) {
+                Class<?> itf = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService$OnCarConditionStatusListener", false, cl);
+                sCarCondProxy = Proxy.newProxyInstance(cl, new Class<?>[]{itf}, new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        try {
+                            if (args != null && args.length > 0 && args[0] != null) {
+                                Object cc = args[0];
+                                long now = android.os.SystemClock.elapsedRealtime();
+                                String desc = describeCarCondition(cc);
+                                log("LOCK cb lock=" + lockOf(cc) + " t=" + now + " thread=" + Thread.currentThread().getName()
+                                        + " pid=" + Process.myPid() + " " + desc);
+                                QueryWaiter w = sQueryWaiter;
+                                if (w != null) {
+                                    w.status = cc;
+                                    w.cbAt = now;
+                                    w.cbThread = Thread.currentThread().getName();
+                                    w.latch.countDown();
+                                } else if (!desc.equals(sLastDesc)) {
+                                    sLastDesc = desc;
+                                    emitLockEvent("cb", cc);
+                                }
+                            } else {
+                                log("LOCK cb " + method.getName());
+                            }
+                        } catch (Throwable t) { }
+                        return null;
+                    }
+                });
+            }
+            Class<?> itf = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService$OnCarConditionStatusListener", false, cl);
+            svcCls.getMethod("addOnCarConditionStatusListener", itf).invoke(svc, sCarCondProxy);
+            sCondListenerAdded = svc;
+            log(tag + " cond listener added thread=" + Thread.currentThread().getName());
+        } catch (Throwable t) {
+            logE(tag + " ensureCarCondListener", t);
+        }
+    }
+
+    private void queryCarCondition(final ClassLoader cl, final String src) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                doQuery(cl, src);
+            }
+        }, "proxmod-lockq-" + src).start();
+    }
+
+    /** v0.8: log cached status before query, call btInquiryCarCondition(), wait callback <=3s, emit LOCK (or unknown) */
+    private void doQuery(ClassLoader cl, String src) {
+        synchronized (QUERY_LOCK) {
+            try {
+                ensureCarCondListener(cl, "query");
+                final Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                Object svc = svcCls.getMethod("getInstance").invoke(null);
+                if (svc == null) { log("LOCKQ " + src + " svc=null"); emitLockEvent("unknown:" + src, null); return; }
+                Object cached = null;
+                try {
+                    java.lang.reflect.Field f = svcCls.getDeclaredField("mCarConditionStatus");
+                    f.setAccessible(true);
+                    cached = f.get(svc);
+                } catch (Throwable t) { }
+                log("LOCKQ start src=" + src + " cached=" + (cached == null ? "null" : describeCarCondition(cached))
+                        + " t=" + android.os.SystemClock.elapsedRealtime());
+                QueryWaiter w = new QueryWaiter();
+                sQueryWaiter = w;
+                long t0 = android.os.SystemClock.elapsedRealtime();
+                try {
+                    svcCls.getMethod("btInquiryCarCondition").invoke(svc);
+                } catch (Throwable t) {
+                    logE("LOCKQ btInquiryCarCondition " + src, t);
+                }
+                boolean got = w.latch.await(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                long dt = android.os.SystemClock.elapsedRealtime() - t0;
+                sQueryWaiter = null;
+                if (got && w.status != null) {
+                    String desc = describeCarCondition(w.status);
+                    sLastDesc = desc;
+                    log("LOCKQ done src=" + src + " dt=" + dt + "ms cbThread=" + w.cbThread + " lock=" + lockOf(w.status) + " " + desc);
+                    emitLockEvent(src, w.status);
+                } else {
+                    log("LOCKQ timeout src=" + src + " dt=" + dt + "ms -> lock=unknown");
+                    emitLockEvent("unknown:" + src, null);
+                }
+            } catch (Throwable t) {
+                logE("doQuery " + src, t);
+            }
+        }
+    }
+
+    /** kept for EXP_FAST logging: read cached status only (no query) and ensure listener */
     private void readLockState(ClassLoader cl, final String tag) {
         try {
             final Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
@@ -581,25 +779,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 logE(tag + " field", t);
             }
             log(tag + " cached=" + (cc == null ? "null" : describeCarCondition(cc)));
-            if (sCarCondProxy == null) {
-                Class<?> itf = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService$OnCarConditionStatusListener", false, cl);
-                sCarCondProxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[]{itf},
-                        new java.lang.reflect.InvocationHandler() {
-                            @Override
-                            public Object invoke(Object proxy, Method method, Object[] args) {
-                                try {
-                                    if (args != null && args.length > 0 && args[0] != null) {
-                                        log("LOCKSTATE cb " + describeCarCondition(args[0]));
-                                    } else {
-                                        log("LOCKSTATE cb " + method.getName());
-                                    }
-                                } catch (Throwable t) { }
-                                return null;
-                            }
-                        });
-                svcCls.getMethod("addOnCarConditionStatusListener", itf).invoke(svc, sCarCondProxy);
-                log(tag + " listener added");
-            }
+            ensureCarCondListener(cl, tag);
         } catch (Throwable t) {
             logE(tag, t);
         }
@@ -633,7 +813,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             if ("send".equals(cmd)) { sendBtKeyCmd(cl, intent.getIntExtra("id", 9001)); return; }
             if ("exp".equals(cmd)) { expSlowNext = true; log("EXP armed (slow): next auth success -> 20s RSSI -> 9001"); return; }
             if ("exp_fast".equals(cmd)) { expFastNext = true; log("EXP armed (fast): next auth success -> 9001 in ~0.3s"); return; }
-            if ("lockstate".equals(cmd)) { readLockState(cl, "CMD lockstate"); return; }
+            if ("lockstate".equals(cmd)) { doQuery(cl, "query"); return; }
             if ("disconnect".equals(cmd)) { disconnectNow(cl); return; }
             log("CMD unknown: " + cmd);
         } catch (Throwable t) {
@@ -643,6 +823,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
 
     private void registerCmdReceiver(Context ctx) {
         try {
+            sAppCtx = ctx.getApplicationContext();
             BroadcastReceiver r = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
