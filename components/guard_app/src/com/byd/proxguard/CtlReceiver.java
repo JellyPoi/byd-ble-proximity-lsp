@@ -51,8 +51,8 @@ public class CtlReceiver extends BroadcastReceiver {
     }
 
     private static PendingIntent pendingIntentOf(Context ctx) {
-        Intent i = new Intent(ACTION_SCAN_RESULT);
-        i.setPackage(ctx.getPackageName());
+        Intent i = new Intent(ctx, ScanResultReceiver.class);
+        i.setAction(ACTION_SCAN_RESULT);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE; // system fills scan results
         return PendingIntent.getBroadcast(ctx, REQ_SCAN, i, flags);

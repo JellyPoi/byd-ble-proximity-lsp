@@ -207,5 +207,15 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 - 日志：`H3 connectDirect(<CAR_MAC>,-86) requestConnect -> true` → `doConnectOneDevice(…XX:XX,374)` → **`onChannelReady()`** → **`onRecvActionAuthSuccess`**。
 - 结论：**息屏直连可行**（不依赖扫描）；T-H3-2 = PASS。配合 T-D1（G 用 PendingIntent 扫描发现车广播，拿到 RSSI/时刻）→ 息屏靠近解锁链路成立（前提 T-D1 过）。
 
-### T-D2（已连接态息屏 10 min：RSSI 采样是否持续）— 进行中
-- 04:41 `RSSI_START` → `CMD status conn=true ready=true success=true rssiMon=true avg=-85.93 n=14`；`mWakefulness=Dozing`；`GATT Client Map entries=1`；`rssi.onRssiRead` 每秒 1 条（-81/-84/-87…）→ 正在计时 10 min。
+### T-D2（已连接态息屏 10 min：RSSI 采样是否持续）— **PASS**
+- 04:27→04:37（全程 `mWakefulness=Dozing`）：`CMD status conn=true ready=true success=true rssiMon=true … n=591`（≈1 样本/s）、`avg -85.7`、`GATT Client Map entries=1` 全程未断。→ Doze 下已连接链路的 RSSI 采样正常持续。
+
+### T-D1（Doze 下 PendingIntent 扫描能否收到车广播）— **初测 FAIL（默认/白名单+LOW_POWER 变体都被挂起）**
+- 探针（com.byd.proxguard）踩到/修掉的几个坑：
+  1. 新装 App 处于 stopped 状态 → 需 `am broadcast --include-stopped-packages`；自定义 action 的 manifest receiver 对隐式广播不生效（API 26+ 限制）→ `am broadcast -n com.byd.proxguard/.CtlReceiver`，PendingIntent 也改为**显式 Intent**（`new Intent(ctx, ScanResultReceiver.class)`）。
+  2. `BLUETOOTH_SCAN` 未标 `neverForLocation` 时，后台扫描要 `ACCESS_FINE_LOCATION`（appops=foreground → 后台被拒：`BluetoothUtils: Permission denial: Need ACCESS_FINE_LOCATION permission to get scan results`）→ manifest 给 BLUETOOTH_SCAN 加 `android:usesPermissionFlags="neverForLocation"` 后屏亮扫描即正常（CB/PI 都能收到：`PI rssi=-82 … name=BYD BLE3 rec=…07ff<CAR_MAC_HEX>… latMs=12`，PI 唤醒延迟 ~7-21 ms 屏亮时）。
+- Doze（`mWakefulness=Dozing`，未充电）：
+  - 默认（LOW_LATENCY，非白名单）：PI 扫描 dumpsys 显示 `Suspended Time:141711ms / Active Time:13887ms`，息屏后 90 s+ logcat 里 `ProxGuard: PI` 计数 = 0；`dumpsys deviceidle` mState=INACTIVE mLightState=INACTIVE（轻睡）。
+  - V2（`dumpsys deviceidle whitelist +com.byd.proxguard`（忽略电池优化）+ `SCAN_MODE_LOW_POWER`，stop/start 后 35 s）：仍 0 条。
+  - → 该 ROM（LineageOS 22.2）Doze 会把 PendingIntent 扫描也挂起（与官方 App 的 callback 扫描一致）。**下一步试 FGS 窗口变体（B2）/短唤醒**。
+- 备注：测试中给 `com.byd.proxguard` 加过 deviceidle 白名单（设备改动，回滚：`dumpsys deviceidle whitelist -com.byd.proxguard`）。
