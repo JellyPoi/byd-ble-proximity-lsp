@@ -223,12 +223,23 @@ public final class GuardEngine {
         mGate = new ArmGate(mCtx, mH, new ArmGate.Callback() {
             @Override
             public void onMotion(final String why) {
-                onArmMotion(why);
+                // trigger-sensor callbacks may arrive on the main thread -> always hop to fsm thread
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        onArmMotion(why);
+                    }
+                });
             }
 
             @Override
             public void onStill() {
-                onArmStill();
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        onArmStill();
+                    }
+                });
             }
         });
         rotateNonce();
