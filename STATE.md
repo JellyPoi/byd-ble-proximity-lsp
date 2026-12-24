@@ -1,6 +1,6 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-> 更新时间：2026-12-25 00:05
+> 更新时间：2026-12-25 00:22
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。
@@ -27,6 +27,13 @@
 - E3 结果：BtKeyService(271) / BydBleChannelManager(53) / BtKeyUtils(76) / BtKeyBleManger(39) / rssi.c(45) / channel.a(30 未打印) 等 9 类；关键可读方法：`androidStartBleScan/androidStopBleScan`、`directConnect/disconnectCurrentLink`、`backgroundDirectConnectWithoutUpdateUI`、`explicitConnectWithUpdateUI`、`imExplicitConnectWithoutUpdateUI`、`BtKeyBleManger.send/sendV2/readRssiPublic/setCustomMtu`、`rssi.c` 的 `computeState/notifyRssiUpdate/notifyStateChanged/calculateEma/getThresholdEnter/getThresholdExit/setRssiThreshold/isMonitoring`。
 - 结论：**A9 上四代 Xposed 全灭的壳检测在 A15 不触发**（同一份 9.19 + 同一模块，A9 注入即 0x88c，A15 正常跑）→ SDK 门控确认。
 - 下一步：用户登录 → 模块升 v0.3（hook rssi.c + BtKeyService + BtKeyBleManger 观察调用/帧）。详见 docs/10。
+
+**12-25 00:22 追加（docs/11，Android 15 登录后「非安全环境」弹窗 — 已解决）**：
+- 现象：登录后主页弹「当前为不安全环境，即将关闭APP，如有疑问请致电热线」。文案在 resources.arsc 命中 `string/bouncy_root_close`（同组还有 bouncy_root_check / bouncy_hook_check_tip / bouncy_integrity_check_tip）→ 梆梆安全（Bangcle）检测 SDK（logcat 有 `bangcle-tag`）。
+- 排除：maps/mountinfo 无 magisk/zygisk/lspd 痕迹（ZN just_umount 生效）；Magisk App 包名不可见；DenyList 含 BYD 10 进程（共 20 条两套写法）；ZN 配置同 A9。
+- 对照：① 仅 resetprop boot 状态（verifiedbootstate=green / flash.locked=1 / vbmeta.device_state=locked）→ 弹窗仍在；② 再加 build 属性（ro.build.type=user、ro.build.tags=release-keys、ro.debuggable=0、flavor/display.id 与 product/system/system_ext/vendor/vendor_dlkm/odm 的 build.type/tags）→ **弹窗消失、主页正常**。→ 触发点 = LineageOS userdebug/test-keys/debuggable 构建属性。
+- 持久化：`/data/adb/service.d/byd_env_spoof.sh`（0755，源 `<TOOLS>/znmod/byd_env_spoof.sh`；回滚 rm + 重启）。重启后验证属性 user/release-keys/0/green/1/locked、无弹窗、BydProxMod v0.3 hooks 正常（rssi 17/17, BtSvc 17/18 triggerBtConnect 报 miss, ChanMgr 8/8, BleMgr 6/6）。
+- 小米 13 三模块（用户问）：Play Integrity Fork=Google Play Integrity 判定伪造（BYD 不用）；RClone=云盘 rclone 挂载（无关）；TEESimulator=KeyStore/KeyMint attestation 重定向（查 TEE 的强完整性检测才用；本次没动 TEE 弹窗就消失，用不上）。都不是 3T 这个弹窗的解。
 
 ## 决策记录
 - 2026-12-24：**旧线 `byd-ble-proximity-guard` 冻结**（maintenance-only，最终守候端 b53 已同步到旧仓 `4b93071` 并标冻结；只修 bug 兜底，不再加功能；旧线在 3T 上的桥接/重签包将被替换）。
