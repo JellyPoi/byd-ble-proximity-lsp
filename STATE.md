@@ -2,6 +2,7 @@
 
 ## ★ 当前状态（2026-12-25 05:55 更新，详见 docs/13 §13–17、docs/14 v0.6）
 
+- **06:45 历史清理**：全历史已重写（`git filter-repo`：旧口令/MAC/序列号/IP/用户名/本机路径 → 占位符，历史中的 7 张截图、td1_v2_a.txt、构建产物、.bak-v0x 已剔除；提交消息同步替换）；`git log --all -S` 各敏感串 = 0；HEAD 工作树与重写前一致（tree 未变）；备份在 `<TOOLS>/proximity-lsp-backup-20261225/`；已强推 `origin/main`。
 - **06:40 最新（docs/14 v0.7 + 模块 v0.8）**：A1–A9 已并入（用词「人已离开」、认车 service UUID+autoMac、单条 PULL、全锚点化 §4.0、§4.6 门边优先打断、无样本 60 s 只清窗不 re-arm、§8.1 锁态联动、默认开关、SC-31..SC-35）。模块 **v0.8** 已构建（`components/lsp_module/build/BydProxModule-v0.8.apk`：车况回调变化推 LOCK / LOCKSTATE 调 btInquiryCarCondition ≤3 s / AUTH_OK 自动查一次）。**3T 无线 adb 当前不可达**（ping 超时、mdns 无结果）→ 车边锁态实测（docs/13 §18）待设备恢复后执行。
 - 3T = **LineageOS 22.2-20261130（Android 15 / API 35）**；Magisk 30.7 + ZN 1.5.3 + LSPosed 2.2.3 + **ezme-nodebug**；BYD 9.19.0 已登录（海豹06 DM-i）；SELinux Enforcing。**无线 adb**：`<PHONE_IP>:<PORT>`（端口会变，用 `adb mdns services` 查 `_adb-tls-connect._tcp`）。
 - **第 0 步（最小壳）已完成（docs/13 §17）**：模块 v0.7 + 探针 `com.byd.proxguard` v0.1-step5。
@@ -70,7 +71,7 @@
 - 3T 当前：Android 9、arm64-v8a、Magisk root（非 KernelSU）；当前装着旧线 mod 改造包（9.16.1 + 桥接 R14）和 guard b53 —— 新线开始时要换装官方原签 9.19，旧线在 3T 退场。
 - 旧线守候端 b53 已同步到旧仓：commit `4b93071`（含 `docs/04-仿真审计与b53修复.md`、`prebuilt/BydGuard-v12b53.apk`、README 冻结声明 + 新仓链接）。
 - 旧仓：https://github.com/JellyPoi/byd-ble-proximity-guard （已 push）。
-- 新仓：https://github.com/JellyPoi/byd-ble-proximity-lsp → ✅ 2026-12-24 03:23 已建并 push（`main` HEAD `7d20362`，含 docs/02 回填；origin/main 同步）。
+- 新仓：https://github.com/JellyPoi/byd-ble-proximity-lsp → ✅ 2026-12-24 03:23 已建并 push（含 docs/02 回填；origin/main 同步）。⚠️ 2026-12-25 已重写全历史（敏感串脱敏/大证据剔除），**此前所有旧提交哈希均已失效**。
 - 3T root/LSPosed/隐藏环境：✅ 已由子代理（root-env-3t）完成并验证（2026-12-24 03:17）。**最终方案：Magisk 30.7(30700) 保持不动（App 已随机包名 mvgj.uuz） + Zygisk Next 1.5.3（内置 Zygisk 关、denylist=0） + LSPosed 2.2.3 (7982, API 102, 寄生管理器无独立包) + ZN 隐藏（enforce-denylist just_umount / memory-type anonymous / linker builtin / denylist-policy default）+ /data/adb/service.d/shamiko_props.sh（verifiedbootstate=green/flash.locked=1）**；Shamiko 1.2.5 与 Magisk 30.7 不兼容已禁；DenyList 表 10 条 BYD 进程保持；探针 com.android.egg 测 0 痕迹。备份在 `<TOOLS>/3t_backup/`（data_adb_before.tgz md5 26447675…）；完整报告 `<TOOLS>/3t_root_env_report.md`；已回填 `docs/02`。**尚未装 LSPosed 模块、尚未换原签 9.19。**
 - **E1 换包执行记录（2026-12-24 03:48–03:52，用户授权后执行）**：
   - 备份：`<TOOLS>/3t_backup/byd_mod_9.16.1_vc561_base.apk`（373,573,280 B，md5 `ba89cac875e41ec1188316864b3f69b1`；设备原包与本地 build 任何一份都不等长，这是唯一备份）；`<TOOLS>/3t_backup/byd_mod_data_20261224.tgz`（69,339,314 B，md5 `855e2c2a1c95df0ee03e99690326c6a8`；/data/data 下 176 MB 目录的 root tar.gz）。
@@ -109,7 +110,7 @@
 | H6-H9 | 见 docs/01 | 未验证 |
 
 ## 待办（按序）
-1. ~~新建远程仓库并 push~~ ✅ 已完成（远程空仓由用户网页创建，`git push -u origin main` 成功 → HEAD `7d20362`）。
+1. ~~新建远程仓库并 push~~ ✅ 已完成（远程空仓由用户网页创建，`git push -u origin main` 成功；旧提交哈希因 2026-12-25 历史重写已失效）。
 2. ~~回填 3T root/LSP/隐藏环境报告 → docs/02~~ ✅ 已回填（03:22）。
 3. ~~备份旧线改造包 APK；卸旧 mod 包 → 装官方原签 9.19~~ ✅ 03:50；~~排查启动闪退~~ ✅ 04:56 根因= LSPosed 设 `dalvik.vm.dex2oat-flags`，已加 `service.d/fix_dex2oat_flags.sh` 修复（docs/03）。**待做：用户在手机上打开 9.19 → 登录 → 蓝牙钥匙激活**（E1 收尾）。
 4. E2/E3：~~建模块 v0.1 / 启用 / 注入~~ → 注入即被壳检测（docs/04）。**下一步候选**：① 换注入实现（Vector 2.2 / LSPosed 1.9.2）；② LSPosed「为列表中的应用禁用内联钩子」试一下；③ ZN 原生模块路线（ZN 注入未被壳拦）；④ 反 libDexHelper 找检查点；⑤ 提前上小米 13（Vector）验。

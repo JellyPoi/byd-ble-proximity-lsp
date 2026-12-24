@@ -71,7 +71,7 @@ _local/                         （gitignore，不入库）本地私有证据/�
 - **不提交的东西一律放 `_local/`**（已 gitignore）：大证据（原始日志、截图）、临时产物、评审交接文档等。`docs/evidence/` 只留小体量、已脱敏的结论证据。
 - **占位符**：文档/代码不写真实 MAC、adb 序列号、局域网 IP、用户名与本机绝对路径；统一用 `<CAR_MAC>`、`<CAR_MAC_HEX>`、`<MFR_ID>`、`<MFR_DATA>`、`<ADB_SERIAL>`、`<PHONE_IP>:<PORT>`、`<HOME>`、`<TOOLS>`、`<WORKSPACE>`、`<REPO>`、`<USER>`（含义见 `docs/evidence/README.md`）。
 - **构建必填环境变量**：`ANDROID_SDK`、`JDK_HOME`、`BYDPROX_KEY`（PKCS12 密钥库路径，仓库外）、`BYDPROX_KEYPASS`（口令，缺失即报错；**不写入任何文件**）。`components/*/build.sh` 无默认口令。
-- **口令轮换**：签名密钥口令已于 2026-12-25 轮换（旧口令仅残留于历史提交，已失效；是否重写历史由维护者另行决定）。
+- **口令轮换 + 历史清理**：签名密钥口令已于 2026-12-25 轮换；同日本仓库全历史已重写清理（旧口令、真实 MAC/序列号/内网 IP/用户名/本机路径已换为占位符，历史中的大截图/证据与构建产物已剔除），旧口令不再存在于任何提交。
 - 构建产物（`components/*/build/`、`*.idsig`）与 `.bak*` 备份不入库。
 
 ## 许可证与免责
