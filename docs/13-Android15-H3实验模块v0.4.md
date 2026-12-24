@@ -263,7 +263,11 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 3. **回调线程 / 进程**：`LOCK cb … thread=main pid=16006` —— 主线程（`Rx3Scheduler.main()` 调度）、主进程内（模块只注入 main 进程）。`addOnCarConditionStatusListener` 会把当前缓存值立刻异步回放一次（首次注册时缓存 null 无回放；日志里的 `LOCK cb toString` 是 `checkListenerExist` 对代理调 `toString`，忽略）。
 4. **lock 取值确认**：`1=UNLOCK`、`2=LOCKED`。9001 前为 `lock{2,2,2,2,Rear=2}`；9001 回包后车端主动推多帧 `3d000101…` 车况帧 → `lock{1,1,1,1,Rear=2}` → `lock=1`（**Rear 解锁后仍=2，故 `lock` 只看四门 LF/RF/LR/RR，不看 Rear**）。另：车况帧里会出现全 0 过渡帧（`lock{LF=0,…}` → `lock=-1` unknown），**G 必须把 `lock=-1` 按 unknown 处理（不触发 `skip:already_unlocked` / `manual_lock`）**。
 5. **9001 之后官方是否自己查车况**：**否**。9001 回包 `24e50501…` 后 `W BtSvc.handleCmdSuccessResult(false,5,null)`（`isSupportVehicleStatusQuery=true` 走旧分支，未进「新RKE查询车况」分支），日志中无 `checkAndInquiryCarCondition`、无 `btInquiryCarCondition CALLED`（全程仅两次：auto 查询与 lockstate 查询）；但车端会主动推车况帧更新 `mCarConditionStatus` → 回调拿到 lock=1。
-6. 其他：解锁后约 17 s 旧进程 16006 在后台被杀（`am_proc_died 07:00:58`，非崩溃/tombstone；07:01:08 pushservice 拉起新进程 16805），BLE 链路随之断开 —— 与 G 设计里「WATCH_LEFT 断链重连」场景一致，记作观察项。
+6. 解锁后 ~17 s 旧进程 16006 被杀（**未解释**，查证记录）：
+   - `dumpsys activity exit-info com.byd.aeri.caranywhere`：pid 16006 @ 07:00:58.276 `reason=2 (SIGNALED) subreason=0 (UNKNOWN) status=9`、importance=300、state=empty、trace=null → **SIGKILL**；`logcat -b events` 在 07:00:58 无对应 `am_kill`（仅 07:01:44 我方 force-stop 的 3 条 am_kill），也无 lmkd/低内存记录 → **发 SIGKILL 者未知**。
+   - 此前 07:00:49.398 有一个 phantom 子进程 **pid 16030**（cmdline 同 `com.byd.aeri.caranywhere`、父 16006、约 06:59:21 起）SIGSEGV（`tombstone_02`：pc=0x6ac / sp=0 / lr=0，x1=0xb6a286af、x2=0xfff；同进程其他线程栈有 `libDexHelper.so` 的 `usleep/nanosleep`）；~9 s 后主进程 16006 被 SIGKILL；07:00:58.255 `xcrash_dumper`(16717，主进程的 phantom 子进程) ptrace 失败后 2 ms 主进程死亡。`tombstone_00/01` 是安装 com.byd.proxmod 时 `art_exec/dex2oat` 的 SIGABRT（与 App 无关）。
+   - 推测与壳（libDexHelper）子进程崩溃/自保护有关，但无直接证据 → **记为未解释**；待有 G 守卫（App 常驻）时复测是否仍发生。
+   - 07:01:08 pushservice 拉起新进程 16805（模块重新注入）；BLE 链路随旧进程断开 —— 与 G 的 `WATCH_LEFT` 断链重连场景一致。
 
 **执行时间线（2026-12-25 CST）**
 
