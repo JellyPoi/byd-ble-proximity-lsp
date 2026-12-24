@@ -219,3 +219,28 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
   - V2（`dumpsys deviceidle whitelist +com.byd.proxguard`（忽略电池优化）+ `SCAN_MODE_LOW_POWER`，stop/start 后 35 s）：仍 0 条。
   - → 该 ROM（LineageOS 22.2）Doze 会把 PendingIntent 扫描也挂起（与官方 App 的 callback 扫描一致）。**下一步试 FGS 窗口变体（B2）/短唤醒**。
 - 备注：测试中给 `com.byd.proxguard` 加过 deviceidle 白名单（设备改动，回滚：`dumpsys deviceidle whitelist -com.byd.proxguard`）。
+
+### T-D1 复测（带 filter，v2 判据先写）— 05:05 起
+
+**线索（用户 05:01）**：AOSP `ScanManager.requiresScreenOn()` = `!isOpportunistic && !isFiltered` → 只挂起**无过滤**扫描；带非空 `ScanFilter` 的扫描息屏照常（8.1 起；A14+ 同）。探针之前一直是 `startScan(null, …)` → T-D1 FAIL 很可能是**假阴性**。息屏后台扫描会被降级到 `SCAN_MODE_SCREEN_OFF`（窗口 512 ms/周期 10240 ms ≈5%），发现延迟 0–10 s；带 FGS 的 LOW_LATENCY 或可保速（待测）。
+**旧仓印证**：旧 guard `BleWatcher.buildFilters()` 就用 `setServiceUuid(ParcelUuid(UUID.fromString(SERVICE_UUID)))`，`SERVICE_UUID = "42594420-4155-544f-e0a9-e50e24dcca9e"`（= 广告里 16 字节 UUID `9e ca dc 24 0e e5 a9 e0 4f 54 55 41 20 44 59 42` 的反序）；GuardBridge R14 注释「仍属 filtered scan（息屏不挂起）」。旧 docs/02：「息屏下过滤扫描仍活跃；非过滤/全量可能被系统挂起（8004 改过滤的原因）」。
+**纠正一个假设**：广告 `07 ff <CAR_MAC_BYTES>` 里的 `07` 是 AD length、`ff` 是 AD type(0xFF)，payload 6 字节是 MAC —— **不存在 manufacturerId 0x07FF**。按 Android 解析，manufacturerId = <MFR_ID>(=MAC[0..1])、data = MAC[2..5]（<MFR_DATA>，与旧 `KeyAddress` 推演一致）。探针实测：`setManufacturerData(<MFR_ID>, <MFR_DATA>, null)` 能匹配车（`PI rssi=-83 … BYD BLE3`）；`setManufacturerData(0x07FF,…)` 匹配不到（空/全匹配）。**产品用 service UUID 过滤（与 MAC 无关）最稳**，manufacturerData 由 MAC 派生只作备选。
+
+**判据（10 min，Dozing，不充电，变体 a：PI + service-UUID filter，无 FGS）**：
+1. 息屏 10 min 内 `ProxGuard: PI` 条数 ≥1（预期每分钟若干条 → 量级 ~几十条）；
+2. `dumpsys bluetooth_manager` 该 scan 结果计数递增、不再 `Suspended` 占满（或有 Active Time 增长）；记录 `Scan Config` 的 ScanMode；
+3. 记录发现延迟 `latMs`＝`onReceive`/回调时刻 − `ScanResult.timestampNanos`（已有日志字段）分布（中位/p95/max）。
+**变体**：b) callback + filter（无 FGS）；c) FGS + LOW_LATENCY + filter。
+
+### T-D1 复测结果（带 filter）— **PASS（三变体全过，3T / LOS 22.2）**
+
+| 变体 | 配置（均 Dozing、不充电） | 结果 |
+|---|---|---|
+| **a** PendingIntent + filter（无 FGS） | service UUID `42594420-4155-544f-e0a9-e50e24dcca9e`；10 min | **63 条**（>0，仅 BYD BLE3）；`dumpsys` Ongoing 带 filter、**无 Suspended 行**、ScanMode=LOW_LATENCY；延迟 latMs min 5 / 中位 **18** / p95 23 / max 25；`deviceidle` mState=INACTIVE mLightState=INACTIVE |
+| **b** callback + filter（无 FGS） | 同上；~2.8 min | 20 条；Ongoing Filter 20 results、无 Suspended、LOW_LATENCY |
+| **c** FGS(connectedDevice) + callback + filter | `fgs_start`（Background started FGS: Allowed, uidState: RCVR）；~2.8 min | **83 条**（≈29/min，明显高于 a/b 的 ~7/min）→ FGS 保持了更高占空比 |
+| 对照（去白名单） | 移除 `deviceidle whitelist` 后：仅 a（PI+filter）70 s | 10 条、无 Suspended → **filter 本身就够**，不需要忽略电池优化 |
+
+**结论**：T-D1 **PASS**（v1 FAIL 确为 `startScan(null,…)` 空过滤造成的假阴性）。**息屏三关（3T/LOS22.2）齐活**：T-D1(PI+UUID filter) + T-H3-2(directConnect) + T-D2(连接态息屏 RSSI 持续)。
+**旧仓印证**：旧 guard `BleWatcher.buildFilters()` 即 `setServiceUuid(ParcelUuid(UUID.fromString(SERVICE_UUID)))`（`SERVICE_UUID="42594420-4155-544f-e0a9-e50e24dcca9e"`，为广告 16B UUID `9ecadc24…` 的反序）；GuardBridge R14 注释「仍属 filtered scan（息屏不挂起）」；失败 fallback `new ScanFilter.Builder().build()` + 客户端按 MAC 比对。**可沿用**：SERVICE_UUID 常量、buildFilters/fallback 结构、按服务 UUID 过滤（与 MAC 无关，rand 车型也适用）。
+**注意/待办**：本次 `deviceidle` 是 INACTIVE（只是熄屏锁屏，未进深睡）；深睡（mState=IDLE）下带 filter 的扫描是否仍出结果未测；FGS 占空比更高但耗电未测；`manufacturerData` 由 MAC 派生（id=<MFR_ID>,data=<MFR_DATA>，已实测匹配车）仅作备选；0x07FF 不是 manufacturerId（07=AD len、ff=AD type）。
