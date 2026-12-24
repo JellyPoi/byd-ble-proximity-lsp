@@ -12,7 +12,7 @@
 | 05:37:35（force-idle 前） | — | `INACTIVE` | `IDLE` | `Dozing` | 基线（前一轮 T-D1 复测态） |
 | 05:37:44（`dumpsys deviceidle force-idle` 后） | `true` | **`IDLE`** | `OVERRIDE` | `Dozing` | 提示 `Now forced in to deep idle mode` |
 | 05:48:14（10 min 测试中/停扫时） | `true` | **`IDLE`** | `OVERRIDE` | `Dozing` | 全程未离开 IDLE |
-| 05:48:36（`dumpsys deviceidle unforce` 后） | `false` | `IDLE` | `OVERRIDE` | `Dozing` | 强制标志已清；设备静止+屏熄，自身仍满足 IDLE（正常） |
+| 05:48:36（`dumpsys deviceidle unforce` 后） | `false` | `IDLE` | `OVERRIDE` | `Dozing` | 强制标志已清；AOSP `exitForceIdleLocked()` 仅在 `mScreenOn` 时 `becomeActiveLocked` → 熄屏下状态停在 IDLE，点亮/移动后按正常 Doze 状态机退出 |
 
 `dumpsys deviceidle whitelist | grep proxguard` = 0 条（全程无白名单）。
 
