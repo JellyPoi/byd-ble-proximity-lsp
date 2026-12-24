@@ -58,13 +58,21 @@ docs/12-20261225-收尾汇总与交接.md    12-25 00:32 收尾汇总（时间�
 docs/13-Android15-H3实验模块v0.4.md  9.19 源码结论 + 命令通道/实验 + H3 跑通记录 + 第 0 步三关（§13–17，含 T-D1-IDLE）；文件名沿用，内容持续追加
 docs/14-守候端设计规格.md       ★ 最新：守候端设计规格（Draft v0.6：T-D1 PASS + 新采样节奏 FSM 时间参数 + 驻留/徘徊 loiter）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
-docs/11-shots/                  关键截图（不安全环境弹窗对照/恢复验证 5 张）
-docs/evidence/                  结论性证据归档（T-D1 日志/真 IDLE 摘要/关键截图；raw 大日志路径登记见其 README）
-components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.7，源码 + build.sh + apk）
+docs/evidence/                  小体量结论证据（T-D1-IDLE 摘要/日志，已脱敏）；大证据与截图在 _local/（不入库），清单见其 README
+components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.7，源码 + build.sh；构建产物在 build/ 不入库）
 components/guard_app/           守候端探针 com.byd.proxguard（v0.1-step5；扫描/FGS 探针，正式 App 第 1 步重写）
 components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
 components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）
+_local/                         （gitignore，不入库）本地私有证据/截图/原始日志/临时产物
 ```
+
+## 仓库卫生约定（公开仓库）
+
+- **不提交的东西一律放 `_local/`**（已 gitignore）：大证据（原始日志、截图）、临时产物、评审交接文档等。`docs/evidence/` 只留小体量、已脱敏的结论证据。
+- **占位符**：文档/代码不写真实 MAC、adb 序列号、局域网 IP、用户名与本机绝对路径；统一用 `<CAR_MAC>`、`<CAR_MAC_HEX>`、`<MFR_ID>`、`<MFR_DATA>`、`<ADB_SERIAL>`、`<PHONE_IP>:<PORT>`、`<HOME>`、`<TOOLS>`、`<WORKSPACE>`、`<REPO>`、`<USER>`（含义见 `docs/evidence/README.md`）。
+- **构建必填环境变量**：`ANDROID_SDK`、`JDK_HOME`、`BYDPROX_KEY`（PKCS12 密钥库路径，仓库外）、`BYDPROX_KEYPASS`（口令，缺失即报错；**不写入任何文件**）。`components/*/build.sh` 无默认口令。
+- **口令轮换**：签名密钥口令已于 2026-12-25 轮换（旧口令仅残留于历史提交，已失效；是否重写历史由维护者另行决定）。
+- 构建产物（`components/*/build/`、`*.idsig`）与 `.bak*` 备份不入库。
 
 ## 许可证与免责
 Copyright (C) 2026 JellyPoi. 本项目采用 **GPL-3.0**（见 `LICENSE`）。

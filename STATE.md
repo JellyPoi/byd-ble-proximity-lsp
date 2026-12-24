@@ -85,7 +85,7 @@
   - 代价/待观察：删属性使 LSPosed 不能禁止 dex2oat 内联，个别方法可能 hook 不到（E2/E3 实测再看）。
   - 实验期间临时改过又复原的项：`zygisk_lsposed/disable`、`zygisksu/disable`、`zygisksu/zygisk_disabled`（现为 0=注入开）、`ro.boot.selinux` resetprop、`denylist` 设置 1↔0（**现 denylist=0 Enforce off，表 10 条；zygiskd 配置 2/0/1/1 未变**）、`shamiko_props.sh` 曾改名 `.off`（已改回原名，生效中）。曾卸载/重装过 mod 9.16.1 与 9.19（现装 9.19 官方原签，uid 10211，数据全新）。
 - **E2 模块与注入被壳检测（2026-12-24 05:18–05:35，详见 `docs/04`）**：
-  - 模块工程：`components/lsp_module/`（`BydProxModule`，legacy Xposed API；`build.sh`：javac+d8+aapt2+zipalign+apksigner；密钥 `<TOOLS>/proxmod_keys/bydprox.p12` alias `bydprox` / pass `***`，不进仓库；产出 `components/lsp_module/build/BydProxModule-v0.1.apk`、`v0.1a`（空模块））。
+  - 模块工程：`components/lsp_module/`（`BydProxModule`，legacy Xposed API；`build.sh`：javac+d8+aapt2+zipalign+apksigner；密钥 `<TOOLS>/proxmod_keys/bydprox.p12` alias `bydprox` / 口令不记录（环境变量 `BYDPROX_KEYPASS`；2026-12-25 已轮换），密钥库不进仓库；产出 `components/lsp_module/build/BydProxModule-v0.1.apk`、`v0.1a`（空模块））。
   - 启用方法（无 UI）：改 `/data/adb/lspd/config/modules_config.db`：`modules_state(com.byd.proxmod,0,enabled=1,0)` + `scope(com.byd.proxmod, com.byd.aeri.caranywhere, 0)`；重启生效（`lspctl status` → 1 installed, 1 enabled）。禁用=`enabled=0`。
   - **结果**：模块启用+作用域勾 BYD → 9.19 启动 ~0.5s 崩 `0x88c`（**新寄存器签名**：x1=0xb6a2888d, x3=0xffc303d1fb4b00f9, x4=0x9100005820021fd6, x7=0x1fffff, x13=4, x14=0xc5…；与 dex2oat-flags 那条 x3=0x64 不同）；**空模块 v0.1a（只打一条日志、无 hook 无探测）同样崩、同签名** → 是 LSPosed 注入本身被壳检测，不是模块代码。
   - 证据：启用后 tombstone 只多两块**匿名可执行 ELF 映射**（`r-x` 0x1da000 ≈1.94MB、`r-x` 0xc6000 ≈0.81MB，带 guard/rw 相邻页）；maps 无 lsposed/zygisk 字样；主线程仍 libDexHelper+0x3e28c memcpy；无 BydProxMod 日志落盘。

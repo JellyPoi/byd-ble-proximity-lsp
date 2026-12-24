@@ -204,7 +204,7 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 
 ### T-H3-2（息屏 Doze：`newDirectConnect(mac,true,rssi)` 免扫描直连）— **成功**
 - 同样 `Dozing` 状态下：`am broadcast -a com.byd.proxmod.CMD --es cmd connect --es mac <CAR_MAC> --ei rssi -86`
-- 日志：`H3 connectDirect(<CAR_MAC>,-86) requestConnect -> true` → `doConnectOneDevice(…XX:XX,374)` → **`onChannelReady()`** → **`onRecvActionAuthSuccess`**。
+- 日志：`H3 connectDirect(<CAR_MAC>,-86) requestConnect -> true` → `doConnectOneDevice(…<CAR_MAC>,374)` → **`onChannelReady()`** → **`onRecvActionAuthSuccess`**。
 - 结论：**息屏直连可行**（不依赖扫描）；T-H3-2 = PASS。配合 T-D1（G 用 PendingIntent 扫描发现车广播，拿到 RSSI/时刻）→ 息屏靠近解锁链路成立（前提 T-D1 过）。
 
 ### T-D2（已连接态息屏 10 min：RSSI 采样是否持续）— **PASS**

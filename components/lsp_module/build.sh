@@ -2,16 +2,22 @@
 # Build BydProxModule (LSPosed module) with the local standalone toolchain:
 #   javac (Xposed stubs, compile only) -> d8 -> aapt2 link -> add classes.dex + assets -> zipalign -> apksigner
 # Usage: bash build.sh [versionName]
+# Required env: ANDROID_SDK, JDK_HOME, BYDPROX_KEY (PKCS12 keystore), BYDPROX_KEYPASS (password; not stored in repo)
 set -euo pipefail
+
+: "${ANDROID_SDK:?set ANDROID_SDK to your Android SDK dir}"
+: "${JDK_HOME:?set JDK_HOME to your JDK 17+ dir}"
+: "${BYDPROX_KEY:?set BYDPROX_KEY to the PKCS12 keystore path}"
+: "${BYDPROX_KEYPASS:?set BYDPROX_KEYPASS to the keystore password (never store it in the repo)}"
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 VER="${1:-0.1}"
-SDK="${ANDROID_SDK:-<TOOLS>/android-sdk}"
+SDK="$ANDROID_SDK"
 BT="$SDK/build-tools/34.0.0"
 AJ="$SDK/platforms/android-34/android.jar"
-JDK="${JDK_HOME:-<TOOLS>/jdk/jdk-17.0.20.1+1}"
-KEY="${BYDPROX_KEY:-<TOOLS>/proxmod_keys/bydprox.p12}"
-KPASS="${BYDPROX_KEYPASS:-***}"
+JDK="$JDK_HOME"
+KEY="$BYDPROX_KEY"
+KPASS="$BYDPROX_KEYPASS"
 ALIAS="${BYDPROX_ALIAS:-bydprox}"
 
 B="$ROOT/build"
