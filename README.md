@@ -31,7 +31,7 @@
   - 在 Android 9 上试过并失败：LSPosed 1.9.2 / 2.2.3、Vector 2.2、EdXposed 0.5.2.2 注入官方 9.19 全部被壳的 Xposed 检测杀掉（`0x88c`）；自写 ZN 原生补丁 `byd_shell_patch` 过关率仅 20–30%（docs/09）。
   - 换 Android 15 后，同一份 9.19 + 同一份模块注入**不触发**壳检测（E2 注入、E3 探到 9 个 BLE 类，docs/10）。
   - 「非安全环境」弹窗（梆梆 SDK root 检测）：触发点是 LineageOS 的 `userdebug`/`test-keys` 构建属性，用现成 Magisk 模块 **`ezme-nodebug`（Hide UserDebug, Test-Keys and LineageOS）** 解决（docs/11）。
-  - 当前 **BydProxMod v0.3** 已装并在跑（只读 watch hooks）；尚未实现守候端 / IPC / 判定。
+  - 当前 **BydProxMod v0.4** 已装并在跑：只读 watch hooks + 模块内命令通道（`com.byd.proxmod.CMD` 广播）+ 车边自动实验（auth 成功后采样 RSSI 20 s → `onSendBtKeyCmd(9001)`）；尚未实现守候端 App / 判定 FSM。
 - 最终验证机 **小米 13**（Android 17 / KernelSU）——全部在 3T 跑通后才上，现在不碰。
 - 官方原包：`approach_unlock_20261223/apk/byd_official_9.19.0_vc590.apk`（minSdk=24 / target 35 / arm64-v8a）。
 
@@ -52,10 +52,11 @@ docs/02-3T-root-LSP-环境.md     3T 的 root/LSPosed/隐藏环境记录
 docs/03..09                     闪退根因（dex2oat-flags）/ E2 壳检测 / Vector 对照 / 版本穷举 / ROM 调研 / 老 Xposed / ZN 原生补丁
 docs/10-3T刷Android15-E2E3通过.md     刷 Android 15 后 E2/E3 通过（BLE 类方法清单）
 docs/11-Android15-非安全环境弹窗与属性伪装.md   bouncy SDK 检测定位；最终用 ezme-nodebug 模块
-docs/12-20261225-收尾汇总与交接.md    ★ 最新状态汇总（时间线 / 设备状态 / 改动台账 / 下一步）
+docs/12-20261225-收尾汇总与交接.md    12-25 00:32 收尾汇总（时间线 / 设备状态 / 改动台账 / 下一步）
+docs/13-Android15-H3实验模块v0.4.md  ★ 最新：9.19 源码结论 + v0.4 命令通道/自动实验 + 车边 H3 验证步骤
 docs/99-前身资料索引.md         冻结前身的资产路径索引
 docs/11-shots/                  关键截图
-components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.3 只读 watch hooks，源码 + build.sh + apk）
+components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.4，源码 + build.sh + apk）
 components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
 components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）
 ```

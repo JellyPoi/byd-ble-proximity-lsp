@@ -7,7 +7,13 @@
 - 「非安全环境」弹窗 = 梆梆 bouncy SDK 的 root 检测（`string/bouncy_root_close`），触发点是 **userdebug/test-keys 构建属性**；最终用现成模块 `ezme-nodebug` 解决（docs/11 §7）；自写属性脚本已从设备撤下（仓库 `components/env_spoof` 留档）。小米 13 三模块（Play Integrity Fork / RClone / TEESimulator）与本问题无关。
 - 下一步（docs/12 §6）：看 watch 日志 → 车边实测等 rssi.* 出现 → 补全 BtKeyService 方法清单 → E4（IPC+自愈）→ E5（FSM 移植）→ E6（真车）→ E7（小米13）。
 
-> 更新时间：2026-12-25 00:32
+**12-25 02:05 追加（docs/13，H3 实验模块 v0.4）**：
+- 读 9.19 反编译源码：`rssi.c` 阈值默认 -65/+5(→-60)、EMA 0.8/0.2、1 s 采样、3 s 超时重发、10 次失败停；`startMonitoring` 需 BLE 已连。`BtKeyService` 里 `onSendBtKeyCmd(int)`（9001 解锁/9002 闭锁）→ `FrameSendRecvWrapper.sendFrameData(TYPE_CTRL_CMD, …)`；`requestConnect(b.newImExplicitConnect())` 可用；`triggerBtConnect` 在 `BydBleChannelManager`（v0.3 的 miss 解释）；扫描失败码 10 = scan timeout。
+- BydProxMod **v0.4** 已装并生效（02:00 实测）：watch 扩到 `BtSvc 22/22 · ChanMgr 9/9 · rssi 17/17 · BleMgr 6/6 · Frame 3/3`；模块内注册广播 `com.byd.proxmod.CMD`（`status/connect/rssi_start/rssi_stop/rssi_read/send(id)/exp`）→ 实测 `status` 返回 `conn=false ready=false success=false rssiMon=false thr=-65/-60`；`connect` → `requestConnect -> true` → 进扫描；探活正常。
+- `AUTO_EXP`（一次/进程）：`onRecvActionAuthSuccess` 后自动 `startMonitoring` → 20 s RSSI → `onSendBtKeyCmd(9001)` → 8 s → done。**待车边实测**（步骤见 docs/13 §4）。
+- 设备改动仅：装 v0.4（LSPosed 自动更新 apk_path）、`/data/local/tmp` 临时文件、重启 1 次。未写脚本、未改系统文件。
+
+> 更新时间：2026-12-25 02:05
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。

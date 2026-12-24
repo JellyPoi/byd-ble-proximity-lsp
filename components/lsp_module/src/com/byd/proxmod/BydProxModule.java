@@ -1,6 +1,10 @@
 package com.byd.proxmod;
 
 import android.app.Instrumentation;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Process;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -12,10 +16,17 @@ import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * byd-ble-proximity-lsp · LSPosed module v0.3
+ * byd-ble-proximity-lsp · LSPosed module v0.4
  * E2: prove injection into official 9.19.0 (com.byd.aeri.caranywhere, SecNeo/爱加密 shell) on Android 15.
  * E3: reflectively probe the BLE-key classes/methods (v0.2, done).
  * v0.3: read-only WATCH hooks on the BLE key / RSSI pipeline (no behaviour change; logs capped per method).
+ * v0.4: H3 experiment harness (all inside the official process, everything happens in this module):
+ *   - more watch hooks: ChanMgr.triggerBtConnect, BtSvc.requestConnect/prepareConnect/onChannelReady/
+ *     onSendBtKeyCmd/stopScanLe, FrameSendRecvWrapper.sendFrameData/onResponseSuccess (hex frames)
+ *   - on-demand commands via broadcast "com.byd.proxmod.CMD" (extra "cmd"):
+ *       status | connect | rssi_start | rssi_stop | rssi_read | send (int extra "id") | exp
+ *   - AUTO_EXP: once per process, after BtKeyService.onRecvActionAuthSuccess (BLE key connected + authed):
+ *       log status -> rssi.c.startMonitoring() -> 20 s of RSSI samples -> onSendBtKeyCmd(9001) -> 8 s -> done
  *
  * Safety rule learned from BydNearbyHook (9.19 + SecNeo):
  *   NEVER Class.forName/load target classes inside handleLoadPackage() — the shell has not
@@ -30,6 +41,14 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static final boolean FULL_PROBE = false;   // v0.3: class/method list already dumped (docs/10)
     private static final int WATCH_CAP = 60;           // max log lines per watched method per process
     private static volatile boolean probed = false;
+
+    // ---- v0.4 command / experiment ----
+    private static final String ACTION_CMD = "com.byd.proxmod.CMD";
+    private static final boolean AUTO_EXP = true;      // H3 experiment once after auth success
+    private static final int EXP_RSSI_MS = 20000;
+    private static final int EXP_CMD = 9001;           // 9001 = unlock four doors (BtKeyUtils.BT_CTRL_ITEM_UNLOCK_FOUR_DOORS)
+    private static volatile boolean expDone = false;
+    private static volatile ClassLoader sCl = null;
 
     private static void log(String s) {
         XposedBridge.log(TAG + s);
@@ -60,10 +79,12 @@ public class BydProxModule implements IXposedHookLoadPackage {
                                 ClassLoader cl = null;
                                 if (app != null) cl = app.getClass().getClassLoader();
                                 if (cl == null) cl = lp.classLoader;
+                                sCl = cl;
                                 log("E2 app created: " + (app == null ? "null" : app.getClass().getName())
                                         + " cl=" + (cl == null ? "null" : cl.getClass().getName()));
                                 probe(cl);
                                 installWatch(cl);
+                                if (app instanceof Context) registerCmdReceiver((Context) app);
                             } catch (Throwable t) {
                                 logE("after callApplicationOnCreate", t);
                             }
@@ -122,7 +143,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
         log("E3 probe done");
     }
 
-    // ---------------- v0.3 watch hooks (read-only) ----------------
+    // ---------------- watch hooks (read-only, logs only) ----------------
 
     private static String fmt(Object a) {
         try {
@@ -223,7 +244,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
         log("W installed " + label + " " + ok + "/" + names.length);
     }
 
-    private void installWatch(ClassLoader cl) {
+    private void installWatch(final ClassLoader cl) {
         try {
             // ---- official RSSI state machine: com.byd.ble.rssi.c ----
             watch(cl, "rssi", "com.byd.ble.rssi.c", new String[]{
@@ -235,13 +256,15 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     "getThresholdExit", "getSampleCount", "isMonitoring"
             }, WATCH_CAP);
 
-            // ---- BLE key service: scan / connect / disconnect ----
+            // ---- BLE key service: scan / connect / auth / send ----
             watch(cl, "BtSvc", "com.byd.ble.channel.btkey.connect.BtKeyService", new String[]{
-                    "androidStartBleScan", "androidStopBleScan",
+                    "androidStartBleScan", "androidStopBleScan", "stopScanLe",
                     "directConnect", "doConnectOneDevice", "connectOneDevice",
                     "disconnectCurrentLink", "disconnectIfNeed", "closeBleManagerConnect",
-                    "triggerBtConnect", "backgroundDirectConnectWithoutUpdateUI",
+                    "backgroundDirectConnectWithoutUpdateUI",
                     "explicitConnectWithUpdateUI", "imExplicitConnectWithoutUpdateUI",
+                    "requestConnect", "prepareConnect", "onChannelReady",
+                    "onSendBtKeyCmd",
                     "broadcastBtKeyConnectFail", "broadcastBtKeyScanFail",
                     "handleScanFailedByErrorCode", "callbackScanConnect",
                     "checkMacMatch", "checkCarConditionIsSatisfied"
@@ -249,7 +272,8 @@ public class BydProxModule implements IXposedHookLoadPackage {
 
             // ---- channel manager: entry points / state ----
             watch(cl, "ChanMgr", "com.byd.ble.channel.BydBleChannelManager", new String[]{
-                    "triggerForegroundExplicitBtConnect", "triggerBackgroundSilentBtConnect",
+                    "triggerBtConnect", "triggerForegroundExplicitBtConnect",
+                    "triggerBackgroundSilentBtConnect",
                     "doExplicitConnect", "doBackgroundConnect",
                     "onBtKeyConnectStateChanged", "onBtKeyConnectFail",
                     "notifyListeners", "doOnChangeCallback"
@@ -261,9 +285,203 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     "setCustomMtu", "setOverrideMtu", "onDiscoverFailed"
             }, WATCH_CAP);
 
+            // ---- frame layer: app-level frames in / out (hex) ----
+            watch(cl, "Frame", "com.byd.ble.channel.btkey.DataSendRecv.FrameSendRecvWrapper", new String[]{
+                    "sendFrameData", "sendFrameDataV2", "onResponseSuccess"
+            }, 40);
+
+            // ---- auth success: the connect + auth finished; hook for H3 experiment ----
+            try {
+                Class<?> svc = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                XposedBridge.hookAllMethods(svc, "onRecvActionAuthSuccess", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            log("W BtSvc.onRecvActionAuthSuccess");
+                            if (AUTO_EXP) runExperiment(cl, "auth-success");
+                        } catch (Throwable t) {
+                            logE("auth success hook", t);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                logE("hook onRecvActionAuthSuccess", t);
+            }
+
             log("W all installed");
         } catch (Throwable t) {
             logE("installWatch", t);
+        }
+    }
+
+    // ---------------- v0.4 H3 experiment / commands ----------------
+
+    private static Object getSvc(ClassLoader cl) throws Throwable {
+        Class<?> c = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+        return c.getMethod("getInstance").invoke(null);
+    }
+
+    private static Object getRssi(ClassLoader cl) throws Throwable {
+        Class<?> c = Class.forName("com.byd.ble.rssi.c", false, cl);
+        return c.getMethod("getInstance").invoke(null);
+    }
+
+    private void logStatus(ClassLoader cl, String tag) {
+        try {
+            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Object svc = svcCls.getMethod("getInstance").invoke(null);
+            if (svc == null) { log(tag + " svc=null"); return; }
+            boolean conn = (Boolean) svcCls.getMethod("isBleConnected").invoke(svc);
+            boolean ready = (Boolean) svcCls.getMethod("isBleReady").invoke(svc);
+            boolean ok = (Boolean) svcCls.getMethod("isBtKeyServiceHasSuccess").invoke(svc);
+            Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
+            Object r = rssiCls.getMethod("getInstance").invoke(null);
+            boolean mon = (Boolean) rssiCls.getMethod("isMonitoring").invoke(r);
+            Object st = rssiCls.getMethod("getCurrentState").invoke(r);
+            float avg = ((Number) rssiCls.getMethod("getAverageRssi").invoke(r)).floatValue();
+            int cnt = (Integer) rssiCls.getMethod("getSampleCount").invoke(r);
+            int te = (Integer) rssiCls.getMethod("getThresholdEnter").invoke(r);
+            int tx = (Integer) rssiCls.getMethod("getThresholdExit").invoke(r);
+            log(tag + " conn=" + conn + " ready=" + ready + " success=" + ok
+                    + " rssiMon=" + mon + " state=" + st + " avg=" + avg + " n=" + cnt
+                    + " thr=" + te + "/" + tx);
+        } catch (Throwable t) {
+            logE(tag, t);
+        }
+    }
+
+    private void startRssiMonitor(ClassLoader cl) {
+        try {
+            Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
+            Object r = rssiCls.getMethod("getInstance").invoke(null);
+            boolean mon = (Boolean) rssiCls.getMethod("isMonitoring").invoke(r);
+            log("H3 rssi.startMonitoring called (wasMonitoring=" + mon + ")");
+            if (!mon) rssiCls.getMethod("startMonitoring").invoke(r);
+        } catch (Throwable t) {
+            logE("startRssiMonitor", t);
+        }
+    }
+
+    private void stopRssiMonitor(ClassLoader cl) {
+        try {
+            Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
+            Object r = rssiCls.getMethod("getInstance").invoke(null);
+            rssiCls.getMethod("stopMonitoring").invoke(r);
+            log("H3 rssi.stopMonitoring called");
+        } catch (Throwable t) {
+            logE("stopRssiMonitor", t);
+        }
+    }
+
+    private void singleRssiRead(ClassLoader cl) {
+        try {
+            Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
+            Object r = rssiCls.getMethod("getInstance").invoke(null);
+            rssiCls.getMethod("requestSingleRssiRead").invoke(r);
+            log("H3 rssi.requestSingleRssiRead called");
+        } catch (Throwable t) {
+            logE("singleRssiRead", t);
+        }
+    }
+
+    private void sendBtKeyCmd(ClassLoader cl, int id) {
+        try {
+            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Object svc = svcCls.getMethod("getInstance").invoke(null);
+            log("H3 sendCmd onSendBtKeyCmd(" + id + ") svc=" + (svc != null));
+            if (svc != null) svcCls.getMethod("onSendBtKeyCmd", int.class).invoke(svc, id);
+        } catch (Throwable t) {
+            logE("sendBtKeyCmd " + id, t);
+        }
+    }
+
+    private void connectNow(ClassLoader cl) {
+        try {
+            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            Object svc = svcCls.getMethod("getInstance").invoke(null);
+            Class<?> bCls = Class.forName("com.byd.ble.channel.btkey.connect.b", false, cl);
+            Object req = bCls.getMethod("newImExplicitConnect").invoke(null);
+            Object ret = svcCls.getMethod("requestConnect", bCls).invoke(svc, req);
+            log("H3 connect requestConnect(newImExplicitConnect) -> " + ret);
+        } catch (Throwable t) {
+            logE("connectNow", t);
+        }
+    }
+
+    private void runExperiment(final ClassLoader cl, final String why) {
+        synchronized (BydProxModule.class) {
+            if (expDone) { log("EXP skipped (already ran)"); return; }
+            expDone = true;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    log("EXP start (" + why + ")");
+                    logStatus(cl, "EXP t0");
+                    startRssiMonitor(cl);
+                    Thread.sleep(EXP_RSSI_MS);
+                    logStatus(cl, "EXP t" + EXP_RSSI_MS);
+                    sendBtKeyCmd(cl, EXP_CMD);
+                    Thread.sleep(8000);
+                    logStatus(cl, "EXP t+" + (EXP_RSSI_MS + 8000));
+                    log("EXP done");
+                } catch (Throwable t) {
+                    logE("EXP", t);
+                }
+            }
+        }, "proxmod-exp").start();
+    }
+
+    private void handleCmd(String cmd, Intent intent, ClassLoader cl) {
+        try {
+            if ("status".equals(cmd)) { logStatus(cl, "CMD status"); return; }
+            if ("connect".equals(cmd)) { connectNow(cl); return; }
+            if ("rssi_start".equals(cmd)) { startRssiMonitor(cl); return; }
+            if ("rssi_stop".equals(cmd)) { stopRssiMonitor(cl); return; }
+            if ("rssi_read".equals(cmd)) { singleRssiRead(cl); return; }
+            if ("send".equals(cmd)) { sendBtKeyCmd(cl, intent.getIntExtra("id", 9001)); return; }
+            if ("exp".equals(cmd)) { runExperiment(cl, "CMD exp"); return; }
+            log("CMD unknown: " + cmd);
+        } catch (Throwable t) {
+            logE("cmd " + cmd, t);
+        }
+    }
+
+    private void registerCmdReceiver(Context ctx) {
+        try {
+            BroadcastReceiver r = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    try {
+                        String cmd = intent.getStringExtra("cmd");
+                        if (cmd == null) cmd = "";
+                        log("CMD rx: " + cmd + " id=" + intent.getIntExtra("id", 0));
+                        final String fcmd = cmd;
+                        final Intent fintent = intent;
+                        final ClassLoader cl = sCl;
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                handleCmd(fcmd, fintent, cl);
+                            }
+                        }, "proxmod-cmd").start();
+                    } catch (Throwable t) {
+                        logE("cmd onReceive", t);
+                    }
+                }
+            };
+            IntentFilter f = new IntentFilter(ACTION_CMD);
+            try {
+                Method m = Context.class.getMethod("registerReceiver",
+                        BroadcastReceiver.class, IntentFilter.class, int.class);
+                m.invoke(ctx, r, f, 0x2 /* RECEIVER_EXPORTED */);
+            } catch (NoSuchMethodException e) {
+                ctx.registerReceiver(r, f);
+            }
+            log("CMD receiver registered action=" + ACTION_CMD);
+        } catch (Throwable t) {
+            logE("register CMD receiver", t);
         }
     }
 }

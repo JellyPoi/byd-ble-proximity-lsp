@@ -1,0 +1,71 @@
+# 13 · Android 15 上 H3 实验（BydProxMod v0.4）：命令通道 + 自动 RSSI/9001 试跑
+
+> 2026-12-25 01:50–02:05。承接 docs/12 §6 第 1–3 步（看 watch 日志 → 车边实测 → 补全方法清单）。
+> 本轮只动 LSPosed 模块（`components/lsp_module`，v0.4）；**没有写脚本、没有改系统文件**（沿用设备上已有的 ezme-nodebug Magisk 模块）。
+
+## 1. 先读 9.19 反编译源码得到的结论（`approach_unlock_20261223/decomp/jadx_parts`）
+
+### 1.1 官方 RSSI 状态机 `com.byd.ble.rssi.c`（45 方法）
+- 单例 `getInstance()`；构造时 `setRssiThreshold(-65)` → 阈值 enter=-65，exit=enter+5=-60（实测 `thr=-65/-60`）。
+- EMA：`avg = avg*0.8 + rssi*0.2`；`computeState`：NORMAL 时 avg<thresholdEnter → OVER_THRESHOLD；否则 avg>thresholdExit → NORMAL。
+- `startMonitoring()`：要求 `BtKeyService.isBleConnected()` 且 `getBleManager()!=null`，否则直接回退（log「Bluetooth not connected, cannot start monitoring」）。
+- 采样循环：`startRssiThread` → HandlerThread "RssiCollector" → `readRssiPublic()`（BtKeyBleManger/nordicsemi）→ 回调 `onRssiRead(rssi)` → 1 s 后下一次；3 s 无回调→主动重发；连续失败 >10 次 → stopMonitoring；断开 → stopMonitoring。
+- 另有 `requestSingleRssiRead()`（要求 isMonitoring），`addOnStateChangedListener(OnRssiStateChangedListener)`：`onRssiRead(int rssi, float avg)`、`onRssiStateChanged(RssiState, int rssi, float avg)`。
+- 唯一调用 `c.startMonitoring()` 的官方业务方是 `com.byd.rpa.RssiDistanceManager`（RPA/NAVP 白名单逻辑；白名单默认关），**与「蓝牙无感」blecs 无关**。
+
+### 1.2 BtKeyService（271 方法）里 H3 要用的入口（9.19 仍都在）
+| 入口 | 说明 |
+|---|---|
+| `getInstance()` / `isBleConnected()` / `isBleReady()` / `isBtKeyServiceHasSuccess()` | `isBtKeyServiceHasSuccess` = state==CONNECT_SUCCESS（在 `onRecvActionAuthSuccess()` 里置位） |
+| `onSendBtKeyCmd(int)` | → `BtKeyUtils.functionId2BtFrameArray(id)` → `FrameSendRecvWrapper.sendFrameData(TYPE_CTRL_CMD, frame, false)`。9001=解锁四门（`BT_CTRL_ITEM_UNLOCK_FOUR_DOORS`），9002=闭锁（`BT_CTRL_ITEM_LOCK`） |
+| `requestConnect(b)` | `b.newImExplicitConnect()` / `newExplicitConnect(z,z2)` / `newDirectConnect(device, bool, rssi)` / `newReturnForegroundConnect()`；会 lazy init、`isBtKeyServiceHasSuccess` 为真时忽略（除非写通道疑似 Wedged） |
+| `onChannelReady()` | GATT 就绪（开始鉴权 `mAuthInstance.startAuthOpt()`） |
+| `onRecvActionAuthSuccess()` | 鉴权成功 → state=CONNECT_SUCCESS → `BydBleChannelManager.onBtKeyConnectStateChanged(5)` |
+| `triggerBtConnect(Activity,boolean,boolean)` | **在 `BydBleChannelManager` 里，不在 BtKeyService** → v0.3 的 `W miss BtSvc.triggerBtConnect` 解释 |
+- UI 解锁路径（`HomeAiCarFragment.onBtControlItemClick`）：`rpa.b.handleUnlockCommand()` → `startControlRequest()` → `btKeyService.onSendBtKeyCmd(9001)`；闭锁 9002 前多一道 `rpa.b.shouldAllowLockCommand()`（RPA/NAVP 距离守卫，白名单默认关 → 放行）。
+- 官方「无感」解锁（`com.byd.aeri.nfc.blecs.d.doUserRanging`）最终也只是 `BtKeyService.getInstance().onSendBtKeyCmd(9001)`。
+- 扫描失败码 **10 = scan timeout**（`handler msg.what==1`；没扫到车时必然出现，01:11 日志里反复 `broadcastBtKeyScanFail(10)` 就是这个）。
+- 后台静默连接 `BydBleChannelManager.triggerBackgroundSilentBtConnect(activity)` 会被拦：未登录 / 蓝牙关 / 定位关 / 不可自动连接。
+
+## 2. v0.4 模块改了什么（`components/lsp_module`，已装并生效）
+- watch 增补：`ChanMgr.triggerBtConnect`、`BtSvc.requestConnect/prepareConnect/onChannelReady/onSendBtKeyCmd/stopScanLe`、`Frame = FrameSendRecvWrapper.sendFrameData/sendFrameDataV2/onResponseSuccess`（打字节 hex）。安装结果：`rssi 17/17 · BtSvc 22/22 · ChanMgr 9/9 · BleMgr 6/6 · Frame 3/3`。
+- **命令通道**：模块在官方进程里动态注册广播接收器 `com.byd.proxmod.CMD`（`RECEIVER_EXPORTED`），extra `cmd`：
+  `status | connect | rssi_start | rssi_stop | rssi_read | send (int extra id) | exp`。
+  用法：`adb shell am broadcast -a com.byd.proxmod.CMD --es cmd status`（`--ei id 9002`）。
+  反射调用官方 `BtKeyService` / `rssi.c` 的方法，结果打 `CMD …` / `H3 …` 日志。
+- **AUTO_EXP**（一次/进程）：hook `BtKeyService.onRecvActionAuthSuccess` after → `EXP start` → `logStatus t0` → `rssi.c.startMonitoring()` → 20 s（watch 记录 RSSI 序列）→ `onSendBtKeyCmd(9001)` → 8 s → `EXP done`。
+
+## 3. 本轮实测（02:00，非车边——车不在范围内）
+```
+E2 injected … main=true → E3 probe done → W installed rssi 17/17 BtSvc 22/22 ChanMgr 9/9 BleMgr 6/6 Frame 3/3
+CMD receiver registered action=com.byd.proxmod.CMD
+CMD rx: status → CMD status conn=false ready=false success=false rssiMon=false state=NORMAL avg=0.0 n=0 thr=-65/-60
+CMD rx: rssi_start → H3 rssi.startMonitoring called (wasMonitoring=false)  （官方回退：蓝牙未连）
+CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
+   → W BtSvc.requestConnect(BtKeyConnectRequest{mTriggerSceneType=TRIGGER_SCENE_IMEXPLICIT_CONNECT…}) -> true
+   → W BtSvc.imExplicitConnectWithoutUpdateUI → callbackScanConnect → stopScanLe → androidStartBleScan -> true …
+```
+主进程 3912 全程存活。→ 模块在官方进程内 **反射取状态 / 调连接 / 调 startMonitoring 的链路已打通**（E4 的基础能力）。
+
+## 4. 车边验证步骤（H3 实测，需要人带手机到车旁）
+前提：手机蓝牙开、定位开（已核实：`bluetooth_on=1`、`location_mode=3`；BYD 的 BLUETOOTH_SCAN/CONNECT、FINE/COARSE_LOCATION 都已授予；ACCESS_BACKGROUND_LOCATION 未给，不影响前台）。
+1. 车旁打开 BYD（或 `am start -n com.byd.aeri.caranywhere/com.byd.aeri.splash.module_splash.activity.SeaLaunchActivity`）。
+2. 等 App 自己走 `triggerBackgroundSilentBtConnect → … → onRecvActionAuthSuccess`（日志 `W BtSvc.onRecvActionAuthSuccess`）。
+3. 模块自动（AUTO_EXP）：`EXP start` → `rssi.startMonitoring` → 约 20 s 的 `W rssi.onRssiRead(n)` / `computeState` / `notifyRssiUpdate` → `W BtSvc.onSendBtKeyCmd(9001)` → `W Frame.sendFrameData(bytes=…)` → `W BleMgr.send(...)` → `W Frame.onResponseSuccess -> bytes[…]` → `EXP done`。
+4. 观察：车是否解锁；日志里 `EXP t20000` 的 `conn/ready/success` 是否全 true。
+5. 回来取日志：`adb logcat -d | grep BydProxMod` 或 `/data/adb/lspd/log/verbose_*.log`。
+
+失败分支：扫描仍 10 超时 → 车不在广播/手机蓝牙/定位；能扫到但连不上 → 看 `W ChanMgr.onBtKeyConnectStateChanged(1, code, …)` 的 code；连上后 `rssi.*` 无日志 → 看 `rssi.startMonitoring` 是否报未连接或 `readRssiPublic` 调用。
+
+## 5. 设备改动台账（回滚）
+| 项 | 回滚 |
+|---|---|
+| `com.byd.proxmod` 0.3→0.4（`pm install -r`，包路径 `~~emRAjcM6ED_AJvLuYT8mSw==/com.byd.proxmod-XVe7FRVkdl2suHvqk8zbrg==`，LSPosed 自动更新 apk_path，仍 enabled+scope） | `pm install -r` 旧 apk 或 `pm uninstall com.byd.proxmod` |
+| 临时文件 `/data/local/tmp/{proxmod-v04.apk, mc5.db*}` | 可删 |
+| 重启 1 次 | — |
+| 代码备份：`BydProxModule.java.bak-v03`；构建：`bash build.sh 0.4` → `build/BydProxModule-v0.4.apk` | — |
+
+## 6. 下一步
+1. **车边 H3 实测**（§4）——拿到 `rssi.onRssiRead` 序列与 9001 发送/响应日志后，H3 从「部分」转「已验证」。
+2. 若 9001 成功：把 `AUTO_EXP` 改成由守候端触发（E4 正式 IPC，带校验，不再用裸广播），进入 E5 判定 FSM 移植。
+3. 若连接/鉴权卡住：按 `onBtKeyConnectStateChanged` 错误码与 `onBtKeyConnectFail` 查；必要时试 `newExplicitConnect` / `newDirectConnect(device,…)` 路径。
