@@ -31,7 +31,7 @@
   - 在 Android 9 上试过并失败：LSPosed 1.9.2 / 2.2.3、Vector 2.2、EdXposed 0.5.2.2 注入官方 9.19 全部被壳的 Xposed 检测杀掉（`0x88c`）；自写 ZN 原生补丁 `byd_shell_patch` 过关率仅 20–30%（docs/09）。
   - 换 Android 15 后，同一份 9.19 + 同一份模块注入**不触发**壳检测（E2 注入、E3 探到 9 个 BLE 类，docs/10）。
   - 「非安全环境」弹窗（梆梆 SDK root 检测）：触发点是 LineageOS 的 `userdebug`/`test-keys` 构建属性，用现成 Magisk 模块 **`ezme-nodebug`（Hide UserDebug, Test-Keys and LineageOS）** 解决（docs/11）。
-  - **BydProxMod v0.9**（docs/15）：signature 权限 `com.byd.proxmod.permission.CMD` 保护的 CMD 通道（nonce/seq）+ 事件集 HELLO/HB/AUTH_OK/CONN/CONN_FAIL/SCAN_FAIL/RSSI/LOCK/CMD_RESULT/ERR + 锁态回调变化推送 + `LOCKSTATE` 查询（跳过全 0 占位帧）+ AUTH_OK 自动查车况。**车边 H3 / 锁态实测已通过**（docs/13 §13–18：connect→auth→rssi→9001/9002、lock 1=UNLOCK 2=LOCKED）。
+  - **BydProxMod v0.9.1**（docs/15）：signature 权限 `com.byd.proxmod.permission.CMD` 保护的 CMD 通道（nonce/seq）+ 事件集 HELLO/HB/AUTH_OK/CONN/CONN_FAIL/SCAN_FAIL/RSSI/LOCK/CMD_RESULT/ERR + 锁态回调变化推送 + `LOCKSTATE` 查询（跳过全 0 占位帧）+ AUTH_OK 自动查车况。**车边 H3 / 锁态实测已通过**（docs/13 §13–18：connect→auth→rssi→9001/9002、lock 1=UNLOCK 2=LOCKED）。
   - **第 0 步「息屏三关」在 3T / LineageOS 22.2 齐活**（docs/13 §17）：**T-D1 PASS**（PendingIntent + service-UUID filter 扫描：Dozing/INACTIVE 63 条/10 min；真深睡 `mState=IDLE`（force-idle）66 条/10 min，latMs 中位 20 ms，dumpsys Suspend 增量 0；空 filter 才会被挂起——初测 FAIL 是假阴性）；**T-H3-2 PASS**（息屏下 `newDirectConnect(mac,true,rssi)` 直连→auth 成功；T-D4 隐式扫描连接 FAIL）；**T-D2 PASS**（连接态息屏 10 min，RSSI 591 样本）。
   - **`docs/14` v0.7**：用词「人已离开」、认车 service UUID 必须 + autoMac manufacturer data、单条 PULL、全锚点化阈值（只暴露 `UNLOCK_FIRE`/`LOCK_FIRE`）、§4.6 门边优先（BREAK_STRONG 打断退避/冷却）、无样本 60 s 只清窗、§8.1 锁态联动（含 12-25 评审修正的 `manual_lock` 四条件）、SC-31..SC-35。
   - **`docs/15`**：第 1 步实现记录（G v0.2 类结构 / FSM 对照 / 模块 v0.9 事件与权限 / 主机单测 59 PASS / 3T 实测记录与未完成项）。
@@ -61,7 +61,7 @@ docs/14-守候端设计规格.md       ★ 守候端设计规格（Draft v0.7：
 docs/15-第1步守候端G与模块v0.9实现.md  ★ 第 1 步实现记录（G v0.2 + 模块 v0.9 + 单测 + 3T 实测 + 未完成项）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
 docs/evidence/                  小体量结论证据（T-D1-IDLE 摘要/日志，已脱敏）；大证据与截图在 _local/（不入库），清单见其 README
-components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.9，源码 + manifest + build.sh；构建产物在 build/ 不入库）
+components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.9.1，源码 + manifest + build.sh；构建产物在 build/ 不入库）
 components/guard_app/           守候端 G com.byd.proxguard（v0.2 正式实现；src/ 13 类 + manifest + build.sh + test/ 主机单测；`GUARD_DEBUG=1` 为调试构建）
 components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
 components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）

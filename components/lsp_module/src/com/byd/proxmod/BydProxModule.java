@@ -29,6 +29,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   - CMD lockstate -> btInquiryCarCondition() query, waits for callback <=3s (else lock=unknown)
  *   - after onRecvActionAuthSuccess: auto query car condition once (parallel with G LINK near logic)
  *   - logs thread/pid/latency/cached-before/query caller stack (for docs/13 car-side test)
+ * v0.9.1: CMD receiver is dispatched on a dedicated HandlerThread ("proxmod-ipc") so the
+ *   PING/HELLO handshake does not wait for the official app's busy main thread
+ *   (observed 47 s main-thread stall during cold start; docs/15 s9).
  * v0.9 IPC (docs/14 s2/s9):
  *   - CMD receiver is registered with broadcastPermission com.byd.proxmod.permission.CMD
  *     (signature-level; only same-signature G can send); every CMD must carry a nonce
@@ -70,7 +73,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.9";
+    private static final String MODVER = "0.9.1";
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
@@ -1019,12 +1022,15 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 }
             };
             IntentFilter f = new IntentFilter(ACTION_CMD);
+            android.os.HandlerThread ipcT = new android.os.HandlerThread("proxmod-ipc");
+            ipcT.start();
+            android.os.Handler ipcH = new android.os.Handler(ipcT.getLooper());
             if (android.os.Build.VERSION.SDK_INT >= 33) {
-                ctx.registerReceiver(r, f, CMD_PERM, null, Context.RECEIVER_EXPORTED);
+                ctx.registerReceiver(r, f, CMD_PERM, ipcH, Context.RECEIVER_EXPORTED);
             } else {
-                ctx.registerReceiver(r, f, CMD_PERM, null);
+                ctx.registerReceiver(r, f, CMD_PERM, ipcH);
             }
-            log("CMD receiver registered action=" + ACTION_CMD + " perm=" + CMD_PERM);
+            log("CMD receiver registered action=" + ACTION_CMD + " perm=" + CMD_PERM + " thread=proxmod-ipc");
             startHbLoop();
             new Thread(new Runnable() {
                 @Override
