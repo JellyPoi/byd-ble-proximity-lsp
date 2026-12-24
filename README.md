@@ -1,8 +1,21 @@
-# 比亚迪蓝牙钥匙「靠近解锁 / 离开上锁」— 路线二（探索中）
+# 比亚迪蓝牙钥匙「靠近解锁 / 离开上锁」— 路线二：官方原签包 + LSPosed 模块（探索中）
 
-> **状态：探索 / 设计验证阶段（WIP，未实现）。本仓库代码尚未成型，所有架构描述均为待验证假设，不做定论。**
-> 前身仓库（已冻结，维护模式）：<https://github.com/JellyPoi/byd-ble-proximity-guard>（最终冻结版守候端 b53 / 桥接 R14；该线是「独立守候端 App + 重打包官方 9.16.1 包内嵌桥接」）。
+> **状态：探索 / 验证阶段（WIP；E1–E3 已在 3T 跑通，详见 `STATE.md` 顶部与 `docs/12`）。完整功能尚未实现。**
 > 性质：非官方个人技术研究；仅在自有车辆/自有设备上测试。
+
+## 两条线对照（别混淆）
+
+本仓库是**新线（路线二）**。前身仓库 `byd-ble-proximity-guard` 是**另一套已冻结的旧方案**——旧线是「重打包官方 9.16.1 + 内嵌桥接」，本仓库**不是**那一套：
+
+| | 前身 `byd-ble-proximity-guard`（已冻结） | **本仓库 `byd-ble-proximity-lsp`（探索中）** |
+|---|---|---|
+| 官方包 | **重打包**官方 9.16.1（vc561）原包（同包名、开发者自签），内嵌 `GuardBridge` 桥接（显式广播接收器 + 前台服务 `BridgeFgService`），需 9 个 native so 底包 | **官方原签 9.19.0 原包（vc590，`com.byd.aeri.caranywhere`）原样使用**：不改包、不重签、不重打包；无桥接 APK、无 9 个 so |
+| 官方进程内如何执行命令 | 桥接广播 `com.byd.guard.CMD` → `GuardBridge` 反射调官方 `BtKeyService` | **LSPosed 模块 `BydProxMod` 注入官方进程，hook / 反射调用官方内部 BLE 钥匙类**（`BtKeyService`、`BtKeyBleManger`、`com.byd.ble.rssi.c` 等；类名方法按 9.19 重新核对） |
+| 独立守候端 | `com.byd.guard`（guard_v3，最终 b53） | 待建（`guard_next`，逻辑可从前身移植；模块目前只做只读观察） |
+| root | 需要（Magisk；守候端用 root `am` 拉起官方 App） | **需要**（Magisk / KernelSU + Zygisk Next + LSPosed；**不是「无 root 桥接方案」**） |
+| 隐藏要求 | 需要 root 隐藏 | 需要 root / LSPosed 隐藏（官方 App 的 SecNeo 壳会检测；另需处理其 SDK 的构建属性检测） |
+
+前身仓库（已冻结，维护模式）：<https://github.com/JellyPoi/byd-ble-proximity-guard>（最终冻结版守候端 b53 / 桥接 R14）。
 
 ## 目标
 
@@ -10,26 +23,41 @@
 
 - 判定算法：**自己实现**（复用/移植前身 guard_v3 的阈值与 FSM 判定逻辑），**不实际使用**官方「蓝牙无感」（blecs 尝鲜功能）的算法；若能顺带调起官方 App 内部 BLE 钥匙能力（连接、读链路 RSSI、发 9001/9002）最好——这是待验证假设，**不假设一定能调通**。
 - 官方 App 有 SecNeo 加固壳、不受控时会自己耗电（壳保护线程等）；所以官方 App **不能常驻**，需要由独立守候端按需用 root 拉起、用完释放；如果官方能力在被省电压制时不可用/调不到，则该功能降级或放到独立 App 侧自行实现。
-- 必须 root（Magisk 或 KernelSU + LSPosed/Vector）。**放弃的是「无 root 方案」，不是 root。** 还必须做好 root/LSPosed 隐藏（官方 App 检测到 LSP/root 会崩溃或提示风险）。
+- 必须 root（Magisk 或 KernelSU + Zygisk Next + LSPosed）。**放弃的是「无 root 方案」，不是 root。** 还必须做好 root/LSPosed 隐藏（官方 App 检测到 root/注入会崩溃或提示风险）。
 
-## 设备与推进路线
-- 先行测试机：**一加 3T**（Android 9 / API 28 / arm64-v8a，Magisk）。3T 上会由当前的官方 9.16.1 重签改造包**换成官方原签 9.19.0 原包**（旧线桥接随之移除，前身仅留档）。
-- 最终验证机：**小米 13**（Android 17 / KernelSU）——全部在 3T 跑通后才上，现在不碰。
-- 官方原包：`approach_unlock_20261223/apk/byd_official_9.19.0_vc590.apk`（minSdk=24 / target 35 / arm64-v8a → 可装 Android 9）。
+## 设备与当前进展（2026-12-25 00:35）
 
-## 关键待验证假设（详见 docs/01）
-H1 官方原签 9.19 能在 3T 正常安装、登录并激活蓝牙钥匙；H2 LSPosed 模块能注入官方原签包且躲过 SecNeo 的 root/LSP 检测；H3 模块可在官方进程内调用到 BLE 钥匙能力（连接、读 RSSI、9001/9002）而不依赖服务端「蓝牙无感」开关；H4 独立守候端 ↔ 模块通信可行，官方进程被 OHPD 杀/冻结后仍能自愈（root am 拉起）；H5 判定逻辑可从 guard_v3 移植；H6 壳耗电可通过按需拉起释放控制；H7 官方升级需适配 hook 点；H8 3T 与小米 13 隐藏手段不同；H9 官方能力不可用时在独立 App 侧自实现的退路。
+- 先行测试机 **一加 3T**：已刷 **LineageOS 22.2（Android 15 / API 35，`ro.build.type=userdebug`）**；Magisk 30.7 + Zygisk Next 1.5.3 + LSPosed 2.2.3。官方原签 **9.19.0 vc590 已安装并登录**（海豹 06 DM-i）。
+  - 在 Android 9 上试过并失败：LSPosed 1.9.2 / 2.2.3、Vector 2.2、EdXposed 0.5.2.2 注入官方 9.19 全部被壳的 Xposed 检测杀掉（`0x88c`）；自写 ZN 原生补丁 `byd_shell_patch` 过关率仅 20–30%（docs/09）。
+  - 换 Android 15 后，同一份 9.19 + 同一份模块注入**不触发**壳检测（E2 注入、E3 探到 9 个 BLE 类，docs/10）。
+  - 「非安全环境」弹窗（梆梆 SDK root 检测）：触发点是 LineageOS 的 `userdebug`/`test-keys` 构建属性，用现成 Magisk 模块 **`ezme-nodebug`（Hide UserDebug, Test-Keys and LineageOS）** 解决（docs/11）。
+  - 当前 **BydProxMod v0.3** 已装并在跑（只读 watch hooks）；尚未实现守候端 / IPC / 判定。
+- 最终验证机 **小米 13**（Android 17 / KernelSU）——全部在 3T 跑通后才上，现在不碰。
+- 官方原包：`approach_unlock_20261223/apk/byd_official_9.19.0_vc590.apk`（minSdk=24 / target 35 / arm64-v8a）。
+
+### 假设状态（详见 docs/01 原始假设、docs/12 §5）
+- **H1** ✅ 官方原签 9.19 在 3T 能装、能启动、已登录（A9 与 A15 均装过；登录在 A15 完成）。
+- **H2** ✅（A15）/ ❌（A9）：A15 + LSPosed 2.2.3 + ZN 1.5.3 下模块注入成功且不被壳杀；A9 上注入即 `0x88c` 崩。
+- **H3** ⏳ 部分：E3 已探测 9 个 BLE 类与方法；v0.3 watch 抓到扫描/连接状态调用；RSSI、9001/9002 收发待连真车验证。
+- **H4–H9** ⏳ 未验证。
 
 ## 目录
 ```
 README.md                       本文件
 LICENSE                         GPL-3.0
-STATE.md                        当前进度、决策、假设状态
-NEXT_SESSION_PROMPT.md          新会话开场提示词（复制粘贴即可续做）
+STATE.md                        当前状态（顶部「★ 当前状态」块）、决策、假设
+NEXT_SESSION_PROMPT.md          新会话开场提示词（2026-12-24 原稿；最新状态以 STATE.md / docs/12 为准）
 docs/01-探索计划与假设.md       目标、架构草图、H1-H9 假设与验证实验
-docs/02-3T-root-LSP-环境.md     3T 的 root/LSPosed/隐藏环境记录（持续更新）
+docs/02-3T-root-LSP-环境.md     3T 的 root/LSPosed/隐藏环境记录
+docs/03..09                     闪退根因（dex2oat-flags）/ E2 壳检测 / Vector 对照 / 版本穷举 / ROM 调研 / 老 Xposed / ZN 原生补丁
+docs/10-3T刷Android15-E2E3通过.md     刷 Android 15 后 E2/E3 通过（BLE 类方法清单）
+docs/11-Android15-非安全环境弹窗与属性伪装.md   bouncy SDK 检测定位；最终用 ezme-nodebug 模块
+docs/12-20261225-收尾汇总与交接.md    ★ 最新状态汇总（时间线 / 设备状态 / 改动台账 / 下一步）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
-components/                     （待建）guard_next = 新独立守候端 App；lsp_module = LSPosed 模块
+docs/11-shots/                  关键截图
+components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.3 只读 watch hooks，源码 + build.sh + apk）
+components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
+components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）
 ```
 
 ## 许可证与免责

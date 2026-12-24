@@ -1,5 +1,7 @@
 # 02 · 3T 的 root / LSPosed / 隐藏环境（2026-12-24 已就绪）
 
+> ⚠️ **时效说明（2026-12-25）**：本文件记录的是 **Android 9（OxygenOS 9）时期**的 3T 环境，已随 12-24 深夜刷机（LineageOS 22.2 / Android 15）作废。现行环境见 `docs/10`、`docs/11`、`STATE.md` 顶部与 `docs/12`。
+
 > 完整报告：`<TOOLS>/3t_root_env_report.md`（36 KB，含原始盘点/选型依据/验证命令/回滚）。备份与快照目录：`<TOOLS>/3t_backup/`（含 `data_adb_before.tgz`，md5 `26447675f0beff1a9da7be372e5cb776`，变更前 `/data/adb` 备份；`inventory_before.txt`；旧 LSPosed 日志副本等）。
 > 执行者：子代理 root-env-3t（2026-12-24 02:57–03:17，只操作了 `adb -s <ADB_SERIAL>`；未动 `com.byd.guard` 与 `com.byd.aeri.caranywhere` 的安装/数据）。
 
