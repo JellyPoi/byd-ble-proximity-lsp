@@ -264,6 +264,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     "backgroundDirectConnectWithoutUpdateUI",
                     "explicitConnectWithUpdateUI", "imExplicitConnectWithoutUpdateUI",
                     "requestConnect", "prepareConnect", "onChannelReady",
+                    "scanToConnect", "btMacWrapperToReport", "connectOneDevice",
                     "onSendBtKeyCmd",
                     "broadcastBtKeyConnectFail", "broadcastBtKeyScanFail",
                     "handleScanFailedByErrorCode", "callbackScanConnect",
@@ -289,6 +290,50 @@ public class BydProxModule implements IXposedHookLoadPackage {
             watch(cl, "Frame", "com.byd.ble.channel.btkey.DataSendRecv.FrameSendRecvWrapper", new String[]{
                     "sendFrameData", "sendFrameDataV2", "onResponseSuccess"
             }, 40);
+
+            // ---- scan results: log every distinct BLE address seen by the app's own ScanCallback ----
+            try {
+                Class<?> cb = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService$g", false, cl);
+                final java.util.HashMap<String, Integer> srSeen = new java.util.HashMap<String, Integer>();
+                final AtomicInteger srLines = new AtomicInteger();
+                XposedBridge.hookAllMethods(cb, "onScanResult", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            if (srLines.get() >= 80) return;
+                            if (p.args == null || p.args.length < 2 || p.args[1] == null) return;
+                            Object sr = p.args[1];
+                            Object dev = sr.getClass().getMethod("getDevice").invoke(sr);
+                            String addr = String.valueOf(dev.getClass().getMethod("getAddress").invoke(dev));
+                            int rssi = ((Integer) sr.getClass().getMethod("getRssi").invoke(sr)).intValue();
+                            Integer c = srSeen.get(addr);
+                            if (c != null && c.intValue() >= 2) return;
+                            srSeen.put(addr, c == null ? 1 : c + 1);
+                            if (srLines.incrementAndGet() > 80) return;
+                            String rec = "";
+                            try {
+                                Object srObj = sr.getClass().getMethod("getScanRecord").invoke(sr);
+                                byte[] b = (byte[]) srObj.getClass().getMethod("getBytes").invoke(srObj);
+                                if (b != null) {
+                                    StringBuilder sb = new StringBuilder();
+                                    for (int i = 0; i < Math.min(b.length, 48); i++) sb.append(String.format("%02x", b[i]));
+                                    rec = " rec[" + b.length + "]=" + sb;
+                                }
+                            } catch (Throwable t2) { }
+                            String name = "null";
+                            try {
+                                Object n = dev.getClass().getMethod("getName").invoke(dev);
+                                if (n != null) name = String.valueOf(n);
+                            } catch (Throwable t2) { }
+                            log("SR addr=" + addr + " rssi=" + rssi + " name=" + name + rec);
+                        } catch (Throwable t) {
+                        }
+                    }
+                });
+                log("W installed BtSvc$g.onScanResult");
+            } catch (Throwable t) {
+                logE("hook ScanCallback", t);
+            }
 
             // ---- auth success: the connect + auth finished; hook for H3 experiment ----
             try {
@@ -343,9 +388,20 @@ public class BydProxModule implements IXposedHookLoadPackage {
             int cnt = (Integer) rssiCls.getMethod("getSampleCount").invoke(r);
             int te = (Integer) rssiCls.getMethod("getThresholdEnter").invoke(r);
             int tx = (Integer) rssiCls.getMethod("getThresholdExit").invoke(r);
+            String autoMac = "?";
+            String svcMac = "?";
+            String rand = "?";
+            try {
+                Class<?> utilCls = Class.forName("com.byd.ble.channel.BtKeyUtils", false, cl);
+                autoMac = String.valueOf(utilCls.getMethod("getAutoBtMac").invoke(null));
+                rand = String.valueOf(utilCls.getMethod("isAutoSupportRandomAddress").invoke(null));
+                java.lang.reflect.Field f = svcCls.getDeclaredField("mAutoBluetoothAddress");
+                f.setAccessible(true);
+                svcMac = String.valueOf(f.get(svc));
+            } catch (Throwable t3) { }
             log(tag + " conn=" + conn + " ready=" + ready + " success=" + ok
                     + " rssiMon=" + mon + " state=" + st + " avg=" + avg + " n=" + cnt
-                    + " thr=" + te + "/" + tx);
+                    + " thr=" + te + "/" + tx + " autoMac=" + autoMac + " svcMac=" + svcMac + " rand=" + rand);
         } catch (Throwable t) {
             logE(tag, t);
         }

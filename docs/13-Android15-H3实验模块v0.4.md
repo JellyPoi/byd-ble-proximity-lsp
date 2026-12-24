@@ -81,3 +81,19 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
   - 现在属性已是 `user / release-keys`（02:18 核对），弹窗原因本身已消除；登录态需用户手动重新登录（模块只 hook BLE 类，不碰账号逻辑；登录失效是这次 unsafe 弹窗/退出的连带后果，不是模块造成）。
 - 规则（以后照做）：**开机后等 ≥40 s（或先 `getprop ro.build.type` 确认=`user`）再启动 BYD**；`ezme-nodebug` 的 sleep 30 窗口期内手动开 BYD 同样会触发。
 - 附带线索：App 自带日志在 `files/applog/*.2nd`（加密二进制，不可直接读）；`SafetyCheckUtil` 的 `rootWhiteValidate` 走 `getRootWhiteList` 接口，白名单命中才放行 rooted 设备（`rootCheckResult==0`），否则 `bouncy_root_close`。
+
+## 8. 02:38 车边首测：「没有任何反应」的原因（模块 v0.5 诊断）
+
+- 现场：用户带手机到车旁站 ~1 分钟。日志显示 **02:38:08 App 回前台触发 `requestConnect(TRIGGER_SCENE_APP_RETURN_FOREGROUND_CONNECT)`** → 反复 `androidStartBleScan → 20 s → broadcastBtKeyScanFail(10)`（约每 20 s 一轮，02:38–02:41 共约 10 轮）。**从未出现 `onRecvActionAuthSuccess`，也没有任何 connect 动作** → AUTO_EXP 没有触发。
+- v0.5 模块新增：`BtKeyService$g.onScanResult` 回调逐地址打印（`SR addr=… rssi=… name=… rec[..]=hex`）、watch `scanToConnect/prepareConnect/btMacWrapperToReport/connectOneDevice`、CMD `status` 追加 `autoMac/svcMac/rand`。
+- 诊断结果（02:48 无线 adb，家里，非车边）：
+  - `CMD status … autoMac=<CAR_MAC> svcMac=<CAR_MAC> rand=false`：App 的 `mAutoBluetoothAddress` 就是车 MAC，且是**静态地址匹配**模式（`isAutoSupportRandomAddress=false`，`scanToConnect` 只认 `device.address == mAutoBluetoothAddress`）。
+  - `SR` 能收到周围 5~6 个 BLE 设备（笔记本/手环等）→ **手机 BLE 扫描（含我们的 hook）本身工作正常**；`scanToConnect` 对这些地址都被过滤。
+  - ⇒ 车边那分钟里**车广播（地址 <CAR_MAC>）没有出现在扫描结果里**（当时 v0.5 还没装、没有 SR 记录，但 App 没进 connect 也印证没匹配到）。
+- 下一步（再次车边）：到车旁**先拉一下门把手/按微动开关让车唤醒**（车可能处于深度睡眠停广播），再打开 BYD App 等 30 s；看 `SR addr=<CAR_MAC> …` 是否出现。若仍无 → 需查车端广播（是否只有车钥匙近场/车辆唤醒后才广播）。
+- 无线 adb：`adb pair`（mDNS 的 `_adb-tls-pairing` 端口）+ `adb connect <PHONE_IP>:<PORT>`（connect 端口看 `adb mdns services` 的 `_adb-tls-connect._tcp`）；v0.5 走 `pm install -r` + `am force-stop`/`am start` 即生效，**无需重启**（省掉 ezme-nodebug 的 30 s 窗口坑）。
+
+## 9. 设计原则（用户 02:46 追加）：省电为一等约束
+
+- 旧线 guard v3 有 `use_pending_scan`（PendingIntent 扫描）开关但默认 false（callback 模式），因开发问题未采用；新路线**从设计之初就把低功耗放进来**。
+- 方向（待随 E4/E5 落地）：守候端自己用 **PendingIntent scan**（系统代收、扫到才唤醒、无常驻进程、无 FGS）做「靠近」一级判定（低占空比、设备地址过滤）；满足「接近」后才 root 拉起官方 App 做 BLE key 连接/鉴权/读 RSSI/发 9001；离开/闭锁后释放官方 App（壳不常驻）；模块仅在官方进程存活期存在、正式版关闭 watch 日志；FSM 事件驱动、无轮询、无长 wakelock、超时退避。代码要求严谨（规格先行、仿真回归、异常/线程边界清晰）。
