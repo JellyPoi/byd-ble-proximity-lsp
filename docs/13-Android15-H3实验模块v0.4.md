@@ -97,3 +97,32 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 
 - 旧线 guard v3 有 `use_pending_scan`（PendingIntent 扫描）开关但默认 false（callback 模式），因开发问题未采用；新路线**从设计之初就把低功耗放进来**。
 - 方向（待随 E4/E5 落地）：守候端自己用 **PendingIntent scan**（系统代收、扫到才唤醒、无常驻进程、无 FGS）做「靠近」一级判定（低占空比、设备地址过滤）；满足「接近」后才 root 拉起官方 App 做 BLE key 连接/鉴权/读 RSSI/发 9001；离开/闭锁后释放官方 App（壳不常驻）；模块仅在官方进程存活期存在、正式版关闭 watch 日志；FSM 事件驱动、无轮询、无长 wakelock、超时退避。代码要求严谨（规格先行、仿真回归、异常/线程边界清晰）。
+
+## 10. 02:49 第二趟车边：扫到车了 → 连接因信号弱失败（302）
+
+- 02:49:12 起，日志（`lc_0256.txt`）：
+  - `W BtSvc.prepareConnect(XX:XX:XX:XX:XX:XX,-102,0)`（4 次：-102/-105/-101/-99）
+  - `W BtSvc.connectOneDevice(XX:XX:XX:XX:XX:XX,<CAR_MAC>)` → `W BtSvc.doConnectOneDevice(…,6478)`
+  - `D/BluetoothGatt: connect() - device: XX:XX:XX:XX:XX:XX, auto: false` → `btif_gattc_open_impl: Transport=BT_TRANSPORT_LE, address type=1, phy=1`
+  - 02:49:14.176 `on_connection_complete: Le connection completed to device:xx:xx:xx:xx:xx:xx` → **0.3 s 后** `btm_ble_read_remote_features_complete: Failed to read remote features status:HCI_ERR_CONN_FAILED_ESTABLISHMENT` → `gatt_cleanup_upon_disc: Connection timeout … reason:GATT_CONN_FAILED_ESTABLISHMENT`
+  - → `W BtSvc.broadcastBtKeyConnectFail(302)`，同一模式 4 次全部失败。
+- 结论：**手机扫描、hook、连接发起都正常**；失败原因是 **RSSI -99~-105 dBm 太弱**（BLE 连接维持不住；广播能收到但 GATT 建不起来）。不是 App/模块问题。
+- 02:57 我在中间位置又发了一次 `CMD connect`：**连车广播都扫不到了**（每 10 s `broadcastBtKeyScanFail(10)`，没有 prepareConnect）→ 车在用户离开后似乎停广播/休眠了。
+- 下次（不再让用户反复跑）：把手机放到车边（贴门把手/车内）；守候端未建前可由我通过无线 adb 远端触发 `am start` / `CMD connect` 并读日志；`onRecvActionAuthSuccess` 后 AUTO_EXP 自动跑（RSSI 20 s → 9001）。
+
+## 11. 旧线为什么不用 PendingIntent 扫描（查证结论，供新设计避坑）
+
+来源：`REVIEW-plan-v2.md`、`REFACTOR-HANDOFF.md`（旧线 review/交接）、旧 guard `BleWatcher.java` / `ScanResultReceiver.java`。
+1. 旧线 `use_pending_scan` 默认 false；REFACTOR-HANDOFF 实测：**重装后 25 s 内 0 条样本（同位置 callback 正常），原因当时未定**（疑重装后接收器状态异常）；另一条记录「PendingIntent 模式不常驻前台服务——已证伪（扫描结果收不到）」。
+2. 旧实现本身有硬伤（REVIEW-plan-v2 已点名）：
+   - `ScanResultReceiver` 只在 `BleWatcher.INSTANCE != null` 时处理，否则 `BLE: scan receiver no watcher` 直接丢 —— **进程被杀/重建后，系统把结果送来也没人接**（pending 模式最大价值被抵消）。
+   - 批量模式没有 `onScanFailed` 回调，错误只在 `ERROR_CODE` extra 里且被 `return` 忽略；5/10/20 s 退避与 60 s 看门狗在 pending 模式下状态失配。
+   - `exported=false` 的接收器能否收到系统投递，当时只是推断并未实测。
+3. 平台本身不是问题：9.19 官方 `com.byd.aeri.nfc.blecs.proximity` 在 Android 12+ 也用 `startScan(null, settings, PendingIntent)`（`ProximityScanReceiver.scanPendingIntent`）。新设计要用对，必须：静态 receiver（不依赖内存单例）、onReceive 内自己拉起服务/初始化状态机、处理 ERROR_CODE、进程重建后能重新注册扫描、开机/蓝牙开关后重新 arm、不与 callback 扫描同时开；并在 A15 ROM 上实测（息屏/杀进程后能否唤醒）。
+
+## 12. 「模块零常驻」是什么意思 / PendingIntent 能唤醒谁
+
+- LSPosed 模块**没有自己的进程**：代码只注入到官方 App（`com.byd.aeri.caranywhere`）的进程里运行。官方 App 被杀/退出，模块就不存在了——这不是取舍，是 LSPosed 模块的机制。
+- **PendingIntent 扫描由「守候端 App」自己注册**（它自己的 manifest receiver）；系统收到广播后拉起的是**守候端 App**，不是模块。它不能把 LSPosed 模块叫醒。
+- 流程：`PendingIntent 扫描唤醒守候端 → 守候端判接近 → root am start 官方 App → 系统起官方进程时 LSPosed 注入模块 → 连接/鉴权/读 RSSI/发 9001 → 用完 force-stop 官方 App（模块随进程消失）`。
+- 所以「模块零常驻」与「PendingIntent 能唤醒」不冲突：被唤醒的是守候端自身。
