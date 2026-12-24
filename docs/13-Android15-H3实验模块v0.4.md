@@ -185,3 +185,11 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 ### 15.7 文档同步（03:28）
 - `STATE.md` 顶部 → 03:28 版；`README.md` v0.4→**v0.6**；`docs/01`、`docs/12`、`NEXT_SESSION_PROMPT` 阈值统一为 guard_v3 `Thresholds.java`（UNLOCK_FIRE=-75 / LOCK_FIRE=-85 → 派生 -85/-92/-78/-92）。
 - 模块 v0.6：`AUTO_EXP=false` 默认；新增 CMD `lockstate`（读 `mCarConditionStatus` + 注册 `OnCarConditionStatusListener` 代理）、`disconnect`、`exp_fast`。
+
+## 16. 03:45 补测 9002（解锁后 ~4 s 发 9002）
+
+- 基线：`CMD lockstate` → `lock{LF=2,RF=2,LR=2,RR=2,Rear=2}`（全部 LOCKED）。
+- `CMD send id=9001` → 回包 `24e5050100c68c5319dfa66c32f8bfd8` → `stateChanged(6)` → LOCK 事件 `{1,1,1,2}`→`{1,1,1,1}`（四门 UNLOCK）。
+- 约 4 s 后 `CMD send id=9002` → 帧 `TYPE_CTRL_CMD` → 回包 `24e507010000c68c5319dfa66c32f8ca` → `stateChanged(6)`（result=1）→ LOCK 事件 `{2,2,1,2}`→`{2,2,2,2}` → `CMD lockstate` = `lock{2,2,2,2,2}`（四门 LOCKED）。
+- 回包格式对照：9001 回包 `24e5 05 01 …`、9002 回包 `24e5 07 01 …`（byte2 = 控制码 0x05/0x07；byte3 = result 0x01=成功；与 `parseCtrlCmdResult==1` 的判定一致）。
+- 另：`CMD send id=9001` 时 `exp_fast` 未武装也能直接发（`send` 命令路径），但**要求 conn/ready/success=true**（未连时发会静默失败）。

@@ -53,7 +53,8 @@ docs/03..09                     闪退根因（dex2oat-flags）/ E2 壳检测 / 
 docs/10-3T刷Android15-E2E3通过.md     刷 Android 15 后 E2/E3 通过（BLE 类方法清单）
 docs/11-Android15-非安全环境弹窗与属性伪装.md   bouncy SDK 检测定位；最终用 ezme-nodebug 模块
 docs/12-20261225-收尾汇总与交接.md    12-25 00:32 收尾汇总（时间线 / 设备状态 / 改动台账 / 下一步）
-docs/13-Android15-H3实验模块v0.4.md  ★ 最新：9.19 源码结论 + 命令通道/实验 + H3 跑通记录（含 §13–15）；文件名沿用 v0.4，内容已到 v0.6
+docs/13-Android15-H3实验模块v0.4.md  9.19 源码结论 + 命令通道/实验 + H3 跑通记录（含 §13–16）；文件名沿用 v0.4，内容已到 v0.6
+docs/14-守候端设计规格.md       ★ 最新：守候端设计规格（Draft v0.1，待评审）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
 docs/11-shots/                  关键截图
 components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.6，源码 + build.sh + apk）

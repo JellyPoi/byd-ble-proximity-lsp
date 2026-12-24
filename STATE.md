@@ -7,7 +7,7 @@
 - **BydProxMod v0.6** 已装：watch（rssi 17 / BtSvc 25 / ChanMgr 9 / BleMgr 6 / Frame 3 / `BtKeyService$g.onScanResult`）+ CMD 广播 `com.byd.proxmod.CMD`（`status / connect / disconnect / lockstate / rssi_start / rssi_stop / rssi_read / send(id) / exp / exp_fast`）；**AUTO_EXP 自 v0.6 默认关**（实验仅 CMD 触发）。
 - **坑（重要）**：① **息屏(Doze) 会挂起扫描**（`dumpsys bluetooth_manager`：Suspended 10048 ms / Active 6 ms / 0 results；亮屏即恢复）；② **连接态车停广播**（GATT Client Map entries=1；扫不到≠远）；③ 开机 40 s 内开 BYD → ezme-nodebug `sleep 30` 未生效 → bouncy「不安全环境」；④ 官方冷启动不一定自动 connect，可用模块 `CMD connect` 强制；⑤ 解锁后 20–30 s 不拉门会自动上锁（≠ 我们发 9002）。
 - **阈值以 guard_v3 `Thresholds.java` 为准**（docs/01、docs/12、NEXT_SESSION_PROMPT 已统一）：锚点 `UNLOCK_FIRE=-75` / `LOCK_FIRE=-85`；派生 `UNLOCK_PREP=-85`、`UNLOCK_DROP=-92`、`LOCK_PREP=-78`、`PULL_ABS=-92`。
-- 下一步：① 多档 RSSI 连接成功率（已有：-99~-105 → 4/4 失败；-86~-92 → 成功 ×2 且连接态 725 样本 / ~12 min 未断）；② 息屏 Doze 下 PendingIntent 扫描 10 min 实验（判据先写，见 docs/13 §15）；③ 守候端 App（UI + FSM + IPC）；④ 产品化前把 AUTO_EXP/裸广播 CMD 换成守候端接管 + 签名权限 IPC。
+- 下一步：① **守候端设计规格 `docs/14`（Draft v0.1，待评审；评过再写码）**；② 息屏 Doze 下 PendingIntent 扫描 10 min 实验（判据 §15.5 / docs/14 §5）；③ 守候端 App（UI + FSM + IPC + 签名校验）；④ 9002 已补测（03:45：`24e50701…` → state 6 → LOCK 全 2）。
 
 **12-25 03:28 追加（docs/13 §13–15）**：H3 跑通（03:08：扫到 -86 → connect → auth → rssi 20 样本 → 9001 → result=1 → 车况 lock 四门=1 解锁）；v0.6 加 `lockstate/disconnect/exp_fast`、AUTO_EXP 关；9001 回包 `24e5050100c68c5319dfa66c32f8bfd8` → `onBtKeyConnectStateChanged(6)`（成功分支）；快路径 331 ms 成功；离线样本 -58 属离群（guard_v3 用 3 样本中值兜底，新 FSM 要显式离群门）；阈值统一按 guard_v3 代码。
 
@@ -19,7 +19,7 @@
 
 **12-25 02:18 事故记录（docs/13 §7）**：02:03 重启后 **2 秒就 am start BYD**（boot 02:03:18，Start proc 3763 @02:03:20.551）→ ezme-nodebug 的 `sleep 30` 还没跑，属性仍 userdebug/test-keys → bouncy 再弹「不安全环境」→ 用户关掉App → 02:06 重开显示「登录失效，请重新登录」（需用户手动重新登录）。**规则：开机后 ≥40 s 或确认 ro.build.type=user 再开 BYD**（ezme 有此窗口）。非隐藏失效、非模块改动引起。
 
-> 更新时间：2026-12-25 03:28
+> 更新时间：2026-12-25 03:50
 
 ## 当前阶段
 **E1 闪退已定位并修复（04:56）**，9.19 可正常启动；用户已登录（05:13）→ 登录后 launcher Activity 变为 `SeaLaunchActivity`。
