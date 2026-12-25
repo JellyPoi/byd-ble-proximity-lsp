@@ -168,6 +168,7 @@ public final class GuardEngine {
     private BydConn mBydConn = null;
     private int mBydGen = 0;
     private boolean mBydBound = false;
+    private long mBydBindAt = 0;              // v0.7.7: elapsedRealtime of the current bindService request (watchdog)
     private long mLastWakeBoundLogAt = 0;
 
     // UNLOCK phases: 0 none, 1 sent awaiting CMD_RESULT, 2 timed out awaiting LOCKSTATE LOCK,
@@ -735,6 +736,25 @@ public final class GuardEngine {
         if (wakeState && mLastSessAt > 0 && now - mLastSessAt > ConnectRules.WAKE_SILENCE_MS) {
             wakeApp(now, "session silent " + ((now - mLastSessAt) / 1000) + "s");
         }
+        // 1c. v0.7.7 binding watchdog: bindService accepted but neither onServiceConnected nor any module
+        // event within BIND_CONNECT_TIMEOUT_MS -> the binding is stale (process died/ANR before connect):
+        // unbind and rebind (normal state schedules keep the cadence; no tight loop).
+        if (mBydConn != null && !mBydBound && mBydBindAt > 0
+                && now - mBydBindAt >= ConnectRules.BIND_CONNECT_TIMEOUT_MS
+                && mLastSessAt < mBydBindAt) {
+            GuardLog.w("bg launch: bind watchdog " + (ConnectRules.BIND_CONNECT_TIMEOUT_MS / 1000)
+                    + "s (no onServiceConnected/HELLO) -> unbind + rebind");
+            bydUnbind("bind watchdog timeout");
+            if (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT) {
+                if (!bgBind(now, "bind watchdog rebind")) bgForegroundServiceFallback(now, "bind watchdog rebind");
+            }
+        }
+        // 1d. v0.7.7 LAUNCHED session-lost recovery: no session for LAUNCHED_LOST_RECOVER_MS -> back to NEAR
+        // (re-open CONNECT gate + rebind); previously LAUNCHED with auth=0/session=0 did nothing forever.
+        if (mState == ST_LAUNCHED && !mSessAlive && !mAuthOk && mLastSessAt > 0
+                && now - mLastSessAt >= ConnectRules.LAUNCHED_LOST_RECOVER_MS) {
+            recoverLaunched(now);
+        }
         // 2. keepalive PING in session states (keeps M's lastGuardCmdAt fresh -> HB 1 Hz)
         if ((mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT)
                 && now - mLastCmdAt >= Thresholds.PING_KEEPALIVE_MS) {
@@ -874,8 +894,55 @@ public final class GuardEngine {
         }
     }
 
+    /** v0.7.7: LAUNCHED lost its session (killed/ANR/frozen too long) -> fall back to NEAR and re-gate + rebind. */
+    private void recoverLaunched(long now) {
+        long silent = mLastSessAt > 0 ? (now - mLastSessAt) : -1;
+        GuardLog.w("LAUNCHED session lost " + (silent / 1000) + "s -> back to NEAR (re-gate + bg bind)");
+        mLastError = "会话丢失，回到 NEAR 重走靠近流程";
+        resetNearFlow();
+        mState = ST_NEAR;
+        mNearStartedAt = now;
+        mNearAmBaseAt = now;
+        mGateDeadline = 0;
+        mGateOpenAt = 0;
+        mAuthOk = false;
+        mSessAlive = false;
+        mConnectSent = false;
+        doAmStart(now, "launched recover");
+        updateStatus(now);
+    }
+
+    /** v0.7.7: release an authed LAUNCHED session that is no longer useful (link lost / never unlocked). */
+    private void releaseLaunched(long now, String why) {
+        GuardLog.w("LAUNCHED release (" + why + ") -> disconnect + backoff (App untouched)");
+        disconnectLink("launched " + why);
+        enterBackoff(now, "launched " + why);
+        stopFgsWindowIfAny();
+        resetNearFlow();
+        mState = ST_ARMED;
+        mAuthOk = false;
+        mLinkLost = false;
+        clearLinkWin();
+        clearPiWindow();
+        updateStatus(now);
+    }
+
     private void tickLaunched(long now) {
-        if (mAuthOk) return;
+        if (mAuthOk) {
+            // v0.7.7: with the background binding held, an authed LAUNCHED session would otherwise stay
+            // forever (and pin the CPU-hungry official process) when the user never gets close enough to
+            // unlock: release on LINK stale (10 s no RSSI) or after LAUNCHED_HOLD_MS without unlock.
+            long ref = mLastLinkAt > 0 ? mLastLinkAt : mAuthOkAt;
+            if (ref > 0 && now - ref >= Thresholds.LINK_STALE_MS) {
+                releaseLaunched(now, "link stale " + ((now - ref) / 1000) + "s");
+                return;
+            }
+            if (mAuthOkAt > 0 && now - mAuthOkAt >= ConnectRules.LAUNCHED_HOLD_MS) {
+                releaseLaunched(now, "hold " + (ConnectRules.LAUNCHED_HOLD_MS / 1000) + "s without unlock");
+                return;
+            }
+            return;
+        }
         // v0.7.5 event-driven CONNECT: retry only after an explicit delay, or after a window with NO progress.
         if (mNextConnectAt > 0) {
             if (now >= mNextConnectAt) {
@@ -1188,7 +1255,14 @@ public final class GuardEngine {
             }
             if (act == PullGate.ACT_NONE) return;
             if (act == PullGate.ACT_SESSION) {
-                // v0.7.4 (PullGate dead-code fix): session already alive -> no PULL / no am start, go NEAR directly
+                // v0.7.4 (PullGate dead-code fix): session alive -> NEAR without launch.
+                // v0.7.7: respect backoff here too, otherwise an orphaned session re-enters NEAR right after
+                // LAUNCHED release and the hold+release loop never backs off.
+                if (inBackoff && !broke) {
+                    GuardLog.i("PULL session alive rssi=" + rssi + " but backoff active ("
+                            + remain(mBackoffUntil, now) + "s left) -> no pull (wait backoff expiry or BREAK_STRONG)");
+                    return;
+                }
                 GuardLog.i("PULL session alive rssi=" + rssi + " (no launch)");
                 enterNear(now, rssi, false);
                 return;
@@ -1450,6 +1524,12 @@ public final class GuardEngine {
         if (launch && mFgsWindowOnPull) startFgsWindow(now);
         if (launch) {
             doAmStart(now, "PULL rssi=" + rssi);
+        } else if (mBydConn == null) {
+            // v0.7.7: session already alive (residual process / user-opened App) -> pin it with the same
+            // background binding while the session is needed (bound priority, no Activity, App untouched).
+            if (!bgBind(now, "session alive")) {
+                GuardLog.w("bg launch (session alive): bind failed, App left to system");
+            }
         }
         if (mSessAlive) onSessionReady(now);
     }
@@ -1588,6 +1668,7 @@ public final class GuardEngine {
         }
         mAuthOk = true;
         mAuthOkAt = now;
+        mLastError = "";
         mHooksReady = true; // module is alive and answering -> hooks are installed
         mConnectAttempts = 0;
         mConnFailCount = 0;
@@ -1834,6 +1915,7 @@ public final class GuardEngine {
                 public void run() {
                     if (gen != mBydGen || mBydConn != BydConn.this) return;
                     mBydBound = true;
+                    mBydBindAt = 0;
                     GuardLog.i("bg launch: connected to " + BG_SVC_CLS
                             + " (process up, no Activity, App untouched)");
                     updateStatus(SystemClock.elapsedRealtime());
@@ -1894,6 +1976,7 @@ public final class GuardEngine {
             }
             mBydConn = c;
             mBydBound = false;
+            mBydBindAt = now;
             mLastAmStartAt = now;
             GuardLog.i("bg launch (" + why + "): bindService(" + BG_SVC_CLS
                     + ") requested (background, no Activity)");
@@ -1938,6 +2021,7 @@ public final class GuardEngine {
         }
         mBydConn = null;
         mBydBound = false;
+        mBydBindAt = 0;
         mBydGen++;
         GuardLog.i("bg release: unbind BYD service (" + why + ") -> system manages process (App untouched)");
     }
@@ -2056,6 +2140,13 @@ public final class GuardEngine {
         mLastSeq = seq;
         mLastSessAt = now;
         mSessAlive = true;
+        if (mBydConn != null && !mBydBound && mBydBindAt > 0 && now >= mBydBindAt) {
+            // v0.7.7: module is alive after our bind request -> binding is functionally connected even if
+            // onServiceConnected is late/lost. Stops the watchdog from tearing down a working session.
+            mBydBound = true;
+            mBydBindAt = 0;
+            GuardLog.i("bg launch: module event after bind (" + ev + ") -> bound");
+        }
         if (!mEnabled) return;
         try {
             if ("HELLO".equals(ev)) {

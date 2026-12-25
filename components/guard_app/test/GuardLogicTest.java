@@ -345,6 +345,9 @@ public final class GuardLogicTest {
         eq("CONNECT HOOKS_PING_MS", ConnectRules.HOOKS_PING_MS, 2000);
         eq("WAKE_SILENCE_MS", ConnectRules.WAKE_SILENCE_MS, 3000);
         eq("WAKE_MIN_INTERVAL_MS", ConnectRules.WAKE_MIN_INTERVAL_MS, 8000);
+        eq("BIND_CONNECT_TIMEOUT_MS", ConnectRules.BIND_CONNECT_TIMEOUT_MS, 15000);
+        eq("LAUNCHED_LOST_RECOVER_MS", ConnectRules.LAUNCHED_LOST_RECOVER_MS, 10000);
+        eq("LAUNCHED_HOLD_MS", ConnectRules.LAUNCHED_HOLD_MS, 120000);
         eq("waitWindow normal", ConnectRules.waitWindowMs(false), 15000);
         eq("waitWindow chanReady", ConnectRules.waitWindowMs(true), 8000);
         check("progress CHAN_READY", ConnectRules.isProgressEvent("CHAN_READY"));

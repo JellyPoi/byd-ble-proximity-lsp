@@ -24,7 +24,13 @@ public final class ConnectRules {
     public static final long HOOKS_WAIT_MS = 12000L;           // wait READY / HELLO hooks=installed before CONNECT (cap)
     public static final long HOOKS_PING_MS = 2000L;            // PING cadence while waiting for hooks
     public static final long WAKE_SILENCE_MS = 3000L;          // HB is 1 Hz -> 3 s silence = frozen/unresponsive
-    public static final long WAKE_MIN_INTERVAL_MS = 8000L;     // am start wake throttle (warm resume 39-62 ms)
+    public static final long WAKE_MIN_INTERVAL_MS = 8000L;     // wake/rebind throttle
+    /** v0.7.7: bindService accepted but neither onServiceConnected nor any module event within this window -> stale binding. */
+    public static final long BIND_CONNECT_TIMEOUT_MS = 15000L;
+    /** v0.7.7: LAUNCHED with no session for this long (since last valid event) -> fall back to NEAR (re-gate + rebind). */
+    public static final long LAUNCHED_LOST_RECOVER_MS = 10000L;
+    /** v0.7.7: LAUNCHED + authed but no unlock within this hold window -> release (disconnect + unbind) + backoff. */
+    public static final long LAUNCHED_HOLD_MS = 120000L;
 
     public static final int ACT_NONE = 0, ACT_RETRY = 1, ACT_FAIL = 2;
 
