@@ -794,6 +794,7 @@ public final class GuardEngine {
             String r = mCooldownReason;
             mCooldownReason = "";
             GuardLog.i("cooldown end (" + r + ") -> ARMED");
+            persistRuntime(now); // v0.7.9: keep rt_state in sync with FSM transitions
             if (!mSessAlive) scheduleBydUnbind(1500L, "cooldown end, no session");
             if (mEnabled && !mScan.isPiScanning()) startPiScan();
         }
@@ -914,6 +915,7 @@ public final class GuardEngine {
         mAuthOk = false;
         mSessAlive = false;
         mConnectSent = false;
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st
         doAmStart(now, "launched recover");
         updateStatus(now);
     }
@@ -951,6 +953,7 @@ public final class GuardEngine {
         mLinkLost = false;
         clearLinkWin();
         clearPiWindow();
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st (enterBackoff persisted pre-release state)
         updateStatus(now);
     }
 
@@ -1344,6 +1347,7 @@ public final class GuardEngine {
         }
         GuardLog.i("BREAK_STRONG(" + src + ") rssi=" + rssi + " (>= " + mTh.breakStrong + ")"
                 + (acted ? " (cleared backoff/cooldown)" : ""));
+        if (acted) persistRuntime(now); // v0.7.9: rt_state/backoff follow FSM transitions
         return acted;
     }
 
@@ -1529,6 +1533,7 @@ public final class GuardEngine {
         // already authed (user opened the App manually), keep mAuthOk -> LINK near unlocks, no CONNECT.
         if (!mSessAlive) mAuthOk = false;
         mGateDeadline = 0;
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st
         if (mLastPiAt == 0) {
             mLastPiAt = now;
             mLastPiRssi = rssi;
@@ -1588,6 +1593,7 @@ public final class GuardEngine {
         stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st
     }
 
     private void enterBackoff(long now, String why) {
@@ -1618,6 +1624,7 @@ public final class GuardEngine {
         mAuthOk = false;
         GuardLog.i("CONNECT (" + why + ") attempt=" + mConnectAttempts + " max=" + ConnectRules.MAX_ATTEMPTS
                 + " mac=" + maskMac(mAutoMac) + " rssi=" + mLastPiRssi + " hooks=" + (mHooksReady ? "ready" : "?"));
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st
         sendCmdConnect(mLastPiRssi);
     }
 
@@ -1647,6 +1654,7 @@ public final class GuardEngine {
         resetNearFlow();
         mState = ST_ARMED;
         clearPiWindow();
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st
     }
 
     private void enterCooldown(long now, long ms, String reason) {
@@ -1666,6 +1674,7 @@ public final class GuardEngine {
         mUnlockWaitLockstate = false;
         mNearIssuedUnlock = false;
         mState7Phase = 0;
+        persistRuntime(now); // v0.7.9: rt_state follows SNAP st
         GuardLog.w("-> COOLDOWN " + (ms / 1000) + "s (" + reason + "); PI scan keeps running");
         if (mEnabled && !mScan.isPiScanning()) startPiScan();
     }
