@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.byd.proxguard"
-    android:versionCode="2"
-    android:versionName="0.2">
+    android:versionCode="11"
+    android:versionName="0.11">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
-    <!-- 与模块同签名（bydprox.p12）→ 系统自动授予；G 用它发 CMD 广播（模块接收器要求此权限） -->
+    <!-- v0.11 merged APK (guard G + BydProxMod): declares the signature-level CMD permission itself -->
+    <permission
+        android:name="com.byd.proxmod.permission.CMD"
+        android:protectionLevel="signature" />
+    <!-- 同签名（bydprox.p12）→ 系统自动授予；G 用它发 CMD 广播（模块接收器要求此权限） -->
     <uses-permission android:name="com.byd.proxmod.permission.CMD" />
 
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -30,6 +34,17 @@
     <application
         android:allowBackup="false"
         android:label="ProxGuard">
+
+        <!-- v0.11 merged: LSPosed module entry (assets/xposed_init -> com.byd.proxmod.BydProxModule) -->
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="ProxGuard merged (guard G + BydProxMod) v0.11" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
 
         <activity
             android:name=".MainActivity"
