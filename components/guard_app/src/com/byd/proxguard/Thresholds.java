@@ -20,6 +20,9 @@ public final class Thresholds {
     public static final int OUTLIER_DB = 12;
     public static final int OUTLIER_RECOVER_DB = 6;
     public static final int HYST_DB = 5;
+    // v0.7.3 approach confirmation (PULL gate, plan A)
+    public static final int RISE_DB = 3;                    // confirm (a): x >= prevAccepted + RISE_DB
+    public static final long PULL_CANDIDATE_TTL_MS = 60000L; // candidate valid 60 s, then back to normal
 
     // time constants (ms)
     public static final long ABORT_SUPPRESS_MS = 30000L;

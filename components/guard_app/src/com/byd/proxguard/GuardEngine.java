@@ -94,6 +94,7 @@ public final class GuardEngine {
 
     // PI samples
     private final PiGate mPiGate = new PiGate();
+    private final PullGate mPullGate = new PullGate();
     private long mLastPiAt = 0;
     private long mLastPiRawAt = 0;
     private int mLastPiRssi = -127;
@@ -1075,22 +1076,55 @@ public final class GuardEngine {
             return;
         }
         if (mState == ST_ARMED) {
-            if (!broke && now < mBackoffUntil) return;
             if (mAuthOk && mPiNearFallback && mPiNearStreak >= 2 && med >= mTh.unlockFire
                     && mLastLinkAt > 0 && now - mLastLinkAt > Thresholds.LINK_STALE_MS) {
                 GuardLog.i("PI_NEAR fallback: 2 samples >= " + mTh.unlockFire + " (med=" + med + "), LINK stale");
                 onLinkNear(now, "pi_near");
                 return;
             }
+            boolean inBackoff = now < mBackoffUntil;
+            int act;
+            int prev = -127;
+            if (isNew) {
+                if (mPullGate.isCandidate() && now - mPullGate.candidateAt() > Thresholds.PULL_CANDIDATE_TTL_MS) {
+                    GuardLog.i("PULL candidate expired after " + ((now - mPullGate.candidateAt()) / 1000)
+                            + "s -> normal");
+                }
+                prev = mPiGate.prevSample();
+                act = mPullGate.onSample(rssi, prev, now, mUnlockArmed, mSessAlive, mTh);
+            } else if (rssi >= mTh.breakStrong) {
+                act = PullGate.ACT_ESCAPE;
+            } else {
+                return;
+            }
+            if (act == PullGate.ACT_NONE) return;
+            if (act == PullGate.ACT_CANDIDATE) {
+                GuardLog.i("PULL candidate rssi=" + rssi + " prev=" + prev + " (no am start, ttl "
+                        + (Thresholds.PULL_CANDIDATE_TTL_MS / 1000) + "s)");
+                return;
+            }
+            if (act == PullGate.ACT_CONFIRM) {
+                boolean rise = prev > -127 && rssi >= prev + Thresholds.RISE_DB;
+                GuardLog.i("PULL confirm rssi=" + rssi + " prev=" + prev
+                        + (rise ? " (rise>=" + Thresholds.RISE_DB + "dB)" : " (>=CONNECT_GATE)"));
+                if (inBackoff && !broke) {
+                    GuardLog.w("PULL confirmed but backoff active (" + remain(mBackoffUntil, now)
+                            + "s left) -> no pull (wait backoff expiry or BREAK_STRONG)");
+                    return;
+                }
+            } else if (act == PullGate.ACT_ESCAPE) {
+                inBackoff = false; // breakStrong cleared backoff already
+            }
             if (rssi >= mTh.pullAbs) {
                 if (mSessAlive) {
                     enterNear(now, rssi, false);
-                } else if (broke || now - mLastAmStartAt >= Thresholds.PULL_GAP_MS) {
+                } else if (broke || act == PullGate.ACT_ESCAPE || now - mLastAmStartAt >= Thresholds.PULL_GAP_MS) {
                     enterNear(now, rssi, true);
                 } else {
                     GuardLog.i("PULL suppressed: am start gap (" + ((now - mLastAmStartAt) / 1000) + "s < 30s)");
                 }
             }
+            return;
         }
     }
 
@@ -1122,6 +1156,7 @@ public final class GuardEngine {
 
     private void clearPiWindow() {
         mPiGate.clear();
+        mPullGate.clear();
         mPiWeakStreak = 0;
         mPiNearStreak = 0;
         mLastPiAt = 0;
@@ -1249,6 +1284,7 @@ public final class GuardEngine {
     // ---------------- NEAR / CONNECT / AUTH ----------------
 
     private void resetNearFlow() {
+        mPullGate.clear();
         mAmStartAttempts = 0;
         mNearAmBaseAt = 0;
         mAmRounds = 1;
@@ -1365,6 +1401,7 @@ public final class GuardEngine {
     }
 
     private void enterCooldown(long now, long ms, String reason) {
+        mPullGate.clear();
         mState = ST_COOLDOWN;
         mCooldownUntil = now + ms;
         mCooldownReason = reason;
@@ -1986,6 +2023,7 @@ public final class GuardEngine {
         sb.append('\n');
         sb.append("PI: last=").append(mLastPiAt > 0 ? (mLastPiRssi + " (" + ((now - mLastPiAt) / 1000) + "s)") : "-")
                 .append(" med=").append(mPiGate.median()).append(" n=").append(mPiGate.size())
+                .append(mPullGate.isCandidate() ? " pullCand" : "")
                 .append(" scan=").append(mScan != null && mScan.isPiScanning() ? "on" : "off");
         sb.append('\n');
         sb.append("LINK: last=").append(mLastLinkAt > 0 ? (mLastLinkRssi + " (" + ((now - mLastLinkAt) / 1000) + "s)") : "-")

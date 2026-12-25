@@ -52,6 +52,12 @@ public final class PiGate {
         if (n > 0) win[n - 1] = x;
     }
 
+    /** accepted sample before the latest one (-127 if none: window just cleared / level-shift reset) */
+    public int prevSample() {
+        if (n >= 2) return win[n - 2];
+        return -127;
+    }
+
     private void add(int x) {
         if (n < 3) {
             win[n++] = x;

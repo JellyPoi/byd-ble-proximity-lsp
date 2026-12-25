@@ -203,6 +203,95 @@ public final class GuardLogicTest {
         eq("clear size", s5.size(), 0);
         check("clear hold", !s5.isHold());
 
+        // ---- PiGate.prevSample (v0.7.3) ----
+        PiGate pv = new PiGate();
+        eq("prev none (empty)", pv.prevSample(), -127);
+        pv.feed(-90);
+        eq("prev none (1 sample)", pv.prevSample(), -127);
+        pv.feed(-88);
+        eq("prev -90", pv.prevSample(), -90);
+        pv.feed(-86);
+        eq("prev -88", pv.prevSample(), -88);
+        PiGate pv2 = new PiGate();
+        pv2.feed(-90); pv2.feed(-90); pv2.feed(-90);
+        pv2.feed(-70); // drop (hold)
+        pv2.feed(-65); // level shift -> window reset to [-65]
+        eq("prev none after level-shift", pv2.prevSample(), -127);
+
+        // ---- PullGate: PULL confirmation plan A (docs/14 s4.2 v0.7.3) ----
+        Thresholds th = Thresholds.defaults(); // PULL -92, GATE -85, BREAK -75, RISE 3
+        // SC-37 single weak sample: candidate only, no pull; lower sample no confirm; TTL 60 s
+        PullGate g37 = new PullGate();
+        eq("SC37 -88 candidate", g37.onSample(-88, -127, 1000L, true, false, th), PullGate.ACT_CANDIDATE);
+        check("SC37 is candidate", g37.isCandidate());
+        eq("SC37 -93 none", g37.onSample(-93, -88, 11000L, true, false, th), PullGate.ACT_NONE);
+        check("SC37 still candidate within ttl", g37.isCandidate());
+        eq("SC37 expiry -> none", g37.onSample(-93, -88, 1000L + 60001L, true, false, th), PullGate.ACT_NONE);
+        check("SC37 cleared after ttl", !g37.isCandidate());
+        // candidate refresh on each qualifying sample
+        PullGate gttl = new PullGate();
+        eq("ttl 1st candidate", gttl.onSample(-90, -127, 0L, true, false, th), PullGate.ACT_CANDIDATE);
+        eq("ttl refresh at 30s", gttl.onSample(-90, -90, 30000L, true, false, th), PullGate.ACT_CANDIDATE);
+        eq("ttl 50s since refresh below PULL", gttl.onSample(-95, -90, 80000L, true, false, th), PullGate.ACT_NONE);
+        check("ttl still candidate at 50s", gttl.isCandidate());
+        eq("ttl expired at 60s+1ms", gttl.onSample(-95, -90, 30000L + 60001L, true, false, th), PullGate.ACT_NONE);
+        check("ttl cleared", !gttl.isCandidate());
+
+        // SC-38 rise confirm: -90 -> -86 (rise 4 dB >= 3; -86 < GATE -85 so only (a))
+        PullGate g38 = new PullGate();
+        eq("SC38 -90 candidate", g38.onSample(-90, -127, 0L, true, false, th), PullGate.ACT_CANDIDATE);
+        eq("SC38 -86 confirm", g38.onSample(-86, -90, 9500L, true, false, th), PullGate.ACT_CONFIRM);
+        check("SC38 candidate cleared", !g38.isCandidate());
+        // rise 2 dB and < GATE -> not confirmed, candidate only
+        PullGate g38b = new PullGate();
+        eq("rise2 -90 candidate", g38b.onSample(-90, -127, 0L, true, false, th), PullGate.ACT_CANDIDATE);
+        eq("rise2 -88 candidate only", g38b.onSample(-88, -90, 9500L, true, false, th), PullGate.ACT_CANDIDATE);
+        // boundary: -87 == -90 + 3
+        PullGate g38c = new PullGate();
+        eq("rise3 boundary confirm", g38c.onSample(-87, -90, 9500L, true, false, th), PullGate.ACT_CONFIRM);
+        // a sample below PULL_ABS enters nothing; a following rising sample (>= PULL_ABS, >= prev+3) still confirms
+        PullGate g38d = new PullGate();
+        eq("below PULL -100 -> none", g38d.onSample(-100, -127, 0L, true, false, th), PullGate.ACT_NONE);
+        check("below PULL not candidate", !g38d.isCandidate());
+        eq("rise -100 -> -90 confirm", g38d.onSample(-90, -100, 9500L, true, false, th), PullGate.ACT_CONFIRM);
+
+        // SC-39 single sample >= CONNECT_GATE confirms without prev
+        PullGate g39 = new PullGate();
+        eq("SC39 -85 single confirm", g39.onSample(-85, -127, 0L, true, false, th), PullGate.ACT_CONFIRM);
+        PullGate g39b = new PullGate();
+        eq("SC39 -84 single confirm", g39b.onSample(-84, -127, 0L, true, false, th), PullGate.ACT_CONFIRM);
+        PullGate g39c = new PullGate();
+        eq("no prev -86 candidate only (only b allowed)", g39c.onSample(-86, -127, 0L, true, false, th), PullGate.ACT_CANDIDATE);
+
+        // SC-40 >= BREAK_STRONG single -> ESCAPE (caller clears backoff)
+        PullGate g40 = new PullGate();
+        eq("SC40 -75 escape", g40.onSample(-75, -127, 0L, true, false, th), PullGate.ACT_ESCAPE);
+        PullGate g40b = new PullGate();
+        eq("SC40 -74 escape", g40b.onSample(-74, -90, 0L, true, false, th), PullGate.ACT_ESCAPE);
+        // -76: not escape (escape needs >= BREAK_STRONG -75); since -76 >= GATE -85 it confirms through gate 2b
+        PullGate g40c = new PullGate();
+        eq("escape boundary -76 -> confirm via gate", g40c.onSample(-76, -127, 0L, true, false, th), PullGate.ACT_CONFIRM);
+
+        // unarmed / session alive -> none and candidate cleared
+        PullGate gu = new PullGate();
+        gu.onSample(-88, -127, 0L, true, false, th);
+        eq("unarmed none", gu.onSample(-70, -88, 1000L, false, false, th), PullGate.ACT_NONE);
+        check("unarmed cleared", !gu.isCandidate());
+        PullGate gs = new PullGate();
+        gs.onSample(-88, -127, 0L, true, false, th);
+        eq("session alive none", gs.onSample(-84, -88, 1000L, true, true, th), PullGate.ACT_NONE);
+        check("session alive cleared", !gs.isCandidate());
+
+        // anchors follow (U=-70, L=-85 -> PULL -87, GATE -80, BREAK -70)
+        Thresholds tk = Thresholds.of(-70, -85);
+        PullGate ga = new PullGate();
+        eq("anchor -80 single confirm", ga.onSample(-80, -127, 0L, true, false, tk), PullGate.ACT_CONFIRM);
+        PullGate ga2 = new PullGate();
+        eq("anchor -82 candidate", ga2.onSample(-82, -127, 0L, true, false, tk), PullGate.ACT_CANDIDATE);
+        eq("anchor -70 escape", ga2.onSample(-70, -82, 1000L, true, false, tk), PullGate.ACT_ESCAPE);
+        eq("RISE_DB", Thresholds.RISE_DB, 3);
+        eq("PULL_CANDIDATE_TTL_MS", Thresholds.PULL_CANDIDATE_TTL_MS, 60000);
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }
