@@ -453,9 +453,13 @@ public class MainActivity extends Activity {
             if (list == null) return;
             for (AssociationInfo a : list) {
                 String mac = String.valueOf(a.getDeviceMacAddress()).toUpperCase(Locale.US);
-                if (mac.length() >= 17) cdm.startObservingDevicePresence(mac);
+                if (mac.length() >= 17) {
+                    cdm.startObservingDevicePresence(mac);
+                    GuardLog.i("CDM observeExisting ok mac=" + mac);
+                }
             }
         } catch (Throwable t) {
+            GuardLog.w("CDM observeExisting failed: " + t);
         }
     }
 

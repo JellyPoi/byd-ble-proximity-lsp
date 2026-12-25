@@ -1,6 +1,13 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 05:25 更新，详见 docs/13 §13–18、docs/14 v0.8.3、docs/15 §5.10–5.21）
+## ★ 当前状态（2026-12-26 05:35 更新，详见 docs/13 §13–18、docs/14 v0.8.4、docs/15 §5.10–5.22）
+
+- **05:35 v0.15（CDM observe 权限）已装小米 13，`onDeviceAppeared` 首次出现；待用户锁屏兜里车旁 1–2 分钟复验息屏 + 开自启动后复测 bindService**：
+  - **v0.14 车边结果**：05:20:57 `CDM association created` 成功（`mId=1`、`mDeviceMacAddress=<CAR_MAC>`、`mDisplayName='BYD BLE3'`、`mDeviceProfile='android.app.role.COMPANION_DEVICE_WATCH'`、`mSelfManaged=false`；`dumpsys companiondevice` 可见）；但 05:20:57.276 `CDM startObservingDevicePresence failed: SecurityException … requires: android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE`（设备 prot=normal，加 uses-permission 即授予）→ observe 未起。用户 05:22:35 车门前 30 s 无 PI 样本（`PI_NO_SAMPLE_GAP 61s`，黑屏被 MiuiScanManager 停扫）→ 无反应（预期）。
+  - **v0.15 改动**：`AndroidManifest.xml` 加 `<uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />`；`MainActivity.observeExistingAssociations()` 加 `CDM observeExisting ok/failed` 日志；`versionCode=15 / versionName=0.15 / MODVER=0.15`；236 PASS；构建 `<LOCAL>/ProxGuard-v0.15-dbg.apk` / `-v0.15-release.apk`、`<WORKSPACE>/ProxGuard-v0.15.apk`；05:27 装 Mi13 release（pid 8258）。
+  - **验证**：`dumpsys package`：`REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE: granted=true`、`REQUEST_COMPANION_PROFILE_WATCH: granted=true`；`dumpsys companiondevice`：`Association{mId=1, mPackageName='com.byd.proxguard', mDeviceMacAddress=<CAR_MAC>, mDisplayName='BYD BLE3', mDeviceProfile='android.app.role.COMPANION_DEVICE_WATCH', mSelfManaged=false, mNotifyOnDeviceNearby=true}`（**关联已存在，用户不用再点「关联车辆」**）；`guard.log`：**05:28:21.224 `CDM onDeviceAppeared mac=<CAR_MAC> id=1`（首次出现**；当时 `mWakefulness=Dozing`、ResumedActivity=ProxGuard/MainActivity）、05:28:24.387/24.478 `CDM observeExisting ok mac=<CAR_MAC>`、05:29:33.149 再 appeared、05:29:43.165 disappeared；05:30:44 `Companion Device Present: <empty>`。
+  - **待用户**：① **锁屏放兜里在车旁站 1–2 分钟** → 回我一声，我查 `guard.log` 有没有 `CDM onDeviceAppeared`、`dumpsys companiondevice` 有没有 `Companion Device Present`；② 确认小米设置里 ProxGuard「自启动」已开 → 下次车边复测 `bindService` 是否还 false / `WakePathChecker` 是否还拒。**若息屏可靠触发** → 下一步「已知车 MAC 走 `CONNECT` 直连」（不依赖 G 扫描；T-H3-2 已证息屏直连），先出方案再改；**若无效** → 回报由用户定 Mi13 定位（验证机/亮屏用）。
+  - **README/CONTRIBUTING（用户 05:30 拍板）**：README「仓库卫生约定（公开仓库）」整节迁入 `CONTRIBUTING.md`（去重合并，保留口令轮换+历史清理现状、hygiene_check 用法/CI、构建必填环境变量、占位符、`<LOCAL>/`）；README 原位置留一行指引（`贡献、开发环境与仓库卫生约定见 CONTRIBUTING.md。`）；README 其余对外改写留「对外文档」轮。3T 暂留 v0.11 长采。
 
 - **05:25 v0.14（CDM 改 device profile WATCH）+ 仓库 hooksPath 已启用；待用户车边重试关联 + 开自启动**：
   - **v0.13 仍报错根因**（用户 4 次，杀后台重开一样）：`CDM associate ex java.lang.SecurityException: Application does not hold android.permission.REQUEST_COMPANION_SELF_MANAGED`；该权限在设备上 prot=signature|privileged，普通 App 永远拿不到 → self-managed 路线走死；targetSdk≥34 被 Android 14+ 强制 device profile 或 self-managed；本机 prot=normal 的 profile 仅 WATCH/GLASSES/MEDICAL。

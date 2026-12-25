@@ -1,6 +1,6 @@
 # 比亚迪蓝牙钥匙「靠近解锁 / 离开上锁」— 路线二：官方原签包 + LSPosed 模块（探索中）
 
-> **状态：第 1 步实现中（2026-12-26 03:45）：守候端与 LSPosed 模块已合包为单一 APK `com.byd.proxguard` **v0.11**（versionCode 11；G + BydProxMod，`xposed_init`/MODVER=0.11，签名 bydprox.p12；docs/14 v0.8.0）。主机单测 236 PASS；3T 已换装合并版并冒烟 PASS（注入 HELLO modver=0.11/hooks=ready、后台 bindService 无 Activity、SC-42+44/47/49 等价/58①②③ 注入、usage/rt_state 正常，G 保持 enabled 长采）；用户可拿 `<WORKSPACE>\ProxGuard-v0.11.apk`（release）；**小米 13（E7）待用户安装后做六关验证**。详见 `STATE.md` 顶部、`docs/14` v0.8.0、`docs/15` §5.10–5.18。**（UI 轮 v0.8.1 待做：省电适配「忽略电池优化」弹窗 + 手动设置引导页；多方法自动探测仅记提案暂不做；小米 13 电池优化白名单已含本包、standby bucket=5 ACTIVE，但 HyperOS 息屏仍 suspend 扫描待 UI 轮处理） **（2026-12-26 04:55 追加：小米 13/HyperOS 适配事实——息屏 MiuiScanManager 停第三方扫描、WakePathChecker 自启动拦冷 bindService；CDM 已迭代到 v0.14：v0.13 self-managed 因权限（signature|privileged）拿不到报 SecurityException → v0.14 改 device profile WATCH；`<LOCAL>/ProxGuard-v0.14-release.apk`（用户可拿 `<WORKSPACE>/ProxGuard-v0.14.apk`）已装 Mi13，待用户车边关联车辆+开自启动后验证）**
+> **状态：第 1 步实现中（2026-12-26 03:45）：守候端与 LSPosed 模块已合包为单一 APK `com.byd.proxguard` **v0.11**（versionCode 11；G + BydProxMod，`xposed_init`/MODVER=0.11，签名 bydprox.p12；docs/14 v0.8.0）。主机单测 236 PASS；3T 已换装合并版并冒烟 PASS（注入 HELLO modver=0.11/hooks=ready、后台 bindService 无 Activity、SC-42+44/47/49 等价/58①②③ 注入、usage/rt_state 正常，G 保持 enabled 长采）；用户可拿 `<WORKSPACE>\ProxGuard-v0.11.apk`（release）；**小米 13（E7）待用户安装后做六关验证**。详见 `STATE.md` 顶部、`docs/14` v0.8.0、`docs/15` §5.10–5.18。**（UI 轮 v0.8.1 待做：省电适配「忽略电池优化」弹窗 + 手动设置引导页；多方法自动探测仅记提案暂不做；小米 13 电池优化白名单已含本包、standby bucket=5 ACTIVE，但 HyperOS 息屏仍 suspend 扫描待 UI 轮处理） **（2026-12-26 04:55 追加：小米 13/HyperOS 适配事实——息屏 MiuiScanManager 停第三方扫描、WakePathChecker 自启动拦冷 bindService；CDM 已迭代到 v0.15：v0.13 self-managed 因权限（signature|privileged）拿不到报 SecurityException → v0.14 改 device profile WATCH 关联成功（mId=1）但 observe 缺 `REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE` → v0.15 补该权限后 observe 生效，**05:28:21.224 `CDM onDeviceAppeared`（车 MAC）首次出现**；`<LOCAL>/ProxGuard-v0.15-release.apk`（用户可拿 `<WORKSPACE>/ProxGuard-v0.15.apk`）已装 Mi13，待用户锁屏兜里车旁站 1–2 分钟复验息屏触发 + 开自启动后复测 bindService）**
 > 性质：非官方个人技术研究；仅在自有车辆/自有设备上测试。
 
 ## 与前身方案的区别
@@ -34,7 +34,7 @@
   - **BydProxMod v0.10**（docs/15）：signature 权限 `com.byd.proxmod.permission.CMD` 保护的 CMD 通道（nonce/seq）+ 事件集 HELLO/HB/AUTH_OK/CONN/CONN_FAIL/SCAN_FAIL/RSSI/LOCK/CMD_RESULT/ERR + 锁态回调变化推送 + `LOCKSTATE` 查询（跳过全 0 占位帧）+ AUTH_OK 自动查车况；v0.9.1 CMD 接收器独立线程（冷启 PING→rx 100 ms）；v0.9.2 先注册接收器并立即 `HELLO(init)`（hooks 移出冷启关键路径，`am start→HELLO(init)` 9.0–19.5 s）；**v0.10 新增 `READY`/`CHAN_READY`/`CONN_REQ` 事件、`CONNECT` 幂等（已 success → 合成 `AUTH_OK`）、官方 App `requestConnect` 10 s 内跳过（串行化）**。**车边 H3 / 锁态实测已通过**（docs/13 §13–18：connect→auth→rssi→9001/9002、lock 1=UNLOCK 2=LOCKED）。
   - **第 0 步「息屏三关」在 3T / LineageOS 22.2 齐活**（docs/13 §17）：**T-D1 PASS**（PendingIntent + service-UUID filter 扫描：Dozing/INACTIVE 63 条/10 min；真深睡 `mState=IDLE`（force-idle）66 条/10 min，latMs 中位 20 ms，dumpsys Suspend 增量 0；空 filter 才会被挂起——初测 FAIL 是假阴性）；**T-H3-2 PASS**（息屏下 `newDirectConnect(mac,true,rssi)` 直连→auth 成功；T-D4 隐式扫描连接 FAIL）；**T-D2 PASS**（连接态息屏 10 min，RSSI 591 样本）。
   - **`docs/14` v0.7.6**：用词「人已离开」、认车 service UUID 必须 + autoMac manufacturer data、全锚点化阈值（只暴露 `UNLOCK_FIRE`/`LOCK_FIRE`）、离群门 A 案（v0.7.1）、实测解锁预算（v0.7.2）、PULL 确认门方案 A（v0.7.3）、§4.6 门边优先（v0.7.4 强信号打断对 PI 与 LINK 同等生效；unlock-fail 冷却限频）、§8.1 锁态联动（`manual_lock` 四条件）、§4.7 使用记录（5 s 快照 / 按天滚动）、v0.7.5 不杀 App 红线 / 事件驱动 CONNECT / §4.6.1 30 s 冷却说明、**v0.7.6 不得把官方 App 拉到前台（后台 `bindService` 拉起/唤醒，无 Activity）+ 常驻 FGS 修 ArmGate 后台无传感器 + §6.2 方案对比实测 + SC-53/SC-54**、**v0.7.7 壳线程 CPU 根因 / 绑定看门狗 / LAUNCHED 会话丢失恢复与释放 + SC-55..SC-57**、**v0.7.8 鉴权态释放统一覆盖 ARMED/NEAR/LAUNCHED + SC-58（代码 + 单测；真机复测待做）**、SC-31..SC-58。
-  - **`docs/15`**：第 1 步实现记录（G v0.2 类结构 20 类 / FSM 对照 / 模块 v0.9–v0.10 事件与权限 / 主机单测 236 PASS / 3T 实测记录（含 §5.10 20:53 真实场景、§5.11 21:12 失败原因、§5.12 v0.7.4 回归、§5.13 v0.7.5 回归、§5.14 v0.7.6 后台绑定 + 常驻 FGS 回归、§5.15 v0.7.7 真车回归、§5.16 v0.7.8 装机 + SC-58 真机注入回归 PASS + SC-55 模拟 PASS + 无线 adb/captive portal/NUD 核查 + 还原命令、§5.17 v0.7.9 02:11 解锁灵敏度记录（含原始日志）+ rt_state 持久化修复/验证、§5.18 v0.8.0 合包 v0.11 + 3T 冒烟 + 小米 13 装机要点）与未完成项）。
+  - **`docs/15`**：第 1 步实现记录（G v0.2 类结构 20 类 / FSM 对照 / 模块 v0.9–v0.10 事件与权限 / 主机单测 236 PASS / 3T 实测记录（含 §5.10 20:53 真实场景、§5.11 21:12 失败原因、§5.12 v0.7.4 回归、§5.13 v0.7.5 回归、§5.14 v0.7.6 后台绑定 + 常驻 FGS 回归、§5.15 v0.7.7 真车回归、§5.16 v0.7.8 装机 + SC-58 真机注入回归 PASS + SC-55 模拟 PASS + 无线 adb/captive portal/NUD 核查 + 还原命令、§5.17 v0.7.9 02:11 解锁灵敏度记录（含原始日志）+ rt_state 持久化修复/验证、§5.18 v0.8.0 合包 v0.11 + 3T 冒烟 + 小米 13 装机要点、§5.19 HyperOS 适配事实 + CDM 实验 v0.12、§5.20 v0.13 CDM 自管关联修复 + 脱敏与防泄漏闸门、§5.21 v0.14 device profile WATCH、§5.22 v0.15 observe 权限 + `CDM onDeviceAppeared` 首次出现）与未完成项）。
 - 最终验证机 **小米 13**（Android 17 / KernelSU）——全部在 3T 跑通后才上，现在不碰。
 - 官方原包：`approach_unlock_20261223/apk/byd_official_9.19.0_vc590.apk`（minSdk=24 / target 35 / arm64-v8a）。
 
@@ -57,25 +57,18 @@ docs/10-3T刷Android15-E2E3通过.md     刷 Android 15 后 E2/E3 通过（BLE �
 docs/11-Android15-非安全环境弹窗与属性伪装.md   bouncy SDK 检测定位；最终用 ezme-nodebug 模块
 docs/12-20261225-收尾汇总与交接.md    12-25 00:32 收尾汇总（时间线 / 设备状态 / 改动台账 / 下一步）
 docs/13-Android15-H3实验模块v0.4.md  9.19 源码结论 + 命令通道/实验 + H3 跑通记录 + 第 0 步三关（§13–17，含 T-D1-IDLE）；文件名沿用，内容持续追加
-docs/14-守候端设计规格.md       ★ 守候端设计规格（Draft v0.8.0：锚点化阈值 / 门边优先（PI+LINK） / 锁态联动 / 「人已离开」语义 / PULL 确认门 / 使用记录 / 不杀 App 红线 / 事件驱动 CONNECT / 后台拉起不前台 + 常驻 FGS / 鉴权态统一释放 / rt_state 持久化 / 合包单 APK v0.11）
-docs/15-第1步守候端G与模块v0.9实现.md  ★ 第 1 步实现记录（G 合包 v0.11 [G+BydProxMod] + 模块 v0.9.x–v0.10 历史 + 单测 236 + 3T 实测（含 §5.10–5.18）+ 未完成项）
+docs/14-守候端设计规格.md       ★ 守候端设计规格（Draft v0.8.4：锚点化阈值 / 门边优先（PI+LINK） / 锁态联动 / 「人已离开」语义 / PULL 确认门 / 使用记录 / 不杀 App 红线 / 事件驱动 CONNECT / 后台拉起不前台 + 常驻 FGS / 鉴权态统一释放 / rt_state 持久化 / 合包单 APK / HyperOS 适配 + CDM v0.12–v0.15）
+docs/15-第1步守候端G与模块v0.9实现.md  ★ 第 1 步实现记录（合包 G [G+BydProxMod] + 模块 v0.9.x–v0.10 历史 + 单测 236 + 3T 实测（含 §5.10–5.18）+ 小米 13/HyperOS 与 CDM（§5.19–5.22）+ 未完成项）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
 docs/evidence/                  小体量结论证据（T-D1-IDLE 摘要/日志，已脱敏）；大证据与截图在 <LOCAL>/（不入库），清单见其 README
 components/lsp_module/          BydProxMod 模块源码（v0.11 已并入合包 app；独立 build.sh/旧 v0.10 APK 仅留档，3T/小米13 统一用合包 APK）
-components/guard_app/           ★ 合包 v0.11（com.byd.proxguard：守候端 G src/ 20 类 + LSPosed 模块 `../lsp_module`；manifest 含 xposed 声明与 CMD 权限；build.sh 合并构建；test/ 主机单测 236 PASS；`GUARD_DEBUG=1` 为调试构建）
+components/guard_app/           ★ 合包 v0.15（com.byd.proxguard：守候端 G src/ 20 类 + LSPosed 模块 `../lsp_module`；manifest 含 xposed 声明、CMD 权限与 CDM 声明；build.sh 合并构建；test/ 主机单测 236 PASS；`GUARD_DEBUG=1` 为调试构建）
 components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
 components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）
 <LOCAL>/                         （gitignore，不入库）本地私有证据/截图/原始日志/临时产物
 ```
 
-## 仓库卫生约定（公开仓库）
-
-- **不提交的东西一律放 `<LOCAL>/`**（已 gitignore）：大证据（原始日志、截图）、临时产物、评审交接文档等。`docs/evidence/` 只留小体量、已脱敏的结论证据。
-- **占位符**：文档/代码不写真实 MAC、adb 序列号、局域网 IP、用户名与本机绝对路径；统一用 `<CAR_MAC>`、`<CAR_MAC_HEX>`、`<MFR_ID>`、`<MFR_DATA>`、`<ADB_SERIAL>`、`<PHONE_IP>:<PORT>`、`<HOME>`、`<TOOLS>`、`<WORKSPACE>`、`<LOCAL>`（本地私有目录，已 gitignore）、`<REPO>`、`<USER>`（含义见 `docs/evidence/README.md`）。
-- **构建必填环境变量**：`ANDROID_SDK`、`JDK_HOME`、`BYDPROX_KEY`（PKCS12 密钥库路径，仓库外）、`BYDPROX_KEYPASS`（口令，缺失即报错；**不写入任何文件**）。`components/*/build.sh` 无默认口令。
-- **口令轮换 + 历史清理现状**：签名密钥口令已于 2026-12-25 轮换；2026-12-25 曾对全历史做过一次重写清理，但 12-26 新提交又带入了真实设备/路径值——**当前 HEAD 已统一脱敏为占位符**（`<USER>`/`<HOME>`/`<WORKSPACE>`/`<LAN_IP>:<PORT>`/`<CAR_MAC>`/`<ADB_SERIAL>`/`<LOCAL>`）；**历史提交中的旧真实值尚未重写**（是否 `filter-repo` + force push 待用户决定）。
-- 构建产物（`components/*/build/`、`*.idsig`）与 `.bak*` 备份不入库。
-- **防泄漏闸门**：`bash scripts/hygiene_check.sh`（正则扫描 tracked/暂存文件中的真实 IPv4、MAC、Windows 用户目录路径、8 位 hex 序列、本地私有目录记号；命中即列出文件:行并 exit 1）；本地启用 `git config core.hooksPath .githooks` 让 pre-commit 调用（`--staged`），CI 用同一脚本（`.github/workflows/hygiene.yml`）。纪律：文档/STATE/README 只用占位符（`<USER>`/`<HOME>`/`<LAN_IP>:<PORT>`/`<CAR_MAC>`/`<ADB_SERIAL>`/`<LOCAL>`/`<WORKSPACE>`），现场原文只进 `<LOCAL>/`。
+贡献、开发环境与仓库卫生约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 许可证与免责
 Copyright (C) 2026 JellyPoi. 本项目采用 **GPL-3.0**（见 `LICENSE`）。
