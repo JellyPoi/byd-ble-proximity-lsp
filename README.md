@@ -1,6 +1,6 @@
 # 比亚迪蓝牙钥匙「靠近解锁 / 离开上锁」— 路线二：官方原签包 + LSPosed 模块（探索中）
 
-> **状态：第 1 步实现中（2026-12-26 03:45）：守候端与 LSPosed 模块已合包为单一 APK `com.byd.proxguard` **v0.11**（versionCode 11；G + BydProxMod，`xposed_init`/MODVER=0.11，签名 bydprox.p12；docs/14 v0.8.0）。主机单测 236 PASS；3T 已换装合并版并冒烟 PASS（注入 HELLO modver=0.11/hooks=ready、后台 bindService 无 Activity、SC-42+44/47/49 等价/58①②③ 注入、usage/rt_state 正常，G 保持 enabled 长采）；用户可拿 `<HOME>\WorkBuddy\2026-09-17-19-10-58\ProxGuard-v0.11.apk`（release）；**小米 13（E7）待用户安装后做六关验证**。详见 `STATE.md` 顶部、`docs/14` v0.8.0、`docs/15` §5.10–5.18。**（UI 轮 v0.8.1 待做：省电适配「忽略电池优化」弹窗 + 手动设置引导页；多方法自动探测仅记提案暂不做；小米 13 电池优化白名单已含本包、standby bucket=5 ACTIVE，但 HyperOS 息屏仍 suspend 扫描待 UI 轮处理） **（2026-12-26 04:55 追加：小米 13/HyperOS 适配事实——息屏 MiuiScanManager 停第三方扫描、WakePathChecker 自启动拦冷 bindService；已构建并给 Mi13 装 v0.12 CDM 实验版 `_local/ProxGuard-v0.12-release.apk`，待用户关联车辆+开自启动后验证）**
+> **状态：第 1 步实现中（2026-12-26 03:45）：守候端与 LSPosed 模块已合包为单一 APK `com.byd.proxguard` **v0.11**（versionCode 11；G + BydProxMod，`xposed_init`/MODVER=0.11，签名 bydprox.p12；docs/14 v0.8.0）。主机单测 236 PASS；3T 已换装合并版并冒烟 PASS（注入 HELLO modver=0.11/hooks=ready、后台 bindService 无 Activity、SC-42+44/47/49 等价/58①②③ 注入、usage/rt_state 正常，G 保持 enabled 长采）；用户可拿 `<WORKSPACE>\ProxGuard-v0.11.apk`（release）；**小米 13（E7）待用户安装后做六关验证**。详见 `STATE.md` 顶部、`docs/14` v0.8.0、`docs/15` §5.10–5.18。**（UI 轮 v0.8.1 待做：省电适配「忽略电池优化」弹窗 + 手动设置引导页；多方法自动探测仅记提案暂不做；小米 13 电池优化白名单已含本包、standby bucket=5 ACTIVE，但 HyperOS 息屏仍 suspend 扫描待 UI 轮处理） **（2026-12-26 04:55 追加：小米 13/HyperOS 适配事实——息屏 MiuiScanManager 停第三方扫描、WakePathChecker 自启动拦冷 bindService；已构建并给 Mi13 装 v0.12 CDM 实验版 `<LOCAL>/ProxGuard-v0.12-release.apk`，待用户关联车辆+开自启动后验证）**
 > 性质：非官方个人技术研究；仅在自有车辆/自有设备上测试。
 
 ## 与前身方案的区别
@@ -60,21 +60,22 @@ docs/13-Android15-H3实验模块v0.4.md  9.19 源码结论 + 命令通道/实验
 docs/14-守候端设计规格.md       ★ 守候端设计规格（Draft v0.8.0：锚点化阈值 / 门边优先（PI+LINK） / 锁态联动 / 「人已离开」语义 / PULL 确认门 / 使用记录 / 不杀 App 红线 / 事件驱动 CONNECT / 后台拉起不前台 + 常驻 FGS / 鉴权态统一释放 / rt_state 持久化 / 合包单 APK v0.11）
 docs/15-第1步守候端G与模块v0.9实现.md  ★ 第 1 步实现记录（G 合包 v0.11 [G+BydProxMod] + 模块 v0.9.x–v0.10 历史 + 单测 236 + 3T 实测（含 §5.10–5.18）+ 未完成项）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
-docs/evidence/                  小体量结论证据（T-D1-IDLE 摘要/日志，已脱敏）；大证据与截图在 _local/（不入库），清单见其 README
+docs/evidence/                  小体量结论证据（T-D1-IDLE 摘要/日志，已脱敏）；大证据与截图在 <LOCAL>/（不入库），清单见其 README
 components/lsp_module/          BydProxMod 模块源码（v0.11 已并入合包 app；独立 build.sh/旧 v0.10 APK 仅留档，3T/小米13 统一用合包 APK）
 components/guard_app/           ★ 合包 v0.11（com.byd.proxguard：守候端 G src/ 20 类 + LSPosed 模块 `../lsp_module`；manifest 含 xposed 声明与 CMD 权限；build.sh 合并构建；test/ 主机单测 236 PASS；`GUARD_DEBUG=1` 为调试构建）
 components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
 components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）
-_local/                         （gitignore，不入库）本地私有证据/截图/原始日志/临时产物
+<LOCAL>/                         （gitignore，不入库）本地私有证据/截图/原始日志/临时产物
 ```
 
 ## 仓库卫生约定（公开仓库）
 
-- **不提交的东西一律放 `_local/`**（已 gitignore）：大证据（原始日志、截图）、临时产物、评审交接文档等。`docs/evidence/` 只留小体量、已脱敏的结论证据。
-- **占位符**：文档/代码不写真实 MAC、adb 序列号、局域网 IP、用户名与本机绝对路径；统一用 `<CAR_MAC>`、`<CAR_MAC_HEX>`、`<MFR_ID>`、`<MFR_DATA>`、`<ADB_SERIAL>`、`<PHONE_IP>:<PORT>`、`<HOME>`、`<TOOLS>`、`<WORKSPACE>`、`<REPO>`、`<USER>`（含义见 `docs/evidence/README.md`）。
+- **不提交的东西一律放 `<LOCAL>/`**（已 gitignore）：大证据（原始日志、截图）、临时产物、评审交接文档等。`docs/evidence/` 只留小体量、已脱敏的结论证据。
+- **占位符**：文档/代码不写真实 MAC、adb 序列号、局域网 IP、用户名与本机绝对路径；统一用 `<CAR_MAC>`、`<CAR_MAC_HEX>`、`<MFR_ID>`、`<MFR_DATA>`、`<ADB_SERIAL>`、`<PHONE_IP>:<PORT>`、`<HOME>`、`<TOOLS>`、`<WORKSPACE>`、`<LOCAL>`（本地私有目录，已 gitignore）、`<REPO>`、`<USER>`（含义见 `docs/evidence/README.md`）。
 - **构建必填环境变量**：`ANDROID_SDK`、`JDK_HOME`、`BYDPROX_KEY`（PKCS12 密钥库路径，仓库外）、`BYDPROX_KEYPASS`（口令，缺失即报错；**不写入任何文件**）。`components/*/build.sh` 无默认口令。
-- **口令轮换 + 历史清理**：签名密钥口令已于 2026-12-25 轮换；同日本仓库全历史已重写清理（旧口令、真实 MAC/序列号/内网 IP/用户名/本机路径已换为占位符，历史中的大截图/证据与构建产物已剔除），旧口令不再存在于任何提交。
+- **口令轮换 + 历史清理现状**：签名密钥口令已于 2026-12-25 轮换；2026-12-25 曾对全历史做过一次重写清理，但 12-26 新提交又带入了真实设备/路径值——**当前 HEAD 已统一脱敏为占位符**（`<USER>`/`<HOME>`/`<WORKSPACE>`/`<LAN_IP>:<PORT>`/`<CAR_MAC>`/`<ADB_SERIAL>`/`<LOCAL>`）；**历史提交中的旧真实值尚未重写**（是否 `filter-repo` + force push 待用户决定）。
 - 构建产物（`components/*/build/`、`*.idsig`）与 `.bak*` 备份不入库。
+- **防泄漏闸门**：`bash scripts/hygiene_check.sh`（正则扫描 tracked/暂存文件中的真实 IPv4、MAC、Windows 用户目录路径、8 位 hex 序列、本地私有目录记号；命中即列出文件:行并 exit 1）；本地启用 `git config core.hooksPath .githooks` 让 pre-commit 调用（`--staged`），CI 用同一脚本（`.github/workflows/hygiene.yml`）。纪律：文档/STATE/README 只用占位符（`<USER>`/`<HOME>`/`<LAN_IP>:<PORT>`/`<CAR_MAC>`/`<ADB_SERIAL>`/`<LOCAL>`/`<WORKSPACE>`），现场原文只进 `<LOCAL>/`。
 
 ## 许可证与免责
 Copyright (C) 2026 JellyPoi. 本项目采用 **GPL-3.0**（见 `LICENSE`）。

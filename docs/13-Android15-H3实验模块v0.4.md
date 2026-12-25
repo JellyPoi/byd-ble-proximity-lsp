@@ -256,7 +256,7 @@ CMD rx: connect → H3 connect requestConnect(newImExplicitConnect) -> true
 
 ## 18. 车边锁态实测（v0.8 / A7 需求）— **已完成（2026-12-25 06:59–07:01，3T）**
 
-**结论速览**（模块 v0.8，main 进程 pid 16006；原始模块日志 `_local/evidence/td_lockquery_raw_20261225.log`，脱敏摘要 `docs/evidence/td_lockquery_summary.md`）：
+**结论速览**（模块 v0.8，main 进程 pid 16006；原始模块日志 `<LOCAL>/evidence/td_lockquery_raw_20261225.log`，脱敏摘要 `docs/evidence/td_lockquery_summary.md`）：
 
 1. **锁态回包延迟**：`AUTH_OK` 自动查询 07:00:19.916 发出 → 首帧回调 07:00:21.773（`dt=1858ms`，但该帧是全 0 占位 `lock=-1`）→ 真实锁态 `lock=2` 于 07:00:21.887 到（查询后 ~1.97 s）；`CMD lockstate` 查询 `dt=1132ms`。均 ≤3 s。
 2. **查询前 `mCarConditionStatus` 缓存**：AUTH_OK 后首次查询前 `cached=null`（此前无缓存）；之后 `CMD lockstate` 时 `cached=lock{LF=2,...,Rear=2}`（已有缓存值）。

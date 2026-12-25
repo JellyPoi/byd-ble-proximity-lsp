@@ -1,0 +1,13 @@
+name: hygiene
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Leak-prevention hygiene check
+        run: bash scripts/hygiene_check.sh
