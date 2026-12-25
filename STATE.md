@@ -1,6 +1,12 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 01:45 更新，详见 docs/13 §13–18、docs/14 v0.7.8、docs/15 §5.10–5.16）
+## ★ 当前状态（2026-12-26 02:00 更新，详见 docs/13 §13–18、docs/14 v0.7.8、docs/15 §5.10–5.16）
+
+- **02:00 v0.7.8 收尾：SC-55 看门狗真机模拟 PASS + captive portal 国内 204 已验生效（network 112 VALIDATED 404 ms）+ 设备收敛 IDLE；待办仅剩 NUD flag 自然验证/真车解锁/熄屏步数/无模块对照**：
+  - **captive portal 生效验证**：01:46:08 network 111（01:34:12 建、早于 01:37 设置）又发生一次 `Network disconnected. Disabling adbwifi`；01:46:11 重连建 network 112（此时 MIUI 204 URL + flag=true 已生效）：`dumpsys connectivity` `firstValidated` 较 `created` 仅 404 ms（对照 network 111：https/fallback 各 10 s 超时 → `isPartialConnectivity()=true Time=23071ms`），`NetworkCapabilities … VALIDATED` 且**无 `PARTIAL_CONNECTIVITY`** → 国内 204 生效；adbwifi 随 Wi-Fi 重连自动恢复、端口变 43292（mDNS 重试可连）。NUD flag `true`，network 112 的 monitor 读的是新值；`to be ignored` 待下次自然 organic NUD 失败验证。
+  - **SC-55 看门狗真机模拟 PASS（01:53:58–01:54:18，`_local/sc55b.sh`，BT on/scan_off，G 在 ARMED、会话已死）**：注入 `pi -80` → `PULL confirm rssi=-80 prev=-127 (>=CONNECT_GATE)` → `-> NEAR (bg launch)` → `bg launch (PULL rssi=-80) attempt=1/5 … bindService`(01:53:58.295/.326)；脚本 root `kill -STOP` 新 BYD pid 11517（`State: T (stopped)`）→ 无回调/无 HELLO；+3 s/+8 s `already bound (waiting), wait HELLO`；**01:54:14.175 `bg launch: bind watchdog 15s (no onServiceConnected/HELLO) -> unbind + rebind`** → `bg release: unbind … (bind watchdog timeout)` → `bg launch (bind watchdog rebind): bindService(…) requested` → retry 3 `already bound (waiting)`；清理（`kill -CONT` + 测试侧 `am force-stop`）→ `bg launch: binding died -> drop binding` → `bg release: unbind … (binding died)`；结束 `state=IDLE ARMED bg=none`。（教训：脚本须 `su -c kill`；需经 PULL 重置 nearFlow，直接 `state=NEAR` 会 attempt=4/5 走 pidof→COOLDOWN 抢占；副作用 `mLastError` 残留「模块未加载…」为模拟文案。）
+  - **最终设备状态（01:54:40）**：G v0.7.8 pid 4583，`state=IDLE ARMED`、`bg=none`、`bt=on`、`scan=off`（IDLE 正常停扫）、FGS `isForeground=true foregroundId=2 types=0x10`、`ArmGate has sensor access: true`/`get-uid-state=active`、network 112 `VALIDATED`、`mWakefulness=Dozing`、BYD 无残留（`nobyd`）、`usage-20261226.log` 4493 行续写。证据 `_local/guard_final_0155.log`、`_local/usage_final_0155.log`、`_local/sc55b.sh`。
+  - **仍待**：① NUD flag 自然故障 `to be ignored`；② 真车解锁（LINK ≥ -75）；③ 熄屏 Doze 实走步数（01:34:23 `motion (steps+3)` 时屏亮）；④ 无模块对照；⑤ 锚点先不动。
 
 - **01:45 v0.7.8 真机 SC-58 回归 PASS（3 路径注入）+ 无线 adb 重连（端口 39774）+ captive portal 改国内 204 / NUD flag 已设（下次重连生效）**：
   - **无线 adb 复核（用户 01:29 指出手机侧正常）**：01:21 后不可达真因 = TP-LINK_101 2.4G 中继丢包（host 在 `Poi_5G` 5 GHz WPA3、3T 不支持；01:35 host ping 手机 12 包丢 7 = 58%，ping 网关 0% 丢包）+ 01:34:12 Wi-Fi 重连（network 111）后无线调试端口变 **39774**（旧 43403/38485 已 refuse）；手机 UI 的 Wi-Fi/无线调试显示正常；重试 mDNS 得到 39774 → `adb connect <LAN_IP>:<PORT>` 成功（本轮用该 serial）。
