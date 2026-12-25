@@ -93,12 +93,11 @@ public final class GuardEngine {
     private long mLastPreheatAt = 0;
 
     // PI samples
-    private final ArrayList<Integer> mPiWin = new ArrayList<Integer>();
+    private final PiGate mPiGate = new PiGate();
     private long mLastPiAt = 0;
     private long mLastPiRawAt = 0;
     private int mLastPiRssi = -127;
     private long mScanStartedAt = 0;
-    private boolean mOutlierHold = false;
     private boolean mGapLogged = false;
     private int mPiWeakStreak = 0;
     private int mPiNearStreak = 0;
@@ -690,9 +689,8 @@ public final class GuardEngine {
             long gap = now - ref;
             if (gap >= Thresholds.PI_NO_SAMPLE_GAP && !mGapLogged) {
                 mGapLogged = true;
-                mPiWin.clear();
+                mPiGate.clear();
                 mPiWeakStreak = 0;
-                mOutlierHold = false;
                 GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000) + "s: clear window only (not LEFT, no re-arm)");
                 if (mState == ST_WATCH_LEFT && mLinkLost) {
                     onLeftConfirmed(now, "no-sample-fallback");
@@ -977,40 +975,34 @@ public final class GuardEngine {
         if (mLastPiAt > 0 && now - mLastPiAt < Thresholds.PI_DEDUP_MS && mLastPiRssi > -127) {
             if (rssi > mLastPiRssi) {
                 mLastPiRssi = rssi;
-                if (!mPiWin.isEmpty()) mPiWin.set(mPiWin.size() - 1, rssi);
+                mPiGate.replaceLast(rssi);
                 mLastPiRawAt = now;
-                GuardLog.i("PI " + src + " merge-cluster rssi=" + rssi + " med=" + piMed());
+                GuardLog.i("PI " + src + " merge-cluster rssi=" + rssi + " med=" + mPiGate.median());
                 evaluatePi(rssi, now, false);
             } else {
                 mLastPiRawAt = now;
             }
             return;
         }
-        int med = piMed();
-        if (mPiWin.size() >= 3 && Math.abs(rssi - med) > Thresholds.OUTLIER_DB) {
-            mOutlierHold = true;
-            GuardLog.w("OUTLIER rssi=" + rssi + " med=" + med + " (>" + Thresholds.OUTLIER_DB + "dB) dropped");
-            return;
-        }
-        if (mOutlierHold) {
-            if (Math.abs(rssi - med) <= Thresholds.OUTLIER_RECOVER_DB) {
-                mOutlierHold = false;
-                mLastPiAt = now;
-                mLastPiRssi = rssi;
-                mLastPiRawAt = now;
-                addPiWin(rssi);
-                GuardLog.i("OUTLIER recover rssi=" + rssi + " med=" + piMed() + " (window only)");
-            } else {
-                GuardLog.w("OUTLIER hold rssi=" + rssi + " med=" + med + " dropped");
-            }
+        int act = mPiGate.feed(rssi);
+        if (act == PiGate.ACT_DROP) {
+            GuardLog.w("OUTLIER rssi=" + rssi + " med=" + mPiGate.median() + " (> " + Thresholds.OUTLIER_DB
+                    + "dB) dropped hold=" + mPiGate.isHold() + " lastRejected=" + mPiGate.lastRejected());
             return;
         }
         mLastPiAt = now;
         mLastPiRssi = rssi;
         mLastPiRawAt = now;
         mGapLogged = false;
-        addPiWin(rssi);
-        GuardLog.i("PI " + src + " rssi=" + rssi + " med=" + piMed() + " n=" + mPiWin.size());
+        if (act == PiGate.ACT_RECOVER) {
+            GuardLog.i("OUTLIER recover rssi=" + rssi + " med=" + mPiGate.median() + " n=" + mPiGate.size()
+                    + " (window only, no trigger)");
+            return;
+        }
+        if (act == PiGate.ACT_SHIFT) {
+            GuardLog.i("OUTLIER level-shift rssi=" + rssi + " -> window reset, med=" + mPiGate.median() + " (may trigger)");
+        }
+        GuardLog.i("PI " + src + " rssi=" + rssi + " med=" + mPiGate.median() + " n=" + mPiGate.size());
         evaluatePi(rssi, now, true);
     }
 
@@ -1023,7 +1015,7 @@ public final class GuardEngine {
             if (rssi >= mTh.unlockFire) mPiNearStreak++;
             else mPiNearStreak = 0;
         }
-        int med = piMed();
+        int med = mPiGate.median();
         if (!mUnlockArmed) {
             if (!connected && isNew && mPiWeakStreak >= 3) {
                 GuardLog.i("LEFT_PI: 3 samples <= " + mTh.lockPrep + " (med=" + med + ")");
@@ -1109,22 +1101,8 @@ public final class GuardEngine {
         }
     }
 
-    private void addPiWin(int rssi) {
-        mPiWin.add(rssi);
-        while (mPiWin.size() > 3) mPiWin.remove(0);
-    }
-
-    private int piMed() {
-        int n = mPiWin.size();
-        if (n == 0) return 0;
-        int[] v = new int[n];
-        for (int i = 0; i < n; i++) v[i] = mPiWin.get(i);
-        return Thresholds.median(v, n);
-    }
-
     private void clearPiWindow() {
-        mPiWin.clear();
-        mOutlierHold = false;
+        mPiGate.clear();
         mPiWeakStreak = 0;
         mPiNearStreak = 0;
         mLastPiAt = 0;
@@ -1983,7 +1961,7 @@ public final class GuardEngine {
                 .append(" rssiMon=").append(mRssiMon).append(" avg=").append(String.format("%.1f", mAvg)).append(" n=").append(mSampleN);
         sb.append('\n');
         sb.append("PI: last=").append(mLastPiAt > 0 ? (mLastPiRssi + " (" + ((now - mLastPiAt) / 1000) + "s)") : "-")
-                .append(" med=").append(piMed()).append(" n=").append(mPiWin.size())
+                .append(" med=").append(mPiGate.median()).append(" n=").append(mPiGate.size())
                 .append(" scan=").append(mScan != null && mScan.isPiScanning() ? "on" : "off");
         sb.append('\n');
         sb.append("LINK: last=").append(mLastLinkAt > 0 ? (mLastLinkRssi + " (" + ((now - mLastLinkAt) / 1000) + "s)") : "-")

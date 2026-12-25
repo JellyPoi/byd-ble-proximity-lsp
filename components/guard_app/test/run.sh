@@ -10,5 +10,6 @@ J="${JDK_HOME:+$JDK_HOME/bin/}java"
 "$JC" -encoding UTF-8 -d "$OUT" \
   "$ROOT/src/com/byd/proxguard/Thresholds.java" \
   "$ROOT/src/com/byd/proxguard/LockRules.java" \
+  "$ROOT/src/com/byd/proxguard/PiGate.java" \
   "$DIR/GuardLogicTest.java"
 "$J" -cp "$OUT" com.byd.proxguard.GuardLogicTest

@@ -106,6 +106,94 @@ public final class GuardLogicTest {
         eq("retry after 3", LockRules.amStartRetryDelayMs(3), 8000);
         eq("retry after 4 (give up wait)", LockRules.amStartRetryDelayMs(4), 8000);
 
+        // ---- PiGate: outlier gate plan A (docs/14 s4.2 v0.7.1) ----
+        // no history (<3): never outlier
+        PiGate g = new PiGate();
+        eq("pi first", g.feed(-90), PiGate.ACT_ACCEPT);
+        eq("pi second", g.feed(-92), PiGate.ACT_ACCEPT);
+        eq("pi third", g.feed(-88), PiGate.ACT_ACCEPT);
+        eq("pi size3", g.size(), 3);
+        eq("pi med3", g.median(), -90);
+
+        // slow walk (<=10 dB/step) unchanged: all accepted, no hold
+        PiGate slow = new PiGate();
+        int[] walk = {-95, -90, -85, -80, -75, -70, -65, -60};
+        for (int i = 0; i < walk.length; i++) {
+            int a = slow.feed(walk[i]);
+            check("slow walk step " + i + " accepted (act=" + a + ")", a == PiGate.ACT_ACCEPT);
+            check("slow walk step " + i + " not hold", !slow.isHold());
+        }
+
+        // plan A case 1: -90 x3 -> -70 (rejected) -> -76 (level shift, may trigger)
+        PiGate s1 = new PiGate();
+        s1.feed(-90); s1.feed(-90); s1.feed(-90);
+        eq("A1 -70 rejected", s1.feed(-70), PiGate.ACT_DROP);
+        check("A1 hold", s1.isHold());
+        eq("A1 lastRejected", s1.lastRejected(), -70);
+        eq("A1 old window kept med", s1.median(), -90);
+        eq("A1 -76 level shift (trigger)", s1.feed(-76), PiGate.ACT_SHIFT);
+        check("A1 hold cleared", !s1.isHold());
+        eq("A1 window reset to -76", s1.median(), -76);
+        eq("A1 window size 1", s1.size(), 1);
+        eq("A1 next -74 accepted", s1.feed(-74), PiGate.ACT_ACCEPT);
+        eq("A1 med after -74", s1.median(), -75);
+
+        // plan A case 2: -90 x3 -> -70 -> -65 (level shift)
+        PiGate s2 = new PiGate();
+        s2.feed(-90); s2.feed(-90); s2.feed(-90);
+        eq("A2 -70 rejected", s2.feed(-70), PiGate.ACT_DROP);
+        eq("A2 -65 level shift", s2.feed(-65), PiGate.ACT_SHIFT);
+        eq("A2 med -65", s2.median(), -65);
+        eq("A2 size 1", s2.size(), 1);
+
+        // single outlier -58 -> -80 (recover: window only, NO trigger; recovery gate widened to 12)
+        PiGate s3 = new PiGate();
+        s3.feed(-85); s3.feed(-85); s3.feed(-85);
+        eq("R -58 rejected", s3.feed(-58), PiGate.ACT_DROP);
+        eq("R -80 recovery (no trigger)", s3.feed(-80), PiGate.ACT_RECOVER);
+        check("R hold cleared", !s3.isHold());
+        eq("R window size 3", s3.size(), 3);
+        eq("R med still -85", s3.median(), -85);
+
+        // recovery gate now +/-12 (was +/-6): -80 vs old med -90 is 10 dB -> recovery allowed
+        PiGate s3b = new PiGate();
+        s3b.feed(-90); s3b.feed(-90); s3b.feed(-90);
+        eq("R2 -70 rejected", s3b.feed(-70), PiGate.ACT_DROP);
+        eq("R2 -80 recover (10dB <= 12)", s3b.feed(-80), PiGate.ACT_RECOVER);
+        check("R2 hold cleared", !s3b.isHold());
+
+        // reverse outlier while holding: no shift, lastRejected updated, window unchanged
+        PiGate s4 = new PiGate();
+        s4.feed(-90); s4.feed(-90); s4.feed(-90);
+        eq("V -70 rejected", s4.feed(-70), PiGate.ACT_DROP);
+        eq("V reverse -105 rejected", s4.feed(-105), PiGate.ACT_DROP);
+        check("V still hold", s4.isHold());
+        eq("V lastRejected updated to -105", s4.lastRejected(), -105);
+        eq("V window unchanged med", s4.median(), -90);
+        eq("V window size 3", s4.size(), 3);
+        // now -70 is opposite to lastRejected(-105) -> still dropped (lastRejected becomes -70)
+        eq("V -70 vs lastRejected -105 dropped", s4.feed(-70), PiGate.ACT_DROP);
+        eq("V lastRejected now -70", s4.lastRejected(), -70);
+
+        // reverse outlier as the first drop: window [-90x3], -105 first rejected -> -70 reverse -> drop
+        PiGate s4b = new PiGate();
+        s4b.feed(-90); s4b.feed(-90); s4b.feed(-90);
+        eq("V2 -105 rejected", s4b.feed(-105), PiGate.ACT_DROP);
+        eq("V2 lastRejected -105", s4b.lastRejected(), -105);
+        eq("V2 -70 opposite side dropped", s4b.feed(-70), PiGate.ACT_DROP);
+        eq("V2 med unchanged", s4b.median(), -90);
+
+        // cluster merge replaceLast
+        PiGate s5 = new PiGate();
+        s5.feed(-90);
+        s5.replaceLast(-80);
+        eq("merge replaceLast med", s5.median(), -80);
+
+        // clear resets everything
+        s5.clear();
+        eq("clear size", s5.size(), 0);
+        check("clear hold", !s5.isHold());
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }
