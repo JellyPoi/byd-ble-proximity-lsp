@@ -55,6 +55,13 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // v0.7.6: whenever the UI is visible and the guard is enabled, make sure the persistent FGS runs.
+        if (mEng != null && mEng.isEnabled()) GuardKeepService.start(this);
+    }
+
+    @Override
     protected void onDestroy() {
         mUi.removeCallbacks(mRefresh);
         super.onDestroy();
@@ -120,6 +127,8 @@ public class MainActivity extends Activity {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if (mRefreshing) return;
+                // v0.7.6: FGS must be started from this visible UI (Android 15 rejects background FGS start).
+                if (isChecked) GuardKeepService.start(MainActivity.this);
                 mEng.setEnabled(isChecked);
             }
         });

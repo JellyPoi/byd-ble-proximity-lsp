@@ -22,6 +22,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- v0.7.6: package visibility for bindService to BYD's exported BleICCEService (background launch, no Activity) -->
+    <queries>
+        <package android:name="com.byd.aeri.caranywhere" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:label="ProxGuard">
@@ -73,6 +78,12 @@
 
         <service
             android:name=".GuardFgsService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- v0.7.6: persistent FGS while guard enabled (keeps ArmGate sensor access in background) -->
+        <service
+            android:name=".GuardKeepService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
     </application>

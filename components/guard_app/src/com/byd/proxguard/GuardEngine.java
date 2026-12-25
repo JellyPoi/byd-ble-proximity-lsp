@@ -5,15 +5,18 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationManager;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelUuid;
 import android.os.PowerManager;
@@ -37,7 +40,11 @@ public final class GuardEngine {
 
     private static final String ACTION_CMD = "com.byd.proxmod.CMD";
     private static final String PKG_APP = "com.byd.aeri.caranywhere";
-    private static final String ACT_MAIN = "com.byd.aeri.caranywhere/com.byd.aeri.splash.module_splash.activity.SeaLaunchActivity";
+    // v0.7.6 red line (user 22:59): NEVER bring the official App to the foreground.
+    // Background launch = bind to an exported BYD service (BleICCEService: FGS-declared, onBind harmless,
+    // no onStartCommand -> no notification); fallback = root am start-foreground-service to the same service.
+    private static final String BG_SVC_CLS = "com.byd.aeri.nfc.uwb.icce.BleICCEService";
+    private static final String BG_SVC = PKG_APP + "/" + BG_SVC_CLS;
 
     private static volatile GuardEngine sInst = null;
     private static final SecureRandom RND = new SecureRandom();
@@ -155,7 +162,13 @@ public final class GuardEngine {
     private boolean mChanReady = false;       // CHAN_READY seen for the current CONNECT
     private long mDeferConnectUntil = 0;      // defer G CONNECT while official App's own connect is in flight
     private long mLastDeferLogAt = 0;
-    private long mLastWakeAt = 0;             // am start wake throttle (frozen/unresponsive App)
+    private long mLastWakeAt = 0;             // background wake throttle (frozen/unresponsive App)
+    // v0.7.6: background-only App launch (docs/14 v0.7.6). Binding holds the BYD process at bound state
+    // (never foreground); unbind on release (disconnectLink / connect fail), system manages the process.
+    private BydConn mBydConn = null;
+    private int mBydGen = 0;
+    private boolean mBydBound = false;
+    private long mLastWakeBoundLogAt = 0;
 
     // UNLOCK phases: 0 none, 1 sent awaiting CMD_RESULT, 2 timed out awaiting LOCKSTATE LOCK,
     // 3 retry scheduled, 4 retry sent awaiting CMD_RESULT
@@ -262,7 +275,13 @@ public final class GuardEngine {
             @Override
             public void run() {
                 registerBtReceiver();
-                if (mEnabled) UsageLog.setEnabled(true);
+                if (mEnabled) {
+                    UsageLog.setEnabled(true);
+                    // v0.7.6: keep a persistent FGS while enabled so the ArmGate step-counter gets sensor
+                    // access in background/screen-off (docs/14 v0.7.6). Best effort when started from a
+                    // background context (Android 15 may reject; UI enable path always succeeds).
+                    GuardKeepService.start(mCtx);
+                }
                 GuardLog.i("engine init enabled=" + mEnabled + " armed=" + mUnlockArmed + " lastLock=" + mLastKnownLock);
                 if (mEnabled) {
                     startTicker();
@@ -343,6 +362,8 @@ public final class GuardEngine {
         mSp.edit().putBoolean("enabled", on).apply();
         if (on) {
             UsageLog.setEnabled(true);
+            boolean keepOk = GuardKeepService.start(mCtx); // v0.7.6: persistent connectedDevice FGS while enabled
+            GuardLog.i("keep FGS start request (enable) -> " + (keepOk ? "sent" : "failed (background start?)"));
             mState = ST_IDLE;
             mUnlockArmed = true;
             mLastError = "";
@@ -392,6 +413,8 @@ public final class GuardEngine {
             // v0.7.5 red line: never force-stop the official App. Master off = stop scan / stop recording
             // + best-effort RSSI_STOP -> DISCONNECT only; the App's process lifetime belongs to the system.
             disconnectLink("guard disabled");
+            GuardKeepService.stop(mCtx);
+            GuardLog.i("keep FGS stop requested (disable)");
             stopPiScan();
             if (mGate != null) mGate.stop();
             resetNearFlow();
@@ -645,7 +668,7 @@ public final class GuardEngine {
             Location.distanceBetween(lat / 1e6, lng / 1e6, cur.getLatitude(), cur.getLongitude(), d);
             if (d[0] <= 150f) {
                 mLastPreheatAt = now;
-                GuardLog.i("preheat: " + (int) d[0] + "m <= 150m -> am start");
+                GuardLog.i("preheat: " + (int) d[0] + "m <= 150m -> bg launch");
                 doAmStart(now, "anchor preheat");
             } else {
                 GuardLog.i("preheat skipped: " + (int) d[0] + "m > 150m");
@@ -745,6 +768,7 @@ public final class GuardEngine {
             String r = mCooldownReason;
             mCooldownReason = "";
             GuardLog.i("cooldown end (" + r + ") -> ARMED");
+            if (!mSessAlive) scheduleBydUnbind(1500L, "cooldown end, no session");
             if (mEnabled && !mScan.isPiScanning()) startPiScan();
         }
         // 5. NEAR / LAUNCHED
@@ -827,6 +851,7 @@ public final class GuardEngine {
                                 mLastError = "模块未加载（App 在跑但无 HELLO）";
                                 GuardLog.w("no session at " + (Thresholds.SESSION_WAIT_MS / 1000)
                                         + "s: pidof alive -> 模块未加载 -> COOLDOWN 60s");
+                                scheduleBydUnbind(800L, "no session (module not loaded)");
                                 enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (module not loaded)");
                             } else if (mAmRounds < Thresholds.MAX_AM_ROUNDS) {
                                 mAmRounds++;
@@ -839,6 +864,7 @@ public final class GuardEngine {
                             } else {
                                 mLastError = "App 启动失败/被 ANR 杀（" + Thresholds.MAX_AM_ROUNDS + " 轮）";
                                 GuardLog.w("no session after " + Thresholds.MAX_AM_ROUNDS + " rounds -> COOLDOWN 60s");
+                                scheduleBydUnbind(800L, "no session (2 rounds)");
                                 enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (2 rounds)");
                             }
                         }
@@ -1163,12 +1189,12 @@ public final class GuardEngine {
             if (act == PullGate.ACT_NONE) return;
             if (act == PullGate.ACT_SESSION) {
                 // v0.7.4 (PullGate dead-code fix): session already alive -> no PULL / no am start, go NEAR directly
-                GuardLog.i("PULL session alive rssi=" + rssi + " (no am start)");
+                GuardLog.i("PULL session alive rssi=" + rssi + " (no launch)");
                 enterNear(now, rssi, false);
                 return;
             }
             if (act == PullGate.ACT_CANDIDATE) {
-                GuardLog.i("PULL candidate rssi=" + rssi + " prev=" + prev + " (no am start, ttl "
+                GuardLog.i("PULL candidate rssi=" + rssi + " prev=" + prev + " (no launch, ttl "
                         + (Thresholds.PULL_CANDIDATE_TTL_MS / 1000) + "s)");
                 return;
             }
@@ -1190,7 +1216,7 @@ public final class GuardEngine {
                 } else if (broke || act == PullGate.ACT_ESCAPE || now - mLastAmStartAt >= Thresholds.PULL_GAP_MS) {
                     enterNear(now, rssi, true);
                 } else {
-                    GuardLog.i("PULL suppressed: am start gap (" + ((now - mLastAmStartAt) / 1000) + "s < 30s)");
+                    GuardLog.i("PULL suppressed: launch gap (" + ((now - mLastAmStartAt) / 1000) + "s < 30s)");
                 }
             }
             return;
@@ -1420,7 +1446,7 @@ public final class GuardEngine {
             mLastPiAt = now;
             mLastPiRssi = rssi;
         }
-        GuardLog.i("-> NEAR rssi=" + rssi + (launch ? " (am start)" : " (session alive)"));
+        GuardLog.i("-> NEAR rssi=" + rssi + (launch ? " (bg launch)" : " (session alive)"));
         if (launch && mFgsWindowOnPull) startFgsWindow(now);
         if (launch) {
             doAmStart(now, "PULL rssi=" + rssi);
@@ -1476,7 +1502,7 @@ public final class GuardEngine {
         mBackoffLevel = LockRules.nextBackoffLevel(mBackoffLevel);
         mBackoffUntil = now + wait;
         persistRuntime(now);
-        GuardLog.w("am start backoff " + (wait / 1000) + "s (level " + mBackoffLevel + ") reason=" + why);
+        GuardLog.w("launch backoff " + (wait / 1000) + "s (level " + mBackoffLevel + ") reason=" + why);
     }
 
     private void sendConnect(long now, String why) {
@@ -1516,6 +1542,7 @@ public final class GuardEngine {
     private void failConnect(long now, String reason) {
         mLastError = "连接失败(" + reason + ")";
         GuardLog.w("CONNECT failed (" + reason + ") -> cooldown 30s (disconnect only, App untouched)");
+        scheduleBydUnbind(800L, "connect fail");
         enterCooldown(now, Thresholds.CONNECT_FAIL_COOLDOWN_MS, "connect fail " + reason);
     }
 
@@ -1790,33 +1817,112 @@ public final class GuardEngine {
         updateStatus(now);
     }
 
-    // ---------------- app lifecycle ----------------
+    // ---------------- app lifecycle (v0.7.6: background only, never Activity/foreground) ----------------
 
-    private void doAmStart(long now, String why) {
-        if (!bootReady()) {
-            GuardLog.w("am start blocked: boot gate");
-            return;
+    /** Binding to BYD's exported BleICCEService: creates/unfreezes the process, module loads + HELLO, no UI. */
+    private final class BydConn implements ServiceConnection {
+        final int gen;
+
+        BydConn(int g) {
+            gen = g;
         }
-        mAmStartAttempts++;
-        if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
-        mLastAmStartAt = now;
-        mAmStartInFlight = true;
-        GuardLog.i("am start (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
-                + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000) + "s");
-        RootShell.exec("am start -n " + ACT_MAIN, new RootShell.Cb() {
+
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    if (gen != mBydGen || mBydConn != BydConn.this) return;
+                    mBydBound = true;
+                    GuardLog.i("bg launch: connected to " + BG_SVC_CLS
+                            + " (process up, no Activity, App untouched)");
+                    updateStatus(SystemClock.elapsedRealtime());
+                }
+            });
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    if (gen != mBydGen || mBydConn != BydConn.this) return;
+                    GuardLog.w("bg launch: BYD service disconnected (process went away, App untouched) -> drop binding");
+                    bydUnbind("service disconnected");
+                    updateStatus(SystemClock.elapsedRealtime());
+                }
+            });
+        }
+
+        @Override
+        public void onBindingDied(ComponentName name) {
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    if (gen != mBydGen || mBydConn != BydConn.this) return;
+                    GuardLog.w("bg launch: binding died -> drop binding (will rebind on next wake)");
+                    bydUnbind("binding died");
+                }
+            });
+        }
+
+        @Override
+        public void onNullBinding(ComponentName name) {
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    if (gen != mBydGen || mBydConn != BydConn.this) return;
+                    GuardLog.w("bg launch: null binding from " + BG_SVC_CLS + " -> drop binding");
+                    bydUnbind("null binding");
+                }
+            });
+        }
+    }
+
+    /** bindService to BYD's exported service; returns true if a binding is held (or already held). */
+    private boolean bgBind(long now, String why) {
+        if (mBydConn != null) return true;
+        try {
+            mBydGen++;
+            BydConn c = new BydConn(mBydGen);
+            Intent i = new Intent();
+            i.setComponent(new ComponentName(PKG_APP, BG_SVC_CLS));
+            boolean ok = mCtx.bindService(i, c, Context.BIND_AUTO_CREATE);
+            if (!ok) {
+                GuardLog.w("bg launch (" + why + "): bindService returned false");
+                return false;
+            }
+            mBydConn = c;
+            mBydBound = false;
+            mLastAmStartAt = now;
+            GuardLog.i("bg launch (" + why + "): bindService(" + BG_SVC_CLS
+                    + ") requested (background, no Activity)");
+            return true;
+        } catch (Throwable t) {
+            GuardLog.w("bg launch (" + why + "): bindService ex " + t);
+            mBydConn = null;
+            return false;
+        }
+    }
+
+    /** Fallback when bindService fails: root am start-foreground-service on the same BYD service (no Activity). */
+    private void bgForegroundServiceFallback(final long now, final String why) {
+        GuardLog.w("bg launch (" + why + "): bindService failed -> am start-foreground-service " + BG_SVC
+                + " (no Activity)");
+        RootShell.exec("am start-foreground-service -n " + BG_SVC, new RootShell.Cb() {
             @Override
             public void onDone(final int code, final String out) {
                 post(new Runnable() {
                     @Override
                     public void run() {
-                        mAmStartInFlight = false;
                         mRootChecked = true;
                         if (code == 0) {
                             mRootOk = true;
+                            GuardLog.i("bg launch (" + why + "): am start-foreground-service ok (no Activity)");
                         } else {
                             mRootOk = false;
-                            mLastError = "am start failed code=" + code;
-                            GuardLog.w("am start failed code=" + code + " out=" + out);
+                            mLastError = "bg launch failed code=" + code;
+                            GuardLog.w("bg launch (" + why + ") fallback failed code=" + code + " out=" + out);
                         }
                     }
                 });
@@ -1824,9 +1930,53 @@ public final class GuardEngine {
         });
     }
 
+    private void bydUnbind(String why) {
+        if (mBydConn == null) return;
+        try {
+            mCtx.unbindService(mBydConn);
+        } catch (Throwable t) {
+        }
+        mBydConn = null;
+        mBydBound = false;
+        mBydGen++;
+        GuardLog.i("bg release: unbind BYD service (" + why + ") -> system manages process (App untouched)");
+    }
+
+    private void scheduleBydUnbind(final long delayMs, final String why) {
+        if (mBydConn == null) return;
+        mH.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                bydUnbind(why);
+            }
+        }, delayMs);
+    }
+
+    private void doAmStart(long now, String why) {
+        if (!bootReady()) {
+            GuardLog.w("bg launch blocked: boot gate");
+            return;
+        }
+        mAmStartAttempts++;
+        if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
+        mLastAmStartAt = now;
+        if (mBydConn != null) {
+            GuardLog.i("bg launch (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
+                    + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000)
+                    + "s: already bound (" + (mBydBound ? "connected" : "waiting") + "), wait HELLO");
+            return;
+        }
+        GuardLog.i("bg launch (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
+                + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000) + "s -> bindService (no Activity)");
+        if (!bgBind(now, why)) {
+            bgForegroundServiceFallback(now, why);
+        }
+    }
+
     /**
      * v0.7.5 red line (user): G must NEVER force-stop the official App. Release = best-effort
      * RSSI_STOP -> 250 ms DISCONNECT only; the App's process lifetime belongs to the system.
+     * v0.7.6: also release our background binding after DISCONNECT has been delivered.
      */
     private void disconnectLink(String why) {
         if (mSessAlive || mAuthOk) {
@@ -1841,36 +1991,31 @@ public final class GuardEngine {
         } else {
             GuardLog.i("disconnect link (" + why + "): no session/auth, nothing sent (App untouched)");
         }
+        scheduleBydUnbind(1500L, why);
     }
 
     /**
-     * v0.7.5: wake a frozen/unresponsive App without killing it. Warm am start resumes the existing
-     * process (39-62 ms measured); throttled to WAKE_MIN_INTERVAL_MS. Cold-start retries (0/+3/...+25 s)
-     * remain only for the "no session yet" NEAR path where the process may not exist.
+     * v0.7.5/0.7.6: wake a frozen/unresponsive App without killing it and without bringing it to the
+     * foreground. If our binding is alive the process is already pinned; otherwise re-bind (background
+     * service, no UI) or fallback to am start-foreground-service. Throttled to WAKE_MIN_INTERVAL_MS.
      */
     private void wakeApp(long now, String why) {
         if (!bootReady()) return;
         if (mLastWakeAt > 0 && now - mLastWakeAt < ConnectRules.WAKE_MIN_INTERVAL_MS) return;
         mLastWakeAt = now;
         mLastAmStartAt = now;
-        GuardLog.i("am start wake (" + why + ") -> resume existing App process (App untouched)");
-        RootShell.exec("am start -n " + ACT_MAIN, new RootShell.Cb() {
-            @Override
-            public void onDone(final int code, final String out) {
-                post(new Runnable() {
-                    @Override
-                    public void run() {
-                        mRootChecked = true;
-                        if (code == 0) mRootOk = true;
-                        else {
-                            mRootOk = false;
-                            mLastError = "wake am start failed code=" + code;
-                            GuardLog.w("am start wake failed code=" + code + " out=" + out);
-                        }
-                    }
-                });
+        if (mBydConn != null) {
+            if (now - mLastWakeBoundLogAt >= 30000L) {
+                mLastWakeBoundLogAt = now;
+                GuardLog.i("bg wake (" + why + "): already bound (" + (mBydBound ? "connected" : "waiting")
+                        + "), no Activity, App untouched");
             }
-        });
+            return;
+        }
+        GuardLog.i("bg wake (" + why + ") -> bindService (resume/create background process, no Activity, App untouched)");
+        if (!bgBind(now, why)) {
+            bgForegroundServiceFallback(now, why);
+        }
     }
 
     // ---------------- IPC: events in ----------------
@@ -2270,7 +2415,8 @@ public final class GuardEngine {
         sb.append("env: bt=").append(btOn() ? "on" : "OFF").append(" loc=").append(locationOn() ? "on" : "OFF")
                 .append(" root=").append(mRootChecked ? (mRootOk ? "ok" : "FAIL") : "-")
                 .append(" notif=").append(notifGranted() ? "ok" : "no")
-                .append(" battIgn=").append(batteryIgnored() ? "yes" : "no");
+                .append(" battIgn=").append(batteryIgnored() ? "yes" : "no")
+                .append(" bg=").append(mBydConn == null ? "none" : (mBydBound ? "bound" : "binding"));
         if (mLastError != null && mLastError.length() > 0) sb.append("\nerr: ").append(mLastError);
         mStatusText = sb.toString();
     }
@@ -2304,6 +2450,7 @@ public final class GuardEngine {
                 .append(" ack=").append(mLastUnlockAckAt > 0 ? (now - mLastUnlockAckAt) / 1000 : -1).append('s')
                 .append(" seen1=").append(mSeenLock1AfterAck ? 1 : 0);
         sb.append(" am=").append(mLastAmStartAt > 0 ? (now - mLastAmStartAt) / 1000 : -1).append('s');
+        sb.append(" bg=").append(mBydConn == null ? "none" : (mBydBound ? "bound" : "binding"));
         sb.append(" iss=").append(mLastIssueAt > 0 ? (now - mLastIssueAt) / 1000 : -1).append('s');
         return sb.toString();
     }
