@@ -25,6 +25,13 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("lock".equals(cmd)) g.debugInjectLock(intent.getIntExtra("lock", 1));
             else if ("rssi".equals(cmd)) g.debugInjectRssi(intent.getIntExtra("rssi", -80));
             else if ("auth".equals(cmd)) g.debugInjectAuthOk();
+            else if ("conn".equals(cmd)) g.debugInjectConn(intent.getIntExtra("state", 5),
+                    intent.getIntExtra("errNo", -1), intent.getIntExtra("subErrNo", -1));
+            else if ("connfail".equals(cmd)) g.debugInjectConnFail(intent.getIntExtra("code", 304));
+            else if ("scanfail".equals(cmd)) g.debugInjectScanFail(intent.getIntExtra("code", 10));
+            else if ("ready".equals(cmd)) g.debugInjectReady();
+            else if ("chanready".equals(cmd)) g.debugInjectChanReady();
+            else if ("connreq".equals(cmd)) g.debugInjectConnReq(intent.getStringExtra("src"));
             else if ("result".equals(cmd)) g.debugInjectCmdResult(intent.getIntExtra("id", 9001), intent.getIntExtra("result", 1));
             else if ("hello".equals(cmd)) g.debugInjectHello(intent.getStringExtra("mac"));
             else if ("session".equals(cmd)) g.debugSetSession(intent.getBooleanExtra("alive", true), intent.getBooleanExtra("success", false));

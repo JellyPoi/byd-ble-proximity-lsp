@@ -334,6 +334,41 @@ public final class GuardLogicTest {
         check("usage prune keeps today", !udel.contains("usage-20261225.log"));
         check("usage prune empty input", UsageFormat.toDelete(null, uw, 10).isEmpty());
 
+        // ---- v0.7.5 ConnectRules: event-driven CONNECT + frozen-App wake (docs/14 v0.7.5) ----
+        eq("CONNECT NO_PROGRESS_MS", ConnectRules.NO_PROGRESS_MS, 15000);
+        eq("CONNECT CHAN_AUTH_WAIT_MS", ConnectRules.CHAN_AUTH_WAIT_MS, 8000);
+        eq("CONNECT TIMEOUT_RETRY_DELAY_MS", ConnectRules.TIMEOUT_RETRY_DELAY_MS, 2000);
+        eq("CONNECT CONN_FAIL_RETRY_DELAY_MS", ConnectRules.CONN_FAIL_RETRY_DELAY_MS, 3000);
+        eq("CONNECT MAX_ATTEMPTS", ConnectRules.MAX_ATTEMPTS, 3);
+        eq("CONNECT APP_CONNECT_GRACE_MS", ConnectRules.APP_CONNECT_GRACE_MS, 10000);
+        eq("CONNECT HOOKS_WAIT_MS", ConnectRules.HOOKS_WAIT_MS, 12000);
+        eq("CONNECT HOOKS_PING_MS", ConnectRules.HOOKS_PING_MS, 2000);
+        eq("WAKE_SILENCE_MS", ConnectRules.WAKE_SILENCE_MS, 3000);
+        eq("WAKE_MIN_INTERVAL_MS", ConnectRules.WAKE_MIN_INTERVAL_MS, 8000);
+        eq("waitWindow normal", ConnectRules.waitWindowMs(false), 15000);
+        eq("waitWindow chanReady", ConnectRules.waitWindowMs(true), 8000);
+        check("progress CHAN_READY", ConnectRules.isProgressEvent("CHAN_READY"));
+        check("progress CONN", ConnectRules.isProgressEvent("CONN"));
+        check("progress CONN_FAIL", ConnectRules.isProgressEvent("CONN_FAIL"));
+        check("progress SCAN_FAIL", ConnectRules.isProgressEvent("SCAN_FAIL"));
+        check("progress AUTH_OK", ConnectRules.isProgressEvent("AUTH_OK"));
+        check("progress CONN_REQ", ConnectRules.isProgressEvent("CONN_REQ"));
+        check("not progress HELLO", !ConnectRules.isProgressEvent("HELLO"));
+        check("not progress HB", !ConnectRules.isProgressEvent("HB"));
+        check("not progress LOCK", !ConnectRules.isProgressEvent("LOCK"));
+        eq("timeout attempts1 retry", ConnectRules.onTimeout(1), ConnectRules.ACT_RETRY);
+        eq("timeout attempts2 retry", ConnectRules.onTimeout(2), ConnectRules.ACT_RETRY);
+        eq("timeout attempts3 fail", ConnectRules.onTimeout(3), ConnectRules.ACT_FAIL);
+        eq("timeout attempts4 fail", ConnectRules.onTimeout(4), ConnectRules.ACT_FAIL);
+        eq("connfail attempts1 retry", ConnectRules.onConnFail(1), ConnectRules.ACT_RETRY);
+        eq("connfail attempts3 fail", ConnectRules.onConnFail(3), ConnectRules.ACT_FAIL);
+        eq("retry delay timeout", ConnectRules.retryDelayMs(false), 2000);
+        eq("retry delay connfail", ConnectRules.retryDelayMs(true), 3000);
+        check("hooks installed", ConnectRules.hooksInstalled("installed"));
+        check("hooks installed trimmed", ConnectRules.hooksInstalled(" installed "));
+        check("hooks empty not installed", !ConnectRules.hooksInstalled(""));
+        check("hooks null not installed", !ConnectRules.hooksInstalled(null));
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }

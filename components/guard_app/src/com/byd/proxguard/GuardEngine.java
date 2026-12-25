@@ -147,6 +147,15 @@ public final class GuardEngine {
     private long mNextConnectAt = 0;
     private int mConnFailCount = 0;
     private boolean mNearIssuedUnlock = false;
+    // v0.7.5: event-driven CONNECT (docs/14 s4.3/s4.6) + frozen-App wake
+    private boolean mHooksReady = false;      // module READY / HELLO hooks=installed
+    private long mGateOpenAt = 0;             // session ready time (hooks wait cap)
+    private long mHooksWaitPingAt = 0;
+    private long mConnectProgressAt = 0;      // last progress event while CONNECT in flight
+    private boolean mChanReady = false;       // CHAN_READY seen for the current CONNECT
+    private long mDeferConnectUntil = 0;      // defer G CONNECT while official App's own connect is in flight
+    private long mLastDeferLogAt = 0;
+    private long mLastWakeAt = 0;             // am start wake throttle (frozen/unresponsive App)
 
     // UNLOCK phases: 0 none, 1 sent awaiting CMD_RESULT, 2 timed out awaiting LOCKSTATE LOCK,
     // 3 retry scheduled, 4 retry sent awaiting CMD_RESULT
@@ -351,6 +360,15 @@ public final class GuardEngine {
             mLastIssueAt = 0;
             mLastAmStartAt = 0;
             mLastAbortAt = 0;
+            mSessAlive = false;
+            mAuthOk = false;
+            mHooksReady = false;
+            mGateOpenAt = 0;
+            mHooksWaitPingAt = 0;
+            mConnectProgressAt = 0;
+            mChanReady = false;
+            mDeferConnectUntil = 0;
+            mLastWakeAt = 0;
             mLockQueryPurpose = 0;
             mLockCmdPending = false;
             mLinkLost = false;
@@ -371,11 +389,9 @@ public final class GuardEngine {
         } else {
             GuardLog.i("guard disabling");
             stopFgsWindowIfAny();
-            if (mSessAlive || mAuthOk) {
-                sendCmd("RSSI_STOP");
-                sendCmd("DISCONNECT");
-            }
-            forceStopApp("guard disabled");
+            // v0.7.5 red line: never force-stop the official App. Master off = stop scan / stop recording
+            // + best-effort RSSI_STOP -> DISCONNECT only; the App's process lifetime belongs to the system.
+            disconnectLink("guard disabled");
             stopPiScan();
             if (mGate != null) mGate.stop();
             resetNearFlow();
@@ -689,6 +705,13 @@ public final class GuardEngine {
             GuardLog.w("SESSION LOST (no HELLO/HB for " + (now - mLastSessAt) + "ms)"
                     + (hadAuth ? " -> mAuthOk=false" : ""));
         }
+        // 1b. frozen/unresponsive App wake (v0.7.5): never force-stop; if an active session goes silent
+        // (HB is 1 Hz), resume the existing process with am start (warm resume 39-62 ms; throttled).
+        boolean wakeState = (mState == ST_LAUNCHED || mState == ST_WATCH_LEFT
+                || (mState == ST_NEAR && mSessAlive));
+        if (wakeState && mLastSessAt > 0 && now - mLastSessAt > ConnectRules.WAKE_SILENCE_MS) {
+            wakeApp(now, "session silent " + ((now - mLastSessAt) / 1000) + "s");
+        }
         // 2. keepalive PING in session states (keeps M's lastGuardCmdAt fresh -> HB 1 Hz)
         if ((mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT)
                 && now - mLastCmdAt >= Thresholds.PING_KEEPALIVE_MS) {
@@ -765,6 +788,14 @@ public final class GuardEngine {
                 onSessionReady(now);
             } else if (now > mGateDeadline) {
                 gateTimeout(now);
+                return;
+            } else {
+                evaluateConnectGate(now); // re-check each tick: hooks READY / defer expiry / fresh gate sample
+            }
+            if (mState == ST_NEAR && mSessAlive && !mHooksReady
+                    && now - mHooksWaitPingAt >= ConnectRules.HOOKS_PING_MS) {
+                mHooksWaitPingAt = now;
+                sendCmd("PING"); // fast handshake: HELLO(PING) carries hooks=installed until READY arrives
             }
             return;
         }
@@ -819,12 +850,26 @@ public final class GuardEngine {
 
     private void tickLaunched(long now) {
         if (mAuthOk) return;
+        // v0.7.5 event-driven CONNECT: retry only after an explicit delay, or after a window with NO progress.
         if (mNextConnectAt > 0) {
             if (now >= mNextConnectAt) {
                 mNextConnectAt = 0;
                 sendConnect(now, "retry");
             }
-        } else if (mConnectSent && now - mConnectSentAt > Thresholds.AUTH_TIMEOUT_MS) {
+            return;
+        }
+        if (!mConnectSent) {
+            if (mDeferConnectUntil > 0 && now >= mDeferConnectUntil) {
+                mDeferConnectUntil = 0;
+                GuardLog.i("official App connect grace over -> send CONNECT");
+                sendConnect(now, "after app-connect grace");
+            }
+            return;
+        }
+        long win = ConnectRules.waitWindowMs(mChanReady);
+        if (now - mConnectProgressAt > win) {
+            GuardLog.w("CONNECT no progress for " + ((now - mConnectProgressAt) / 1000)
+                    + "s (chanReady=" + mChanReady + ", window=" + (win / 1000) + "s) -> timeout");
             onConnectTimeout(now);
         }
     }
@@ -1078,7 +1123,7 @@ public final class GuardEngine {
             if (mAuthOk) return; // v0.7.4: session alive & authed (manual App connect): LINK near handles unlock; no CONNECT, no cancel
             if (!mConnectSent) {
                 if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && rssi >= mTh.connectGate) {
-                    sendConnect(now, "gate sample");
+                    evaluateConnectGate(now); // v0.7.5: single gate path (hooks READY wait / official-App defer / gate sample)
                 } else if (isNew && mPiWeakStreak >= 3) {
                     cancelNear(now, "3 weak samples <= " + mTh.lockPrep);
                 }
@@ -1345,11 +1390,15 @@ public final class GuardEngine {
         mAmStartInFlight = false;
         mPidofChecking = false;
         mGateDeadline = 0;
+        mGateOpenAt = 0;
         mConnectSent = false;
         mConnectSentAt = 0;
         mNextConnectAt = 0;
         mConnectAttempts = 0;
         mConnFailCount = 0;
+        mConnectProgressAt = 0;
+        mChanReady = false;
+        mDeferConnectUntil = 0;
         mNearIssuedUnlock = false;
         mNearStartedAt = 0;
         mUnlockPhase = 0;
@@ -1382,6 +1431,7 @@ public final class GuardEngine {
     private void onSessionReady(long now) {
         if (mGateDeadline != 0) return;
         mGateDeadline = now + Thresholds.CONNECT_WAIT_MS;
+        mGateOpenAt = now;
         GuardLog.i("session ready (valid HELLO/HB) -> CONNECT gate open 60s");
         evaluateConnectGate(now);
     }
@@ -1389,14 +1439,32 @@ public final class GuardEngine {
     private void evaluateConnectGate(long now) {
         if (mState != ST_NEAR || mConnectSent) return;
         if (mAuthOk) return; // v0.7.4: never send CONNECT on an already-authenticated session
-        if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && mLastPiRssi >= mTh.connectGate) {
-            sendConnect(now, "gate rssi=" + mLastPiRssi);
+        if (!mSessAlive || mLastPiAt <= 0 || now - mLastPiAt > Thresholds.PI_FRESH_MS || mLastPiRssi < mTh.connectGate) return;
+        // v0.7.5: wait for module hooks (READY event / HELLO hooks=installed) before the first CONNECT;
+        // 20:50 log: HELLO(init) arrived ~1.7 s before "W all installed", CONNECT was sent too early.
+        if (!mHooksReady) {
+            if (mGateOpenAt > 0 && now - mGateOpenAt < ConnectRules.HOOKS_WAIT_MS) {
+                return; // tickNear sends PING every 2 s until READY/HELLO(hooks=installed)
+            }
+            GuardLog.w("hooks not ready after " + (ConnectRules.HOOKS_WAIT_MS / 1000) + "s -> CONNECT anyway");
+            mHooksReady = true;
         }
+        // v0.7.5: serialize with the official App's own connect flow (it fires requestConnect on foreground
+        // return; 20:51:08/20:51:48): do not add a competing CONNECT while that flow is in progress.
+        if (now < mDeferConnectUntil) {
+            if (now - mLastDeferLogAt >= 5000L) {
+                mLastDeferLogAt = now;
+                GuardLog.i("CONNECT deferred " + ((mDeferConnectUntil - now) / 1000)
+                        + "s (official App requestConnect in progress, no competing CONNECT)");
+            }
+            return;
+        }
+        sendConnect(now, "gate rssi=" + mLastPiRssi);
     }
 
     private void gateTimeout(long now) {
-        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> force-stop + backoff");
-        forceStopApp("gate timeout");
+        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> disconnect + backoff (App untouched)");
+        disconnectLink("gate timeout");
         enterBackoff(now, "gate timeout");
         stopFgsWindowIfAny();
         resetNearFlow();
@@ -1422,20 +1490,24 @@ public final class GuardEngine {
         }
         mConnectSent = true;
         mConnectSentAt = now;
+        mConnectProgressAt = now;
+        mChanReady = false;
+        mDeferConnectUntil = 0;
         mConnectAttempts++;
         mNextConnectAt = 0;
         mGateDeadline = 0;
         mAuthOk = false;
-        GuardLog.i("CONNECT (" + why + ") attempt=" + mConnectAttempts + " max=" + Thresholds.CONNECT_MAX_ATTEMPTS
-                + " mac=" + maskMac(mAutoMac) + " rssi=" + mLastPiRssi);
+        GuardLog.i("CONNECT (" + why + ") attempt=" + mConnectAttempts + " max=" + ConnectRules.MAX_ATTEMPTS
+                + " mac=" + maskMac(mAutoMac) + " rssi=" + mLastPiRssi + " hooks=" + (mHooksReady ? "ready" : "?"));
         sendCmdConnect(mLastPiRssi);
     }
 
     private void onConnectTimeout(long now) {
-        if (mConnectAttempts < Thresholds.CONNECT_MAX_ATTEMPTS) {
+        if (ConnectRules.onTimeout(mConnectAttempts) == ConnectRules.ACT_RETRY) {
             mConnectSent = false;
-            mNextConnectAt = now + Thresholds.CONNECT_RETRY_INTERVAL_MS;
-            GuardLog.w("CONNECT/AUTH timeout 12s -> retry in 1s (attempt " + mConnectAttempts + "/" + Thresholds.CONNECT_MAX_ATTEMPTS + ")");
+            mNextConnectAt = now + ConnectRules.TIMEOUT_RETRY_DELAY_MS;
+            GuardLog.w("CONNECT no-progress timeout -> retry in " + (ConnectRules.TIMEOUT_RETRY_DELAY_MS / 1000)
+                    + "s (attempt " + mConnectAttempts + "/" + ConnectRules.MAX_ATTEMPTS + ")");
         } else {
             failConnect(now, "timeout");
         }
@@ -1443,13 +1515,13 @@ public final class GuardEngine {
 
     private void failConnect(long now, String reason) {
         mLastError = "连接失败(" + reason + ")";
-        GuardLog.w("CONNECT failed (" + reason + ") -> cooldown 30s");
+        GuardLog.w("CONNECT failed (" + reason + ") -> cooldown 30s (disconnect only, App untouched)");
         enterCooldown(now, Thresholds.CONNECT_FAIL_COOLDOWN_MS, "connect fail " + reason);
     }
 
     private void cancelNear(long now, String why) {
-        GuardLog.w("NEAR cancel (" + why + ")");
-        if (mLastAmStartAt > 0 || mSessAlive) forceStopApp("near cancel");
+        GuardLog.w("NEAR cancel (" + why + ") -> disconnect + backoff (App untouched)");
+        if (mLastAmStartAt > 0 || mSessAlive || mAuthOk) disconnectLink("near cancel");
         stopFgsWindowIfAny();
         enterBackoff(now, "near cancel: " + why);
         resetNearFlow();
@@ -1465,6 +1537,9 @@ public final class GuardEngine {
         mUnlockFailBreakLogged = false;
         mGateDeadline = 0;
         mConnectSent = false;
+        mConnectProgressAt = 0;
+        mChanReady = false;
+        mDeferConnectUntil = 0;
         mNextConnectAt = 0;
         mUnlockPhase = 0;
         mUnlockRetryAt = 0;
@@ -1486,10 +1561,14 @@ public final class GuardEngine {
         }
         mAuthOk = true;
         mAuthOkAt = now;
+        mHooksReady = true; // module is alive and answering -> hooks are installed
         mConnectAttempts = 0;
         mConnFailCount = 0;
         mNextConnectAt = 0;
         mConnectSent = false;
+        mConnectProgressAt = 0;
+        mChanReady = false;
+        mDeferConnectUntil = 0;
         GuardLog.i("AUTH_OK -> RSSI_START");
         sendCmd("RSSI_START");
         mLastRssiStartAskAt = now;
@@ -1544,7 +1623,8 @@ public final class GuardEngine {
     private void relinkStep(long now) {
         if (!mSessAlive) {
             if (now - mLastAmStartAt >= 10000L) doAmStart(now, "relink");
-        } else if (!mConnectSent || now - mConnectSentAt > 8000L) {
+        } else if (!mConnectSent || now - mConnectProgressAt > ConnectRules.waitWindowMs(mChanReady)) {
+            // v0.7.5: event-driven - do not resend CONNECT while one is in flight and making progress
             sendConnect(now, "relink");
         }
         mRelinkAttempts++;
@@ -1558,7 +1638,7 @@ public final class GuardEngine {
     }
 
     private void watchTimeout(long now) {
-        GuardLog.w("WATCH_LEFT timeout 3min (loiter) -> force-stop + stop scan -> IDLE, unlockArmed stays false");
+        GuardLog.w("WATCH_LEFT timeout 3min (loiter) -> disconnect + stop scan -> IDLE, unlockArmed stays false (App untouched)");
         mUnlockArmed = false;
         persistRuntime(now);
         finishLeft(now, "watch timeout", false);
@@ -1642,7 +1722,7 @@ public final class GuardEngine {
         mBackoffUntil = 0;
         mUnlockArmed = rearm;
         persistRuntime(now);
-        releaseApp(now, "left:" + why);
+        disconnectLink("left:" + why);
         stopPiScan();
         stopFgsWindowIfAny();
         resetNearFlow();
@@ -1699,14 +1779,14 @@ public final class GuardEngine {
         mLockRetryAt = 0;
         mUnlockArmed = false;
         persistRuntime(now);
-        releaseApp(now, "manual_lock");
+        disconnectLink("manual_lock");
         stopPiScan();
         stopFgsWindowIfAny();
         mAuthOk = false;
         mLinkLost = false;
         mState = ST_IDLE;
         persistRuntime(now); // v0.7.4: persist the final IDLE state (rt_state was left stale as WATCH_LEFT)
-        GuardLog.w("manual_lock -> force-stop + stop scan -> IDLE, unlockArmed=false (re-arm only by LEFT_PI / 100s silence)");
+        GuardLog.w("manual_lock -> disconnect + stop scan -> IDLE, unlockArmed=false (re-arm only by LEFT_PI / 100s silence; App untouched)");
         updateStatus(now);
     }
 
@@ -1744,9 +1824,37 @@ public final class GuardEngine {
         });
     }
 
-    private void forceStopApp(String why) {
-        GuardLog.i("force-stop App (" + why + ")");
-        RootShell.exec("am force-stop " + PKG_APP, new RootShell.Cb() {
+    /**
+     * v0.7.5 red line (user): G must NEVER force-stop the official App. Release = best-effort
+     * RSSI_STOP -> 250 ms DISCONNECT only; the App's process lifetime belongs to the system.
+     */
+    private void disconnectLink(String why) {
+        if (mSessAlive || mAuthOk) {
+            GuardLog.i("disconnect link (" + why + "): RSSI_STOP -> 250ms DISCONNECT (App untouched)");
+            sendCmd("RSSI_STOP");
+            mH.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    sendCmd("DISCONNECT");
+                }
+            }, 250L);
+        } else {
+            GuardLog.i("disconnect link (" + why + "): no session/auth, nothing sent (App untouched)");
+        }
+    }
+
+    /**
+     * v0.7.5: wake a frozen/unresponsive App without killing it. Warm am start resumes the existing
+     * process (39-62 ms measured); throttled to WAKE_MIN_INTERVAL_MS. Cold-start retries (0/+3/...+25 s)
+     * remain only for the "no session yet" NEAR path where the process may not exist.
+     */
+    private void wakeApp(long now, String why) {
+        if (!bootReady()) return;
+        if (mLastWakeAt > 0 && now - mLastWakeAt < ConnectRules.WAKE_MIN_INTERVAL_MS) return;
+        mLastWakeAt = now;
+        mLastAmStartAt = now;
+        GuardLog.i("am start wake (" + why + ") -> resume existing App process (App untouched)");
+        RootShell.exec("am start -n " + ACT_MAIN, new RootShell.Cb() {
             @Override
             public void onDone(final int code, final String out) {
                 post(new Runnable() {
@@ -1755,34 +1863,14 @@ public final class GuardEngine {
                         mRootChecked = true;
                         if (code == 0) mRootOk = true;
                         else {
-                            GuardLog.w("force-stop failed code=" + code + " out=" + out);
-                            mLastError = "force-stop failed code=" + code;
+                            mRootOk = false;
+                            mLastError = "wake am start failed code=" + code;
+                            GuardLog.w("am start wake failed code=" + code + " out=" + out);
                         }
                     }
                 });
             }
         });
-    }
-
-    private void releaseApp(long now, String why) {
-        if (mSessAlive || mAuthOk) {
-            sendCmd("RSSI_STOP");
-            mH.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    sendCmd("DISCONNECT");
-                }
-            }, 250L);
-            final String fwhy = why;
-            mH.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    forceStopApp(fwhy);
-                }
-            }, 600L);
-        } else {
-            forceStopApp(why);
-        }
     }
 
     // ---------------- IPC: events in ----------------
@@ -1804,7 +1892,8 @@ public final class GuardEngine {
         int seq = it.getIntExtra("seq", 0);
         long now = SystemClock.elapsedRealtime();
         if (nonce == null || nonce.length() == 0) {
-            GuardLog.i("EV " + ev + " without nonce (cold HELLO?) -> nonce rotate + PING handshake");
+            GuardLog.i("EV " + ev + " without nonce -> wait for HELLO/PING handshake"
+                    + ("HELLO".equals(ev) ? " (nonce rotate + PING)" : " (dropped)"));
             if ("HELLO".equals(ev)) {
                 rotateNonce();
                 sendCmd("PING");
@@ -1843,6 +1932,12 @@ public final class GuardEngine {
                 onLockEvent(it.getIntExtra("lock", -1), String.valueOf(it.getStringExtra("src")), now);
             } else if ("CMD_RESULT".equals(ev)) {
                 onCmdResult(it.getIntExtra("id", 0), it.getIntExtra("result", -1), it.getIntExtra("state", -1), now);
+            } else if ("READY".equals(ev)) {
+                onReadyEvent(now); // v0.7.5: module hooks installed
+            } else if ("CHAN_READY".equals(ev)) {
+                onChanReadyEvent(now); // v0.7.5: BtKeyService.onChannelReady -> CONNECT progress
+            } else if ("CONN_REQ".equals(ev)) {
+                onConnReqEvent(String.valueOf(it.getStringExtra("src")), now); // v0.7.5: requestConnect (g/app)
             } else if ("ERR".equals(ev)) {
                 onErr(String.valueOf(it.getStringExtra("code")), now);
             } else {
@@ -1865,8 +1960,56 @@ public final class GuardEngine {
             mSp.edit().putString("auto_mac", mac).apply();
             GuardLog.i("HELLO autoMac set (" + maskMac(mac) + ")");
         }
-        GuardLog.i("HELLO modver=" + mModVer + " vc=" + mAppVc + " autoMac=" + maskMac(mAutoMac));
-        if (mState == ST_NEAR && !mConnectSent && mGateDeadline == 0) onSessionReady(now);
+        String hooks = it.getStringExtra("hooks");
+        if (hooks != null) {
+            boolean ready = ConnectRules.hooksInstalled(hooks);
+            if (ready != mHooksReady) {
+                mHooksReady = ready;
+                GuardLog.i("hooks " + (ready ? "ready" : "not ready") + " (HELLO)");
+            }
+        }
+        GuardLog.i("HELLO modver=" + mModVer + " vc=" + mAppVc + " autoMac=" + maskMac(mAutoMac)
+                + " hooks=" + (mHooksReady ? "ready" : "pending"));
+        if (mState == ST_NEAR && !mConnectSent && !mAuthOk) {
+            if (mGateDeadline == 0) onSessionReady(now);
+            else evaluateConnectGate(now);
+        }
+    }
+
+    /** v0.7.5: module READY event (hooks installed) -> stop waiting and open the CONNECT gate. */
+    private void onReadyEvent(long now) {
+        if (!mHooksReady) {
+            mHooksReady = true;
+            GuardLog.i("READY hooks=installed (module)");
+        }
+        if (mState == ST_NEAR && !mConnectSent && !mAuthOk) evaluateConnectGate(now);
+    }
+
+    /** v0.7.5: channel ready -> CONNECT progress + shorter AUTH window (docs/14 s4.3). */
+    private void onChanReadyEvent(long now) {
+        GuardLog.i("CHAN_READY (module onChannelReady)" + (mConnectSent && !mAuthOk
+                ? " -> CONNECT progress, wait AUTH " + (ConnectRules.CHAN_AUTH_WAIT_MS / 1000) + "s" : ""));
+        if (mConnectSent && !mAuthOk) {
+            mConnectProgressAt = now;
+            mChanReady = true;
+        }
+    }
+
+    /** v0.7.5: any requestConnect reported by the module; src "g" = our CONNECT, "app" = official App itself. */
+    private void onConnReqEvent(String src, long now) {
+        boolean app = !"g".equals(src);
+        GuardLog.i("CONN_REQ src=" + (app ? "app" : "g") + (mConnectSent && !mAuthOk ? " (progress)" : ""));
+        if (mConnectSent && !mAuthOk) mConnectProgressAt = now;
+        if (app && !mAuthOk && (mState == ST_NEAR || mState == ST_LAUNCHED)) {
+            // serialize with the official App's own connect: don't compete; wait up to APP_CONNECT_GRACE_MS
+            if (mNextConnectAt > 0) {
+                mNextConnectAt = 0;
+                mConnectSent = false;
+            }
+            mDeferConnectUntil = now + ConnectRules.APP_CONNECT_GRACE_MS;
+            GuardLog.i("official App requestConnect in progress -> defer G CONNECT up to "
+                    + (ConnectRules.APP_CONNECT_GRACE_MS / 1000) + "s (events still drive progress)");
+        }
     }
 
     private void onHb(Intent it, long now) {
@@ -1887,7 +2030,9 @@ public final class GuardEngine {
 
     private void onConn(int state, int errNo, int subErrNo, long now) {
         mConnState = state;
-        GuardLog.i("CONN state=" + state + " errNo=" + errNo + " subErrNo=" + subErrNo);
+        GuardLog.i("CONN state=" + state + " errNo=" + errNo + " subErrNo=" + subErrNo
+                + (mConnectSent && !mAuthOk ? " (progress)" : ""));
+        if (mConnectSent && !mAuthOk) mConnectProgressAt = now; // v0.7.5: any CONN state = connect progress
         if (state == 5) {
             if (!mAuthOk) onAuthOk(now);
         } else if (state == 3) {
@@ -1897,6 +2042,9 @@ public final class GuardEngine {
                 mAuthOk = false; // v0.7.4: manual-connect link dropped inside NEAR -> fall back to normal gate flow
                 mGateDeadline = 0; // fresh CONNECT_WAIT_MS gate once the session is seen again
                 GuardLog.w("NEAR link lost (CONN 3) -> mAuthOk=false");
+            } else if (mState == ST_LAUNCHED && !mAuthOk) {
+                GuardLog.w("CONN(3) during connect -> attempt failed");
+                onConnFail(3, now);
             }
         } else if (state == 1) {
             if (mState == ST_LAUNCHED && !mAuthOk) onConnFail(errNo > 0 ? errNo : 1, now);
@@ -1919,27 +2067,35 @@ public final class GuardEngine {
     }
 
     private void onConnFail(int code, long now) {
-        GuardLog.w("CONN_FAIL code=" + code);
+        GuardLog.w("CONN_FAIL code=" + code + (mState == ST_LAUNCHED && !mAuthOk ? " (explicit failure)" : ""));
         if (mState == ST_LAUNCHED && !mAuthOk) {
             mConnFailCount++;
-            if (mConnectAttempts < Thresholds.CONNECT_MAX_ATTEMPTS) {
+            if (ConnectRules.onConnFail(mConnectAttempts) == ConnectRules.ACT_RETRY) {
                 mLastError = "连接失败(" + code + ")";
                 mConnectSent = false;
-                mNextConnectAt = now + Thresholds.CONN_FAIL_RETRY_DELAY_MS;
-                GuardLog.w("CONN_FAIL " + code + " -> retry CONNECT in 10s (attempt " + mConnectAttempts + "/" + Thresholds.CONNECT_MAX_ATTEMPTS + ")");
+                mConnectProgressAt = now;
+                mNextConnectAt = now + ConnectRules.CONN_FAIL_RETRY_DELAY_MS;
+                GuardLog.w("CONN_FAIL " + code + " -> retry CONNECT in " + (ConnectRules.CONN_FAIL_RETRY_DELAY_MS / 1000)
+                        + "s (attempt " + mConnectAttempts + "/" + ConnectRules.MAX_ATTEMPTS + ")");
             } else {
                 failConnect(now, String.valueOf(code));
             }
         } else if (mState == ST_WATCH_LEFT && mLinkLost) {
             // relink attempt failed: keep relink queue
             GuardLog.w("CONN_FAIL " + code + " during relink");
+        } else if (mConnectSent && !mAuthOk) {
+            mConnectProgressAt = now; // progress event even outside LAUNCHED
         }
     }
 
     private void onScanFail(int code, long now) {
         GuardLog.w("SCAN_FAIL code=" + code);
-        if (mState == ST_LAUNCHED && !mAuthOk) {
-            onConnFail(code == 0 ? 10 : code, now);
+        if (mState == ST_LAUNCHED && !mAuthOk && mConnectSent) {
+            // v0.7.5: SCAN_FAIL is a progress event (resets the no-progress timer); only an explicit
+            // CONN_FAIL decides the next step immediately (no blind fail on scan error).
+            mConnectProgressAt = now;
+            GuardLog.i("SCAN_FAIL during connect -> progress reset (window "
+                    + (ConnectRules.waitWindowMs(mChanReady) / 1000) + "s)");
         }
     }
 
@@ -2087,6 +2243,7 @@ public final class GuardEngine {
                 .append("  bootGate=").append(bootReady() ? "ok" : "wait(" + buildType() + ")");
         sb.append('\n');
         sb.append("session: ").append(mSessAlive ? "alive" : "dead")
+                .append(" hooks=").append(mHooksReady ? "ready" : (mModVer.isEmpty() ? "-" : "pending"))
                 .append(" conn=").append(mConn).append(" ready=").append(mReady).append(" success=").append(mSuccess)
                 .append(" rssiMon=").append(mRssiMon).append(" avg=").append(String.format("%.1f", mAvg)).append(" n=").append(mSampleN);
         sb.append('\n');
@@ -2248,6 +2405,60 @@ public final class GuardEngine {
             @Override
             public void run() {
                 onAuthOk(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectConn(final int state, final int errNo, final int subErrNo) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onConn(state, errNo, subErrNo, SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectConnFail(final int code) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onConnFail(code, SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectScanFail(final int code) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onScanFail(code, SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectReady() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onReadyEvent(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectChanReady() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onChanReadyEvent(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    public void debugInjectConnReq(final String src) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                onConnReqEvent(src == null ? "app" : src, SystemClock.elapsedRealtime());
             }
         });
     }

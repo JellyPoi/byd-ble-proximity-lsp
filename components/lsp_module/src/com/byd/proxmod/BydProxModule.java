@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.9.2";
+    private static final String MODVER = "0.10";
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
@@ -88,6 +88,10 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile String sHookSummary = "";
     private static volatile boolean sHbStarted = false;
     private static volatile boolean sUnsupportedReported = false;
+    // ---- v0.10 event-driven CONNECT support (docs/14 v0.7.5) ----
+    private static volatile long sLastAppConnectReqAt = 0;
+    private static final long APP_CONNECT_SERIAL_MS = 10000L; // don't add a competing direct connect while the official App just started its own
+    private static final ThreadLocal<Boolean> sGRequestConnect = new ThreadLocal<Boolean>();
 
     // ---- v0.8 lock linkage ----
     private static final String ACTION_EV = "com.byd.proxguard.EV";
@@ -499,6 +503,44 @@ public class BydProxModule implements IXposedHookLoadPackage {
                 });
                 log("W installed v0.9 CONN/CONN_FAIL/SCAN_FAIL hooks");
             } catch (Throwable t) { logE("hook CONN events", t); }
+            // ---- v0.10: CHAN_READY (onChannelReady) + CONN_REQ (requestConnect src g/app) events ----
+            try {
+                Class<?> svcClsCr = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                XposedBridge.hookAllMethods(svcClsCr, "onChannelReady", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            Intent i = newEvent("CHAN_READY");
+                            i.putExtra("ts", android.os.SystemClock.elapsedRealtime());
+                            sendEvent(i);
+                            log("EV CHAN_READY");
+                        } catch (Throwable t) { }
+                    }
+                });
+                log("W installed v0.10 CHAN_READY hook");
+            } catch (Throwable t) { logE("hook CHAN_READY", t); }
+            try {
+                Class<?> svcClsRq = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                XposedBridge.hookAllMethods(svcClsRq, "requestConnect", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            boolean g = Boolean.TRUE.equals(sGRequestConnect.get());
+                            if (!g) sLastAppConnectReqAt = android.os.SystemClock.elapsedRealtime();
+                            boolean ok = false;
+                            Object r = p.getResult();
+                            if (r instanceof Boolean) ok = ((Boolean) r).booleanValue();
+                            Intent i = newEvent("CONN_REQ");
+                            i.putExtra("src", g ? "g" : "app");
+                            i.putExtra("ok", ok);
+                            i.putExtra("ts", android.os.SystemClock.elapsedRealtime());
+                            sendEvent(i);
+                            log("EV CONN_REQ src=" + (g ? "g" : "app") + " ok=" + ok);
+                        } catch (Throwable t) { }
+                    }
+                });
+                log("W installed v0.10 CONN_REQ hook");
+            } catch (Throwable t) { logE("hook CONN_REQ", t); }
             try {
                 final Class<?> rssiClsEv = Class.forName("com.byd.ble.rssi.c", false, cl);
                 XposedBridge.hookAllMethods(rssiClsEv, "onRssiRead", new XC_MethodHook() {
@@ -561,6 +603,15 @@ public class BydProxModule implements IXposedHookLoadPackage {
 
             sHookSummary = "installed";
             log("W all installed");
+            try {
+                Intent ri = newEvent("READY");
+                ri.putExtra("modver", MODVER);
+                ri.putExtra("hooks", sHookSummary);
+                ri.putExtra("pid", Process.myPid());
+                ri.putExtra("ts", android.os.SystemClock.elapsedRealtime());
+                sendEvent(ri);
+                log("EV READY hooks=" + sHookSummary + " modver=" + MODVER);
+            } catch (Throwable tr) { logE("EV READY", tr); }
         } catch (Throwable t) {
             logE("installWatch", t);
         }
@@ -664,7 +715,13 @@ public class BydProxModule implements IXposedHookLoadPackage {
             Object svc = svcCls.getMethod("getInstance").invoke(null);
             Class<?> bCls = Class.forName("com.byd.ble.channel.btkey.connect.b", false, cl);
             Object req = bCls.getMethod("newImExplicitConnect").invoke(null);
-            Object ret = svcCls.getMethod("requestConnect", bCls).invoke(svc, req);
+            Object ret;
+            sGRequestConnect.set(Boolean.TRUE);
+            try {
+                ret = svcCls.getMethod("requestConnect", bCls).invoke(svc, req);
+            } finally {
+                sGRequestConnect.remove();
+            }
             log("H3 connect requestConnect(newImExplicitConnect) -> " + ret);
         } catch (Throwable t) {
             logE("connectNow", t);
@@ -681,7 +738,13 @@ public class BydProxModule implements IXposedHookLoadPackage {
             Class<?> bCls = Class.forName("com.byd.ble.channel.btkey.connect.b", false, cl);
             Object req = bCls.getMethod("newDirectConnect", android.bluetooth.BluetoothDevice.class, boolean.class, int.class)
                     .invoke(null, dev, Boolean.TRUE, Integer.valueOf(rssi));
-            Object ret = svcCls.getMethod("requestConnect", bCls).invoke(svc, req);
+            Object ret;
+            sGRequestConnect.set(Boolean.TRUE);
+            try {
+                ret = svcCls.getMethod("requestConnect", bCls).invoke(svc, req);
+            } finally {
+                sGRequestConnect.remove();
+            }
             log("H3 connectDirect(" + mac + "," + rssi + ") requestConnect -> " + ret);
         } catch (Throwable t) {
             logE("connectDirect", t);
@@ -959,6 +1022,24 @@ public class BydProxModule implements IXposedHookLoadPackage {
             if ("UNLOCK".equals(cmd)) { sendBtKeyCmd(cl, 9001); return; }
             if ("LOCK".equals(cmd)) { sendBtKeyCmd(cl, 9002); return; }
             if ("CONNECT".equals(cmd)) {
+                // v0.10: idempotent when already connected; serialize with the official App's own connect flow
+                try {
+                    Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+                    Object svc = svcCls.getMethod("getInstance").invoke(null);
+                    if (svc != null && (Boolean) svcCls.getMethod("isBtKeyServiceHasSuccess").invoke(svc)) {
+                        log("CONNECT: already connected (isBtKeyServiceHasSuccess=true) -> emit AUTH_OK");
+                        Intent ai = newEvent("AUTH_OK");
+                        ai.putExtra("ts", System.currentTimeMillis());
+                        sendEvent(ai);
+                        log("EV AUTH_OK (synthetic, already connected)");
+                        return;
+                    }
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (sLastAppConnectReqAt > 0 && now - sLastAppConnectReqAt < APP_CONNECT_SERIAL_MS) {
+                        log("CONNECT skipped: official App requestConnect " + (now - sLastAppConnectReqAt) + "ms ago (serialized)");
+                        return;
+                    }
+                } catch (Throwable t) { logE("CONNECT precheck", t); }
                 String mac = intent.getStringExtra("mac");
                 if (mac != null && mac.length() >= 17) connectDirect(cl, mac, intent.getIntExtra("rssi", -70));
                 else connectNow(cl);

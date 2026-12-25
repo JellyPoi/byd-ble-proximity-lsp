@@ -47,14 +47,11 @@ public final class Thresholds {
     public static final long RELINK_RETRY_MS = 2000L;
     public static final int RELINK_MAX_ATTEMPTS = 8;
     public static final long RELINK_GIVEUP_COOLDOWN_MS = 20000L;
-    public static final long AUTH_TIMEOUT_MS = 12000L;
+    // v0.7.5: CONNECT timeouts are event-driven -> see ConnectRules (NO_PROGRESS_MS / CHAN_AUTH_WAIT_MS / ...)
     public static final long UNLOCK_TIMEOUT_MS = 1500L;
     public static final long LOCK_TIMEOUT_MS = 1500L;
     public static final long LOCKSTATE_TIMEOUT_MS = 3000L;
     public static final long PING_KEEPALIVE_MS = 5000L;
-    public static final int CONNECT_MAX_ATTEMPTS = 3;     // initial + 2 retries
-    public static final long CONNECT_RETRY_INTERVAL_MS = 1000L;
-    public static final long CONN_FAIL_RETRY_DELAY_MS = 10000L;
     // v0.7.2 unlock budget: cold start am start -> valid HELLO 11.6-21.9 s (median 17.2 s, n=3); ANR 1/4 @ +22.9 s
     public static final long SESSION_WAIT_MS = 35000L;   // am start -> valid HELLO upper bound; pidof runs at +35 s
     public static final int AM_START_MAX_ATTEMPTS = 5;   // 0 / +3 / +8 / +15 / +25 s (first + 4 retries)

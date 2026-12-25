@@ -1,6 +1,6 @@
 # 比亚迪蓝牙钥匙「靠近解锁 / 离开上锁」— 路线二：官方原签包 + LSPosed 模块（探索中）
 
-> **状态：第 1 步实现中（2026-12-25 22:15）：模块 v0.9.2（IPC/事件集，冷启优化）+ 守候端正式 App `com.byd.proxguard` v0.2（UI + FSM，已迭代到 docs/14 v0.7.4：PULL 确认门 / LINK+PI 强信号打断 / 使用记录）。主机单测 189 PASS；20:50 首轮真实场景走通「PULL→冷启→LINK 解锁→自动回锁→manual_lock」；21:12 车边未解锁已定位（ArmGate 后台无传感器访问，修法待定）；SC-42..48 真机注入回归 PASS。详见 `STATE.md` 顶部、`docs/14` v0.7.4、`docs/15` §5.10–5.12。**
+> **状态：第 1 步实现中（2026-12-25 22:50）：模块 v0.10（IPC/事件集 + `READY`/`CHAN_READY`/`CONN_REQ` + `CONNECT` 幂等/串行化）+ 守候端正式 App `com.byd.proxguard` v0.2（UI + FSM，已迭代到 docs/14 v0.7.5：不杀 App 红线 / 冻结唤醒 / 事件驱动 CONNECT / 30 s 冷却说明）。主机单测 222 PASS；20:50 首轮真实场景走通「PULL→冷启→LINK 解锁→自动回锁→manual_lock」；21:12 车边未解锁已定位（ArmGate 后台无传感器访问，修法待定）；SC-49..SC-52 真机注入回归 PASS。详见 `STATE.md` 顶部、`docs/14` v0.7.5、`docs/15` §5.10–5.13。**
 > 性质：非官方个人技术研究；仅在自有车辆/自有设备上测试。
 
 ## 与前身方案的区别
@@ -22,19 +22,19 @@
 在**不改官方包、不重签名、不重打包、不再依赖桥接 APK 与 9 个 native so** 的前提下，用 LSPosed 模块挂在**官方原签 9.19.0 包（vc590，`com.byd.aeri.caranywhere`）**上，配合**一个独立的守候端 App**（负责扫描、RSSI 判定、状态机、阈值、省电/拉起释放官方 App）实现蓝牙靠近解锁与离车上锁。
 
 - 判定算法：**自己实现**（复用/移植前身 guard_v3 的阈值与 FSM 判定逻辑），**不实际使用**官方「蓝牙无感」（blecs 尝鲜功能）的算法；若能顺带调起官方 App 内部 BLE 钥匙能力（连接、读链路 RSSI、发 9001/9002）最好——这是待验证假设，**不假设一定能调通**。
-- 官方 App 有 SecNeo 加固壳、不受控时会自己耗电（壳保护线程等）；所以官方 App **不能常驻**，需要由独立守候端按需用 root 拉起、用完释放；如果官方能力在被省电压制时不可用/调不到，则该功能降级或放到独立 App 侧自行实现。
+- 官方 App 有 SecNeo 加固壳、不受控时会自己耗电（壳保护线程等）；所以官方 App **不能常驻**，需要由独立守候端按需用 root `am start` 拉起/唤醒；**守候端不 force-stop 官方 App**（v0.7.5 红线：释放只发 `RSSI_STOP` → 250 ms `DISCONNECT` 断链指令，App 后台/冻结/回收交系统省电策略，冻结时用 `am start` 唤醒）；如果官方能力在被省电压制时不可用/调不到，则该功能降级或放到独立 App 侧自行实现。
 - 必须 root（Magisk 或 KernelSU + Zygisk Next + LSPosed）。**放弃的是「无 root 方案」，不是 root。** 还必须做好 root/LSPosed 隐藏（官方 App 检测到 root/注入会崩溃或提示风险）。
 
-## 设备与当前进展（2026-12-25 05:55）
+## 设备与当前进展（2026-12-25 22:50）
 
 - 先行测试机 **一加 3T**：已刷 **LineageOS 22.2（Android 15 / API 35，`ro.build.type=userdebug`）**；Magisk 30.7 + Zygisk Next 1.5.3 + LSPosed 2.2.3。官方原签 **9.19.0 vc590 已安装并登录**（海豹 06 DM-i）。
   - 在 Android 9 上试过并失败：LSPosed 1.9.2 / 2.2.3、Vector 2.2、EdXposed 0.5.2.2 注入官方 9.19 全部被壳的 Xposed 检测杀掉（`0x88c`）；自写 ZN 原生补丁 `byd_shell_patch` 过关率仅 20–30%（docs/09）。
   - 换 Android 15 后，同一份 9.19 + 同一份模块注入**不触发**壳检测（E2 注入、E3 探到 9 个 BLE 类，docs/10）。
   - 「非安全环境」弹窗（梆梆 SDK root 检测）：触发点是 LineageOS 的 `userdebug`/`test-keys` 构建属性，用现成 Magisk 模块 **`ezme-nodebug`（Hide UserDebug, Test-Keys and LineageOS）** 解决（docs/11）。
-  - **BydProxMod v0.9.2**（docs/15）：signature 权限 `com.byd.proxmod.permission.CMD` 保护的 CMD 通道（nonce/seq）+ 事件集 HELLO/HB/AUTH_OK/CONN/CONN_FAIL/SCAN_FAIL/RSSI/LOCK/CMD_RESULT/ERR + 锁态回调变化推送 + `LOCKSTATE` 查询（跳过全 0 占位帧）+ AUTH_OK 自动查车况；v0.9.1 CMD 接收器独立线程（冷启 PING→rx 100 ms）；v0.9.2 先注册接收器并立即 `HELLO(init)`（hooks 移出冷启关键路径，`am start→HELLO(init)` 9.0–19.5 s）。**车边 H3 / 锁态实测已通过**（docs/13 §13–18：connect→auth→rssi→9001/9002、lock 1=UNLOCK 2=LOCKED）。
+  - **BydProxMod v0.10**（docs/15）：signature 权限 `com.byd.proxmod.permission.CMD` 保护的 CMD 通道（nonce/seq）+ 事件集 HELLO/HB/AUTH_OK/CONN/CONN_FAIL/SCAN_FAIL/RSSI/LOCK/CMD_RESULT/ERR + 锁态回调变化推送 + `LOCKSTATE` 查询（跳过全 0 占位帧）+ AUTH_OK 自动查车况；v0.9.1 CMD 接收器独立线程（冷启 PING→rx 100 ms）；v0.9.2 先注册接收器并立即 `HELLO(init)`（hooks 移出冷启关键路径，`am start→HELLO(init)` 9.0–19.5 s）；**v0.10 新增 `READY`/`CHAN_READY`/`CONN_REQ` 事件、`CONNECT` 幂等（已 success → 合成 `AUTH_OK`）、官方 App `requestConnect` 10 s 内跳过（串行化）**。**车边 H3 / 锁态实测已通过**（docs/13 §13–18：connect→auth→rssi→9001/9002、lock 1=UNLOCK 2=LOCKED）。
   - **第 0 步「息屏三关」在 3T / LineageOS 22.2 齐活**（docs/13 §17）：**T-D1 PASS**（PendingIntent + service-UUID filter 扫描：Dozing/INACTIVE 63 条/10 min；真深睡 `mState=IDLE`（force-idle）66 条/10 min，latMs 中位 20 ms，dumpsys Suspend 增量 0；空 filter 才会被挂起——初测 FAIL 是假阴性）；**T-H3-2 PASS**（息屏下 `newDirectConnect(mac,true,rssi)` 直连→auth 成功；T-D4 隐式扫描连接 FAIL）；**T-D2 PASS**（连接态息屏 10 min，RSSI 591 样本）。
-  - **`docs/14` v0.7.4**：用词「人已离开」、认车 service UUID 必须 + autoMac manufacturer data、全锚点化阈值（只暴露 `UNLOCK_FIRE`/`LOCK_FIRE`）、离群门 A 案（v0.7.1）、实测解锁预算（v0.7.2：`SESSION_WAIT_MS` 35 s / am start 0/+3/+8/+15/+25 s / 最多 2 轮）、PULL 确认门方案 A（v0.7.3：候选→确认→逃逸 + `RISE_DB`）、§4.6 门边优先（v0.7.4 强信号打断对 PI 与 LINK 同等生效；unlock-fail 冷却限频）、§8.1 锁态联动（`manual_lock` 四条件）、§4.7 使用记录（5 s 快照 / 按天滚动）、SC-31..SC-48。
-  - **`docs/15`**：第 1 步实现记录（G v0.2 类结构 / FSM 对照 / 模块 v0.9–v0.9.2 事件与权限 / 主机单测 189 PASS / 3T 实测记录（含 §5.10 20:53 真实场景、§5.11 21:12 失败原因、§5.12 v0.7.4 回归）与未完成项）。
+  - **`docs/14` v0.7.5**：用词「人已离开」、认车 service UUID 必须 + autoMac manufacturer data、全锚点化阈值（只暴露 `UNLOCK_FIRE`/`LOCK_FIRE`）、离群门 A 案（v0.7.1）、实测解锁预算（v0.7.2：`SESSION_WAIT_MS` 35 s / am start 0/+3/+8/+15/+25 s / 最多 2 轮）、PULL 确认门方案 A（v0.7.3：候选→确认→逃逸 + `RISE_DB`）、§4.6 门边优先（v0.7.4 强信号打断对 PI 与 LINK 同等生效；unlock-fail 冷却限频）、§8.1 锁态联动（`manual_lock` 四条件）、§4.7 使用记录（5 s 快照 / 按天滚动）、**v0.7.5 不杀 App 红线（只 `am start`，绝不 `am force-stop`）/ 冻结唤醒 / 事件驱动 CONNECT / §4.6.1 30 s 冷却说明**、SC-31..SC-52。
+  - **`docs/15`**：第 1 步实现记录（G v0.2 类结构 / FSM 对照 / 模块 v0.9–v0.10 事件与权限 / 主机单测 222 PASS / 3T 实测记录（含 §5.10 20:53 真实场景、§5.11 21:12 失败原因、§5.12 v0.7.4 回归、§5.13 v0.7.5 回归）与未完成项）。
 - 最终验证机 **小米 13**（Android 17 / KernelSU）——全部在 3T 跑通后才上，现在不碰。
 - 官方原包：`approach_unlock_20261223/apk/byd_official_9.19.0_vc590.apk`（minSdk=24 / target 35 / arm64-v8a）。
 
@@ -57,12 +57,12 @@ docs/10-3T刷Android15-E2E3通过.md     刷 Android 15 后 E2/E3 通过（BLE �
 docs/11-Android15-非安全环境弹窗与属性伪装.md   bouncy SDK 检测定位；最终用 ezme-nodebug 模块
 docs/12-20261225-收尾汇总与交接.md    12-25 00:32 收尾汇总（时间线 / 设备状态 / 改动台账 / 下一步）
 docs/13-Android15-H3实验模块v0.4.md  9.19 源码结论 + 命令通道/实验 + H3 跑通记录 + 第 0 步三关（§13–17，含 T-D1-IDLE）；文件名沿用，内容持续追加
-docs/14-守候端设计规格.md       ★ 守候端设计规格（Draft v0.7.4：锚点化阈值 / 门边优先（PI+LINK） / 锁态联动 / 「人已离开」语义 / PULL 确认门 / 使用记录）
-docs/15-第1步守候端G与模块v0.9实现.md  ★ 第 1 步实现记录（G v0.2 + 模块 v0.9.x + 单测 + 3T 实测（含 §5.10–5.12）+ 未完成项）
+docs/14-守候端设计规格.md       ★ 守候端设计规格（Draft v0.7.5：锚点化阈值 / 门边优先（PI+LINK） / 锁态联动 / 「人已离开」语义 / PULL 确认门 / 使用记录 / 不杀 App 红线 / 事件驱动 CONNECT）
+docs/15-第1步守候端G与模块v0.9实现.md  ★ 第 1 步实现记录（G v0.2 + 模块 v0.9.x–v0.10 + 单测 222 + 3T 实测（含 §5.10–5.13）+ 未完成项）
 docs/99-前身资料索引.md         冻结前身的资产路径索引
 docs/evidence/                  小体量结论证据（T-D1-IDLE 摘要/日志，已脱敏）；大证据与截图在 _local/（不入库），清单见其 README
-components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.9.2，源码 + manifest + build.sh；构建产物在 build/ 不入库）
-components/guard_app/           守候端 G com.byd.proxguard（v0.2 正式实现；src/ 18 类 + manifest + build.sh + test/ 主机单测 189 PASS；`GUARD_DEBUG=1` 为调试构建）
+components/lsp_module/          BydProxMod（LSPosed 模块；当前 v0.10，源码 + manifest + build.sh；构建产物在 build/ 不入库）
+components/guard_app/           守候端 G com.byd.proxguard（v0.2 正式实现；src/ 19 类 + manifest + build.sh + test/ 主机单测 222 PASS；`GUARD_DEBUG=1` 为调试构建）
 components/zn_shell_patch/      [A9 时期] Zygisk Next 原生补丁 byd_shell_patch（A15 不再需要，留档）
 components/env_spoof/           撤下的属性伪装脚本留档 + ezme-nodebug 模块包（现用）
 _local/                         （gitignore，不入库）本地私有证据/截图/原始日志/临时产物

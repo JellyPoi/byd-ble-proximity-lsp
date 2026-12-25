@@ -1,0 +1,62 @@
+package com.byd.proxguard;
+
+/**
+ * Event-driven CONNECT rules (docs/14 s4.3/s4.6 v0.7.5). Pure Java, host-testable.
+ *
+ * CONNECT is no longer retried on a blind 12 s timer: module events drive progress
+ * (CONN / CONN_FAIL / SCAN_FAIL / AUTH_OK / CHAN_READY / CONN_REQ); only a period with NO
+ * progress triggers a retry, and an explicit CONN_FAIL decides immediately.
+ *
+ * Timeouts calibrated from the 2026-12-25 car logs (docs/15 s5.10):
+ *   - direct connect -> onChannelReady: 10.16 s on the slowest attempt (20:51:21.663 -> 31.826)
+ *   - official requestConnect -> onChannelReady: 2.4 s (03:07 baseline) .. 7.1 s (20:51:48 -> 55.7)
+ *   - onChannelReady -> AUTH_OK/state=5: 3.27 s (both 03:07 and 20:51:55.718 -> 58.984)
+ *   - official App self-connect flow: requestConnect -> state=5 = 10.36 s (20:51)
+ *   - warm am start (existing/frozen process): 39-62 ms (18:27); cold start 9-20 s is a different path
+ */
+public final class ConnectRules {
+    public static final long NO_PROGRESS_MS = 15000L;          // CONNECT sent / last progress (non-CHAN) -> retry
+    public static final long CHAN_AUTH_WAIT_MS = 8000L;        // CHAN_READY seen -> wait AUTH (measured 3.27 s)
+    public static final long TIMEOUT_RETRY_DELAY_MS = 2000L;   // delay after a no-progress timeout before next CONNECT
+    public static final long CONN_FAIL_RETRY_DELAY_MS = 3000L; // delay after an explicit CONN_FAIL
+    public static final int MAX_ATTEMPTS = 3;
+    public static final long APP_CONNECT_GRACE_MS = 10000L;    // defer G CONNECT while official App connects itself
+    public static final long HOOKS_WAIT_MS = 12000L;           // wait READY / HELLO hooks=installed before CONNECT (cap)
+    public static final long HOOKS_PING_MS = 2000L;            // PING cadence while waiting for hooks
+    public static final long WAKE_SILENCE_MS = 3000L;          // HB is 1 Hz -> 3 s silence = frozen/unresponsive
+    public static final long WAKE_MIN_INTERVAL_MS = 8000L;     // am start wake throttle (warm resume 39-62 ms)
+
+    public static final int ACT_NONE = 0, ACT_RETRY = 1, ACT_FAIL = 2;
+
+    private ConnectRules() { }
+
+    /** events that prove a connect attempt is making progress (reset the no-progress timer). */
+    public static boolean isProgressEvent(String ev) {
+        return "CHAN_READY".equals(ev) || "CONN".equals(ev) || "CONN_FAIL".equals(ev)
+                || "SCAN_FAIL".equals(ev) || "AUTH_OK".equals(ev) || "CONN_REQ".equals(ev);
+    }
+
+    /** wait window after the last progress: shorter once the channel is ready and only AUTH is missing. */
+    public static long waitWindowMs(boolean chanReady) {
+        return chanReady ? CHAN_AUTH_WAIT_MS : NO_PROGRESS_MS;
+    }
+
+    /** attempt decision after a no-progress timeout (attempts = number of CONNECT already sent). */
+    public static int onTimeout(int attempts) {
+        return attempts < MAX_ATTEMPTS ? ACT_RETRY : ACT_FAIL;
+    }
+
+    /** attempt decision after an explicit CONN_FAIL from the module. */
+    public static int onConnFail(int attempts) {
+        return attempts < MAX_ATTEMPTS ? ACT_RETRY : ACT_FAIL;
+    }
+
+    public static long retryDelayMs(boolean explicitConnFail) {
+        return explicitConnFail ? CONN_FAIL_RETRY_DELAY_MS : TIMEOUT_RETRY_DELAY_MS;
+    }
+
+    /** module HELLO hooks field: "installed" = READY (v0.9.2+); "" = still installing. */
+    public static boolean hooksInstalled(String hooks) {
+        return hooks != null && "installed".equals(hooks.trim());
+    }
+}
