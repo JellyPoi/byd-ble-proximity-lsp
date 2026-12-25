@@ -178,6 +178,10 @@ public final class GuardEngine {
     private long mCdmLastTriggerAt = 0;       // dedup anchor for trigger
     private long mCdmSuppressUntil = 0;       // after LEFT done / manual_lock: ignore CDM triggers
     private long mCdmPendingAt = 0;           // appeared arrived while backoff/cooldown -> one catch-up retry
+    // v0.17.0 (option C): motion gate + CDM failure backoff/pause + scan recovery
+    private long mLastMotionAt = 0;           // last ArmGate motion (steps/sig-motion), elapsedRealtime
+    private boolean mCdmPaused = false;       // MAX_CONSECUTIVE_FAIL consecutive CDM failures -> wait for motion
+    private int mCdmFailCount = 0;
 
     // UNLOCK phases: 0 none, 1 sent awaiting CMD_RESULT, 2 timed out awaiting LOCKSTATE LOCK,
     // 3 retry scheduled, 4 retry sent awaiting CMD_RESULT
@@ -616,6 +620,12 @@ public final class GuardEngine {
     private void onArmMotion(String why) {
         long now = SystemClock.elapsedRealtime();
         mMotionActive = true;
+        mLastMotionAt = now; // v0.17.0 B: CDM trigger motion gate (recent motion only; never for leave)
+        if (mCdmPaused) {
+            mCdmPaused = false;
+            mCdmFailCount = 0;
+            GuardLog.i("CDM trigger pause cleared by motion (" + why + ")");
+        }
         GuardLog.i("ArmGate motion (" + why + ")");
         if (!mEnabled) return;
         if (mState == ST_IDLE) {
@@ -634,7 +644,18 @@ public final class GuardEngine {
         } else {
             GuardLog.i("session active, disarm deferred");
         }
+        maybeScanRecovery(now);
         updateStatus(now);
+    }
+
+    /** v0.17.0 optional (MOD ScanRecoveryPolicy): motion + stale scan registration (>=5 min) + ARMED + not connected. */
+    private void maybeScanRecovery(long now) {
+        if (!CdmRules.scanRecoveryDue(mEnabled, mScan != null && mScan.isPiScanning(), mState == ST_ARMED,
+                mSessAlive || mAuthOk, screenInteractive(), mScanStartedAt, now)) return;
+        GuardLog.i("scan recovery: PI scan registered " + ((now - mScanStartedAt) / 1000)
+                + "s ago, motion + ARMED + not connected -> re-register");
+        stopPiScan();
+        startPiScan();
     }
 
     private void onArmStill() {
@@ -775,7 +796,7 @@ public final class GuardEngine {
                 mCdmPendingAt = 0;
                 GuardLog.i("CDM pending retry expired (" + (CdmRules.PRESENT_TTL_MS / 1000) + "s since last appeared)");
             } else if (CdmRules.retryDue(true, mEnabled, screenInteractive(), CdmRules.macUsable(mAutoMac),
-                    mState == ST_ARMED, now, mBackoffUntil, mCdmLastAppearedAt)) {
+                    mState == ST_ARMED, mCdmPaused, now, mBackoffUntil, mCdmLastAppearedAt, mLastMotionAt)) {
                 mCdmPendingAt = 0;
                 cdmTriggerNear(now, "catch-up retry");
             }
@@ -896,9 +917,11 @@ public final class GuardEngine {
                             if (alive) {
                                 mLastError = "模块未加载（App 在跑但无 HELLO）";
                                 GuardLog.w("no session at " + (Thresholds.SESSION_WAIT_MS / 1000)
-                                        + "s: pidof alive -> 模块未加载 -> COOLDOWN 60s");
+                                        + "s: pidof alive -> 模块未加载 -> "
+                                        + (mCdmNear ? "CDM failure backoff" : "COOLDOWN 60s"));
                                 scheduleBydUnbind(800L, "no session (module not loaded)");
-                                enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (module not loaded)");
+                                if (mCdmNear) cdmFailureExit(t, "no session (module not loaded)");
+                                else enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (module not loaded)");
                             } else if (mAmRounds < Thresholds.MAX_AM_ROUNDS) {
                                 mAmRounds++;
                                 mLastError = "App 未起/被 ANR 杀，重试一轮";
@@ -909,9 +932,11 @@ public final class GuardEngine {
                                 doAmStart(t, "round " + mAmRounds);
                             } else {
                                 mLastError = "App 启动失败/被 ANR 杀（" + Thresholds.MAX_AM_ROUNDS + " 轮）";
-                                GuardLog.w("no session after " + Thresholds.MAX_AM_ROUNDS + " rounds -> COOLDOWN 60s");
+                                GuardLog.w("no session after " + Thresholds.MAX_AM_ROUNDS + " rounds -> "
+                                        + (mCdmNear ? "CDM failure backoff" : "COOLDOWN 60s"));
                                 scheduleBydUnbind(800L, "no session (2 rounds)");
-                                enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (2 rounds)");
+                                if (mCdmNear) cdmFailureExit(t, "no session (2 rounds)");
+                                else enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (2 rounds)");
                             }
                         }
                     });
@@ -1622,14 +1647,14 @@ public final class GuardEngine {
     private void gateTimeout(long now) {
         if (mCdmNear) {
             GuardLog.w("CDM gate timeout " + (Thresholds.CONNECT_WAIT_MS / 1000)
-                    + "s (no CONNECT after session ready) -> disconnect + backoff (App untouched)");
+                    + "s (no CONNECT after session ready) -> disconnect + CDM failure backoff (App untouched)");
             disconnectLink("cdm gate timeout");
-            enterBackoff(now, "cdm gate timeout");
-        } else {
-            GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> disconnect + backoff (App untouched)");
-            disconnectLink("gate timeout");
-            enterBackoff(now, "gate timeout");
+            cdmFailureExit(now, "gate timeout");
+            return;
         }
+        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> disconnect + backoff (App untouched)");
+        disconnectLink("gate timeout");
+        enterBackoff(now, "gate timeout");
         stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
@@ -1683,6 +1708,12 @@ public final class GuardEngine {
 
     private void failConnect(long now, String reason) {
         mLastError = "连接失败(" + reason + ")";
+        if (mCdmNear) {
+            GuardLog.w("CONNECT failed (" + reason + ") [CDM flow] -> backoff (App untouched)");
+            scheduleBydUnbind(800L, "connect fail");
+            cdmFailureExit(now, "connect fail " + reason);
+            return;
+        }
         GuardLog.w("CONNECT failed (" + reason + ") -> cooldown 30s (disconnect only, App untouched)");
         scheduleBydUnbind(800L, "connect fail");
         enterCooldown(now, Thresholds.CONNECT_FAIL_COOLDOWN_MS, "connect fail " + reason);
@@ -1748,6 +1779,15 @@ public final class GuardEngine {
         mLastLinkAt = now;
         mLinkStaleLogged = false;
         clearLinkWin();
+        if (mCdmNear && (mBackoffLevel > 0 || mBackoffUntil > 0 || mCdmFailCount > 0 || mCdmPaused)) {
+            // v0.17.0 A: "成功清零" - a CDM-origin flow that reaches AUTH_OK resets backoff/fail counter
+            mBackoffLevel = 0;
+            mBackoffUntil = 0;
+            mCdmFailCount = 0;
+            mCdmPaused = false;
+            persistRuntime(now);
+            GuardLog.i("CDM flow success (AUTH_OK) -> backoff level/fail count reset");
+        }
         if (mState == ST_WATCH_LEFT) {
             if (mLinkLost) {
                 GuardLog.i("WATCH_LEFT relinked (AUTH_OK)");
@@ -1896,6 +1936,8 @@ public final class GuardEngine {
         mUnlockArmed = rearm;
         mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: do not re-trigger while walking away in BLE range
         mCdmPendingAt = 0;
+        mCdmFailCount = 0; // v0.17.0 A: LEFT resets CDM failure backoff/pause
+        mCdmPaused = false;
         persistRuntime(now);
         disconnectLink("left:" + why);
         stopPiScan();
@@ -1955,6 +1997,8 @@ public final class GuardEngine {
         mUnlockArmed = false;
         mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: same walk-away suppress as LEFT
         mCdmPendingAt = 0;
+        mCdmFailCount = 0; // v0.17.0 A
+        mCdmPaused = false;
         persistRuntime(now);
         disconnectLink("manual_lock");
         stopPiScan();
@@ -2198,7 +2242,8 @@ public final class GuardEngine {
             boolean macOk = CdmRules.macMatches(mAutoMac, mac);
             boolean interactive = screenInteractive();
             int act = CdmRules.appearedAction(mEnabled, bootReady(), btOn(), macOk, interactive, mAuthOk,
-                    mState == ST_ARMED, mState == ST_COOLDOWN, now, mCdmLastTriggerAt, mBackoffUntil, mCdmSuppressUntil);
+                    mState == ST_ARMED, mState == ST_COOLDOWN, mCdmPaused, now, mCdmLastTriggerAt, mBackoffUntil,
+                    mCdmSuppressUntil, mLastMotionAt);
             if (act == CdmRules.ACT_PENDING) {
                 mCdmPendingAt = now;
                 GuardLog.i("CDM appeared (mac=" + maskMac(mac) + ") while backoff/cooldown active -> pending retry");
@@ -2214,6 +2259,9 @@ public final class GuardEngine {
                 else if (mAuthOk) why = "already authed";
                 else if (mState != ST_ARMED) why = "state=" + ST_NAMES[mState];
                 else if (now < mCdmSuppressUntil) why = "suppress " + remain(mCdmSuppressUntil, now) + "s after left/manual_lock";
+                else if (mCdmPaused) why = "CDM paused after " + mCdmFailCount + " consecutive failures (wait motion/unlock)";
+                else if (!CdmRules.motionFresh(mLastMotionAt, now)) why = "no recent motion (steps/sig-motion > "
+                        + (CdmRules.MOTION_GATE_MS / 1000) + "s ago)";
                 else why = "dedup <" + CdmRules.DEDUP_MS + "ms";
                 GuardLog.i("CDM appeared ignored (" + why + ")");
             }
@@ -2232,8 +2280,35 @@ public final class GuardEngine {
         }
         mCdmLastTriggerAt = now;
         mCdmPendingAt = 0;
-        GuardLog.i("CDM trigger (" + why + "): screen off, state=" + ST_NAMES[mState] + " -> NEAR (cdm direct)");
+        GuardLog.i("CDM trigger (" + why + "): screen off, state=" + ST_NAMES[mState]
+                + ", failures=" + mCdmFailCount + " -> NEAR (cdm direct)");
         enterNear(now, CdmRules.CONNECT_RSSI, true, true);
+    }
+
+    /**
+     * v0.17.0 A: CDM-origin failure exit. Escalating backoff (30/60/120/240/300 s via LockRules) instead of
+     * the old flat 30 s cooldown; after MAX_CONSECUTIVE_FAIL failures CDM triggers pause until next motion
+     * or unlock/LEFT (onAuthOk / finishLeft / onManualLock reset the counter).
+     */
+    private void cdmFailureExit(long now, String why) {
+        mCdmFailCount++;
+        if (mCdmFailCount >= CdmRules.MAX_CONSECUTIVE_FAIL) {
+            mCdmPaused = true;
+            mCdmPendingAt = 0;
+            GuardLog.w("CDM failures " + mCdmFailCount + "/" + CdmRules.MAX_CONSECUTIVE_FAIL
+                    + " -> pause CDM triggers until next motion/unlock");
+        }
+        GuardLog.w("CDM failure #" + mCdmFailCount + " (" + why + ") -> backoff (not flat cooldown)");
+        enterBackoff(now, "cdm " + why);
+        stopFgsWindowIfAny();
+        resetNearFlow();
+        mState = ST_ARMED;
+        mAuthOk = false;
+        mLinkLost = false;
+        clearLinkWin();
+        clearPiWindow();
+        persistRuntime(now);
+        updateStatus(now);
     }
 
     // ---------------- IPC: events in ----------------
@@ -2906,14 +2981,26 @@ public final class GuardEngine {
         });
     }
 
-    /** v0.16 debug: inject a CDM presence event (mac null/empty -> current autoMac). */
+    /** v0.16 debug: inject a CDM presence event (mac null/empty -> current autoMac). v0.17: use CTL "motion" first for the motion gate. */
     public void debugInjectCdm(final boolean appeared, final String mac) {
         post(new Runnable() {
             @Override
             public void run() {
+                long now = SystemClock.elapsedRealtime();
                 String m = (mac == null || mac.length() < 17) ? mAutoMac : mac;
                 GuardLog.i("DEBUG cdm " + (appeared ? "appeared" : "disappeared") + " mac=" + maskMac(m));
-                handleCdmEvent(appeared, m, SystemClock.elapsedRealtime());
+                handleCdmEvent(appeared, m, now);
+            }
+        });
+    }
+
+    /** v0.17.0 debug: inject an ArmGate-like motion event (tests motion gate, pause clear, scan recovery). */
+    public void debugInjectMotion() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("DEBUG motion");
+                onArmMotion("debug");
             }
         });
     }

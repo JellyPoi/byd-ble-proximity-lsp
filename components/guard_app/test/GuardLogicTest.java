@@ -386,51 +386,102 @@ public final class GuardLogicTest {
         eq("authedRelease link 0 falls back to auth stale", ConnectRules.authedRelease(0L, A, A + 10000L), ConnectRules.REL_LINK_STALE);
         eq("authedRelease link 0 + auth < stale -> none", ConnectRules.authedRelease(0L, A, A + 9999L), ConnectRules.REL_NONE);
 
-        // ---- v0.16 CdmRules: CDM onDeviceAppeared trigger / jitter / catch-up retry ----
+        // ---- v0.16/v0.17 CdmRules: CDM onDeviceAppeared trigger / jitter / catch-up / motion gate / backoff pause / scan recovery ----
+        final long M = A - 1000L; // recent motion 1 s before A
         check("cdm mac match (case-insensitive)", CdmRules.macMatches("TEST-MAC-01234567", "test-mac-01234567"));
         check("cdm mac mismatch", !CdmRules.macMatches("TEST-MAC-01234567", "TEST-MAC-01234568"));
         check("cdm mac auto empty", !CdmRules.macMatches("", "TEST-MAC-01234567"));
         check("cdm mac event short", !CdmRules.macMatches("TEST-MAC-01234567", "AA:BB"));
-        // appearedAction(enabled, bootReady, btOn, macOk, interactive, authed, stateArmed, stateCooldown,
-        //                now, lastTriggerAt, backoffUntil, suppressUntil)
-        eq("cdm armed screen-off -> trigger",
-                CdmRules.appearedAction(true, true, true, true, false, false, true, false, A, 0L, 0L, 0L), CdmRules.ACT_TRIGGER);
+        // appearedAction(enabled, bootReady, btOn, macOk, interactive, authed, stateArmed, stateCooldown, paused,
+        //                now, lastTriggerAt, backoffUntil, suppressUntil, lastMotionAt)
+        eq("cdm armed screen-off + recent motion -> trigger",
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_TRIGGER);
         eq("cdm screen on -> none",
-                CdmRules.appearedAction(true, true, true, true, true, false, true, false, A, 0L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, true, true, true, true, false, true, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm disabled -> none",
-                CdmRules.appearedAction(false, true, true, true, false, false, true, false, A, 0L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(false, true, true, true, false, false, true, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm bt off -> none",
-                CdmRules.appearedAction(true, true, false, true, false, false, true, false, A, 0L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, true, false, true, false, false, true, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm boot not ready -> none",
-                CdmRules.appearedAction(true, false, true, true, false, false, true, false, A, 0L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, false, true, true, false, false, true, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm already authed -> none",
-                CdmRules.appearedAction(true, true, true, true, false, true, true, false, A, 0L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, true, true, true, false, true, true, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm idle/watch/near not armed -> none",
-                CdmRules.appearedAction(true, true, true, true, false, false, false, false, A, 0L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, true, true, true, false, false, false, false, false, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm cooldown -> pending",
-                CdmRules.appearedAction(true, true, true, true, false, false, false, true, A, 0L, 0L, 0L), CdmRules.ACT_PENDING);
+                CdmRules.appearedAction(true, true, true, true, false, false, false, true, false, A, 0L, 0L, 0L, M), CdmRules.ACT_PENDING);
         eq("cdm backoff active -> pending",
-                CdmRules.appearedAction(true, true, true, true, false, false, true, false, A, 0L, A + 1L, 0L), CdmRules.ACT_PENDING);
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, 0L, A + 1L, 0L, M), CdmRules.ACT_PENDING);
         eq("cdm suppress window -> none",
-                CdmRules.appearedAction(true, true, true, true, false, false, true, false, A, 0L, 0L, A + 1L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, 0L, 0L, A + 1L, M), CdmRules.ACT_NONE);
         eq("cdm dedup <3000ms -> none",
-                CdmRules.appearedAction(true, true, true, true, false, false, true, false, A, A - 2999L, 0L, 0L), CdmRules.ACT_NONE);
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, A - 2999L, 0L, 0L, M), CdmRules.ACT_NONE);
         eq("cdm dedup at 3000ms -> trigger",
-                CdmRules.appearedAction(true, true, true, true, false, false, true, false, A, A - 3000L, 0L, 0L), CdmRules.ACT_TRIGGER);
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, A - 3000L, 0L, 0L, M), CdmRules.ACT_TRIGGER);
         eq("cdm suppress wins over cooldown pending",
-                CdmRules.appearedAction(true, true, true, true, false, false, false, true, A, 0L, 0L, A + 1L), CdmRules.ACT_NONE);
-        // retryDue(pending, enabled, interactive, macUsable, stateArmed, now, backoffUntil, lastAppearedAt)
-        check("cdm retry due at backoff expiry", CdmRules.retryDue(true, true, false, true, true, A + 30000L, A + 30000L, A));
-        check("cdm retry blocked during backoff", !CdmRules.retryDue(true, true, false, true, true, A + 29999L, A + 30000L, A));
-        check("cdm retry ttl edge ok", CdmRules.retryDue(true, true, false, true, true, A + 120000L, 0L, A));
-        check("cdm retry ttl expired", !CdmRules.retryDue(true, true, false, true, true, A + 120001L, 0L, A));
-        check("cdm retry not pending", !CdmRules.retryDue(false, true, false, true, true, A, 0L, A));
-        check("cdm retry screen on", !CdmRules.retryDue(true, true, true, true, true, A, 0L, A));
-        check("cdm retry not armed", !CdmRules.retryDue(true, true, false, true, false, A, 0L, A));
-        check("cdm retry disabled", !CdmRules.retryDue(true, false, false, true, true, A, 0L, A));
+                CdmRules.appearedAction(true, true, true, true, false, false, false, true, false, A, 0L, 0L, A + 1L, M), CdmRules.ACT_NONE);
+        // v0.17.0 B: motion gate
+        eq("cdm no motion ever -> none",
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, 0L, 0L, 0L, 0L), CdmRules.ACT_NONE);
+        eq("cdm motion stale boundary (120001ms) -> none",
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, 0L, 0L, 0L, A - 120001L), CdmRules.ACT_NONE);
+        eq("cdm motion fresh boundary (120000ms) -> trigger",
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, false, A, 0L, 0L, 0L, A - 120000L), CdmRules.ACT_TRIGGER);
+        check("cdm motionFresh 120000 true", CdmRules.motionFresh(A - 120000L, A));
+        check("cdm motionFresh 120001 false", !CdmRules.motionFresh(A - 120001L, A));
+        check("cdm motionFresh zero false", !CdmRules.motionFresh(0L, A));
+        // v0.17.0 A: paused after consecutive CDM failures
+        eq("cdm paused -> none",
+                CdmRules.appearedAction(true, true, true, true, false, false, true, false, true, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
+        eq("cdm paused wins over cooldown pending",
+                CdmRules.appearedAction(true, true, true, true, false, false, false, true, true, A, 0L, 0L, 0L, M), CdmRules.ACT_NONE);
+        eq("cdm MAX_CONSECUTIVE_FAIL", CdmRules.MAX_CONSECUTIVE_FAIL, 2);
+        eq("cdm MOTION_GATE_MS", CdmRules.MOTION_GATE_MS, 120000L);
+        // retryDue(pending, enabled, interactive, macUsable, stateArmed, paused, now, backoffUntil, lastAppearedAt, lastMotionAt)
+        check("cdm retry due at backoff expiry",
+                CdmRules.retryDue(true, true, false, true, true, false, A + 30000L, A + 30000L, A, A + 29000L));
+        check("cdm retry blocked during backoff",
+                !CdmRules.retryDue(true, true, false, true, true, false, A + 29999L, A + 30000L, A, A + 29000L));
+        check("cdm retry ttl edge ok",
+                CdmRules.retryDue(true, true, false, true, true, false, A + 120000L, 0L, A, A + 119000L));
+        check("cdm retry ttl expired",
+                !CdmRules.retryDue(true, true, false, true, true, false, A + 120001L, 0L, A, A + 119001L));
+        check("cdm retry not pending",
+                !CdmRules.retryDue(false, true, false, true, true, false, A, 0L, A, M));
+        check("cdm retry screen on",
+                !CdmRules.retryDue(true, true, true, true, true, false, A, 0L, A, M));
+        check("cdm retry not armed",
+                !CdmRules.retryDue(true, true, false, true, false, false, A, 0L, A, M));
+        check("cdm retry disabled",
+                !CdmRules.retryDue(true, false, false, true, true, false, A, 0L, A, M));
+        check("cdm retry paused",
+                !CdmRules.retryDue(true, true, false, true, true, true, A, 0L, A, M));
+        check("cdm retry motion stale",
+                !CdmRules.retryDue(true, true, false, true, true, false, A, 0L, A, A - 120001L));
+        check("cdm retry motion zero",
+                !CdmRules.retryDue(true, true, false, true, true, false, A, 0L, A, 0L));
         check("cdm pending expired edge", !CdmRules.pendingExpired(true, A + 120000L, A));
         check("cdm pending expired", CdmRules.pendingExpired(true, A + 120001L, A));
         eq("cdm connect rssi placeholder", CdmRules.CONNECT_RSSI, -86);
+        // v0.17.0 optional scan recovery (MOD ScanRecoveryPolicy)
+        final long S = 500000L;
+        eq("scan recovery SCAN_RECOVERY_AGE_MS", CdmRules.SCAN_RECOVERY_AGE_MS, 300000L);
+        check("scan recovery due at 300000ms",
+                CdmRules.scanRecoveryDue(true, true, true, false, true, S, S + 300000L));
+        check("scan recovery not due 299999ms",
+                !CdmRules.scanRecoveryDue(true, true, true, false, true, S, S + 299999L));
+        check("scan recovery screen off",
+                !CdmRules.scanRecoveryDue(true, true, true, false, false, S, S + 300000L));
+        check("scan recovery connected",
+                !CdmRules.scanRecoveryDue(true, true, true, true, true, S, S + 300000L));
+        check("scan recovery not armed",
+                !CdmRules.scanRecoveryDue(true, true, false, false, true, S, S + 300000L));
+        check("scan recovery disabled",
+                !CdmRules.scanRecoveryDue(false, true, true, false, true, S, S + 300000L));
+        check("scan recovery not scanning",
+                !CdmRules.scanRecoveryDue(true, false, true, false, true, S, S + 300000L));
+        check("scan recovery no start ts",
+                !CdmRules.scanRecoveryDue(true, true, true, false, true, 0L, S + 300000L));
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

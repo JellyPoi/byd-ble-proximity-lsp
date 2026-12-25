@@ -13,8 +13,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 MOD="$(cd "$ROOT/../lsp_module" && pwd)"
-VER="${1:-0.11}"
-VERCODE="${VERCODE:-11}"
+# Version scheme (v0.17.0+): versionName major.minor.patch; versionCode = major*10000 + minor*100 + patch
+# (0.17.0 -> 1700); patch only for behavior-neutral fixes (docs/log/tests/wording), behavior/protocol change bumps minor.
+VER="${1:-0.17.0}"
+VERCODE="${VERCODE:-1700}"
 DEBUG_BUILD="${GUARD_DEBUG:-0}"
 SDK="$ANDROID_SDK"
 BT="$SDK/build-tools/34.0.0"
