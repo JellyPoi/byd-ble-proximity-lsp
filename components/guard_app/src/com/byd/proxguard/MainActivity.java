@@ -369,7 +369,7 @@ public class MainActivity extends Activity {
                 return;
             }
             AssociationRequest req = buildCdmRequest();
-            GuardLog.i("CDM associate requested (self-managed, filter=serviceUuid " + BleScan.SERVICE_UUID + ")");
+            GuardLog.i("CDM associate requested (deviceProfile=watch, filter=serviceUuid " + BleScan.SERVICE_UUID + ")");
             cdm.associate(req, new CompanionDeviceManager.Callback() {
                 @Override
                 public void onDeviceFound(final IntentSender chooserLauncher) {
@@ -409,7 +409,7 @@ public class MainActivity extends Activity {
                 .build();
         return new AssociationRequest.Builder()
                 .setSingleDevice(true)
-                .setSelfManaged(true)
+                .setDeviceProfile(AssociationRequest.DEVICE_PROFILE_WATCH)
                 .setDisplayName("BYD Car")
                 .addDeviceFilter(df)
                 .build();

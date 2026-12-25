@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.byd.proxguard"
-    android:versionCode="13"
-    android:versionName="0.13">
+    android:versionCode="14"
+    android:versionName="0.14">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
-    <!-- v0.13 CDM (self-managed association) requirements -->
+    <!-- v0.14 CDM (device profile=WATCH + BLE filter) requirements -->
     <uses-feature
         android:name="android.software.companion_device_setup"
         android:required="false" />
@@ -32,7 +32,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- v0.12 CDM experiment (E7): companion association -> system-managed device presence -->
     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
-    <uses-permission android:name="android.permission.REQUEST_COMPANION_SELF_MANAGED" />
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_PROFILE_WATCH" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
 
     <!-- v0.7.6: package visibility for bindService to BYD's exported BleICCEService (background launch, no Activity) -->
@@ -50,7 +50,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="ProxGuard merged (guard G + BydProxMod) v0.13" />
+            android:value="ProxGuard merged (guard G + BydProxMod) v0.14" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

@@ -1,6 +1,11 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 05:10 更新，详见 docs/13 §13–18、docs/14 v0.8.2、docs/15 §5.10–5.20）
+## ★ 当前状态（2026-12-26 05:25 更新，详见 docs/13 §13–18、docs/14 v0.8.3、docs/15 §5.10–5.21）
+
+- **05:25 v0.14（CDM 改 device profile WATCH）+ 仓库 hooksPath 已启用；待用户车边重试关联 + 开自启动**：
+  - **v0.13 仍报错根因**（用户 4 次，杀后台重开一样）：`CDM associate ex java.lang.SecurityException: Application does not hold android.permission.REQUEST_COMPANION_SELF_MANAGED`；该权限在设备上 prot=signature|privileged，普通 App 永远拿不到 → self-managed 路线走死；targetSdk≥34 被 Android 14+ 强制 device profile 或 self-managed；本机 prot=normal 的 profile 仅 WATCH/GLASSES/MEDICAL。
+  - **v0.14 改动**：`AssociationRequest` 去掉 `setSelfManaged`，改 `.setDeviceProfile(AssociationRequest.DEVICE_PROFILE_WATCH)`（保留 `addDeviceFilter(BluetoothLeDeviceFilter(ScanFilter serviceUuid=BleScan.SERVICE_UUID))` + `setSingleDevice(true)` + `setDisplayName("BYD Car")`）；manifest 删 `REQUEST_COMPANION_SELF_MANAGED`、加 `REQUEST_COMPANION_PROFILE_WATCH`；其余不变（onAssociationPending/onDeviceFound/onAssociationCreated、startObservingDevicePresence(String mac)、GuardCompanionService）；不用降 targetSdk 绕过；版本 0.14/vc14/MODVER=0.14；236 PASS；构建 `<LOCAL>/ProxGuard-v0.14-dbg.apk` / `-v0.14-release.apk`、`<WORKSPACE>/ProxGuard-v0.14.apk`；05:15 装 Mi13 release（pid 29857，ARMED/FGS/PI scan started）→ **待用户车边点「关联车辆（CDM 系统弹窗选车）」+ 开自启动**。3T 暂留 v0.11。
+  - **hooksPath 已启用**：仓库本地执行 `git config core.hooksPath .githooks`（`git config --get core.hooksPath` = `.githooks`），本次提交时 pre-commit 自动跑 `hygiene_check` 并输出 `OK (0 hits)` 验证通过。
 
 - **05:10 v0.13（CDM 自管关联修复）+ 脱敏/防泄漏闸门 commit 168b637；待用户车边重试关联 + 开自启动**：
   - **v0.12 失败根因**（guard.log）：`CDM associate ex java.lang.IllegalStateException: Must declare uses-feature android.software.companion_device_setup in manifest to use this API`（用户点 4 次失败）；另缺 self-managed 参数/device filter/`startObservingDevicePresence`（不调则 onDeviceAppeared 不会来）。
