@@ -49,10 +49,19 @@ public final class LockRules {
         return Math.min(levelBefore + 1, 4);
     }
 
-    /** am start retry delay after attempt n (1-based): 2 s, 4 s, 8 s */
-    public static long amStartRetryDelayMs(int attemptsSoFar) {
-        if (attemptsSoFar <= 0) return 0L;
-        if (attemptsSoFar >= 3) return 8000L;
-        return 2000L << (attemptsSoFar - 1);
+    /**
+     * am start schedule from t0 (first attempt), docs/14 v0.7.2:
+     * attempt 1..5 at 0 / +3 / +8 / +15 / +25 s (first + 4 retries); pidof check at +35 s (SESSION_WAIT_MS).
+     * A 6th "attempt" maps to SESSION_WAIT_MS (pidof / end of wait).
+     */
+    public static long amStartOffsetMs(int attempt1Based) {
+        switch (attempt1Based) {
+            case 1: return 0L;
+            case 2: return 3000L;
+            case 3: return 8000L;
+            case 4: return 15000L;
+            case 5: return 25000L;
+            default: return Thresholds.SESSION_WAIT_MS;
+        }
     }
 }

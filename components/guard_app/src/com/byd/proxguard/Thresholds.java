@@ -32,7 +32,7 @@ public final class Thresholds {
     public static final long BACKOFF_MAX_MS = 300000L;
     public static final long PI_DEDUP_MS = 2000L;
     public static final long PI_FRESH_MS = 30000L;
-    public static final long CONNECT_WAIT_MS = 60000L;
+    public static final long CONNECT_WAIT_MS = 60000L;   // starts at session ready (valid HELLO/HB); cold start time NOT included
     public static final long PI_SESSION_END_MS = 120000L;
     public static final long PULL_GAP_MS = 30000L;
     public static final long NEAR_COOLDOWN_MS = 10000L;
@@ -52,7 +52,10 @@ public final class Thresholds {
     public static final int CONNECT_MAX_ATTEMPTS = 3;     // initial + 2 retries
     public static final long CONNECT_RETRY_INTERVAL_MS = 1000L;
     public static final long CONN_FAIL_RETRY_DELAY_MS = 10000L;
-    public static final int AM_START_RETRIES = 3;         // initial + 3 retries (2/4/8 s)
+    // v0.7.2 unlock budget: cold start am start -> valid HELLO 11.6-21.9 s (median 17.2 s, n=3); ANR 1/4 @ +22.9 s
+    public static final long SESSION_WAIT_MS = 35000L;   // am start -> valid HELLO upper bound; pidof runs at +35 s
+    public static final int AM_START_MAX_ATTEMPTS = 5;   // 0 / +3 / +8 / +15 / +25 s (first + 4 retries)
+    public static final int MAX_AM_ROUNDS = 2;           // pidof empty (not started / ANR-killed) -> one more full round
     public static final long UNLOCK_FAIL_COOLDOWN_MS = 30000L;
     public static final long CONNECT_FAIL_COOLDOWN_MS = 30000L;
     public static final long SCAN_FAIL_COOLDOWN_MS = 15000L;

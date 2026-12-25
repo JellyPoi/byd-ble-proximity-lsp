@@ -100,11 +100,20 @@ public final class GuardLogicTest {
         eq("next level 0->1", LockRules.nextBackoffLevel(0), 1);
         eq("next level cap 4", LockRules.nextBackoffLevel(4), 4);
 
-        // ---- am start retries 2/4/8 ----
-        eq("retry after 1", LockRules.amStartRetryDelayMs(1), 2000);
-        eq("retry after 2", LockRules.amStartRetryDelayMs(2), 4000);
-        eq("retry after 3", LockRules.amStartRetryDelayMs(3), 8000);
-        eq("retry after 4 (give up wait)", LockRules.amStartRetryDelayMs(4), 8000);
+        // ---- v0.7.2 unlock budget: am start schedule 0/+3/+8/+15/+25 s, pidof at +35 s, 2 rounds ----
+        eq("amStart att1", LockRules.amStartOffsetMs(1), 0);
+        eq("amStart att2", LockRules.amStartOffsetMs(2), 3000);
+        eq("amStart att3", LockRules.amStartOffsetMs(3), 8000);
+        eq("amStart att4", LockRules.amStartOffsetMs(4), 15000);
+        eq("amStart att5", LockRules.amStartOffsetMs(5), 25000);
+        eq("amStart att6 -> pidof", LockRules.amStartOffsetMs(6), 35000);
+        eq("amStart att7 -> pidof", LockRules.amStartOffsetMs(7), 35000);
+        eq("last attempt + 10s == pidof time", LockRules.amStartOffsetMs(5) + 10000L, Thresholds.SESSION_WAIT_MS);
+        eq("SESSION_WAIT_MS", Thresholds.SESSION_WAIT_MS, 35000);
+        eq("AM_START_MAX_ATTEMPTS", Thresholds.AM_START_MAX_ATTEMPTS, 5);
+        eq("MAX_AM_ROUNDS", Thresholds.MAX_AM_ROUNDS, 2);
+        eq("CONNECT_WAIT_MS (from session ready)", Thresholds.CONNECT_WAIT_MS, 60000);
+        check("session wait == 35 s", Thresholds.SESSION_WAIT_MS == 35000L);
 
         // ---- PiGate: outlier gate plan A (docs/14 s4.2 v0.7.1) ----
         // no history (<3): never outlier

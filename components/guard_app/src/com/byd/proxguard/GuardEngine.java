@@ -132,7 +132,8 @@ public final class GuardEngine {
     // NEAR / LAUNCHED flow
     private long mNearStartedAt = 0;
     private int mAmStartAttempts = 0;
-    private long mLastAmStartCalledAt = 0;
+    private long mNearAmBaseAt = 0;           // t0 of the current am start round (offset schedule base)
+    private int mAmRounds = 1;                // 1..MAX_AM_ROUNDS (pidof empty -> one more full round)
     private boolean mAmStartInFlight = false;
     private boolean mPidofChecking = false;
     private long mGateDeadline = 0;
@@ -751,15 +752,17 @@ public final class GuardEngine {
         }
         if (mAmStartInFlight || mPidofChecking) return;
         if (mAmStartAttempts == 0) {
+            if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
             doAmStart(now, "PULL");
             return;
         }
-        long since = now - mLastAmStartCalledAt;
-        if (mAmStartAttempts <= Thresholds.AM_START_RETRIES) {
-            if (since >= LockRules.amStartRetryDelayMs(mAmStartAttempts)) {
-                doAmStart(now, "retry " + mAmStartAttempts);
-            }
-        } else if (since >= 8000L) {
+        if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
+        long since = now - mNearAmBaseAt;
+        int nextAttempt = mAmStartAttempts + 1;
+        if (nextAttempt <= Thresholds.AM_START_MAX_ATTEMPTS) {
+            long off = LockRules.amStartOffsetMs(nextAttempt);
+            if (since >= off) doAmStart(now, "retry " + (nextAttempt - 1));
+        } else if (since >= Thresholds.SESSION_WAIT_MS) {
             mPidofChecking = true;
             RootShell.exec("pidof " + PKG_APP, new RootShell.Cb() {
                 @Override
@@ -769,10 +772,26 @@ public final class GuardEngine {
                         public void run() {
                             mPidofChecking = false;
                             if (mState != ST_NEAR || mConnectSent) return;
+                            long t = SystemClock.elapsedRealtime();
                             boolean alive = out != null && out.trim().length() > 0;
-                            mLastError = alive ? "模块未加载（App 在跑但无 HELLO）" : "App 启动失败/被杀";
-                            GuardLog.w("no session after am start x4: pidof alive=" + alive + " -> cooldown 60s");
-                            enterCooldown(SystemClock.elapsedRealtime(), Thresholds.COOLDOWN_MS, "no session");
+                            if (alive) {
+                                mLastError = "模块未加载（App 在跑但无 HELLO）";
+                                GuardLog.w("no session at " + (Thresholds.SESSION_WAIT_MS / 1000)
+                                        + "s: pidof alive -> 模块未加载 -> COOLDOWN 60s");
+                                enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (module not loaded)");
+                            } else if (mAmRounds < Thresholds.MAX_AM_ROUNDS) {
+                                mAmRounds++;
+                                mLastError = "App 未起/被 ANR 杀，重试一轮";
+                                GuardLog.w("no session at " + (Thresholds.SESSION_WAIT_MS / 1000)
+                                        + "s: pidof empty -> start round " + mAmRounds + "/" + Thresholds.MAX_AM_ROUNDS);
+                                mAmStartAttempts = 0;
+                                mNearAmBaseAt = t;
+                                doAmStart(t, "round " + mAmRounds);
+                            } else {
+                                mLastError = "App 启动失败/被 ANR 杀（" + Thresholds.MAX_AM_ROUNDS + " 轮）";
+                                GuardLog.w("no session after " + Thresholds.MAX_AM_ROUNDS + " rounds -> COOLDOWN 60s");
+                                enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (2 rounds)");
+                            }
                         }
                     });
                 }
@@ -1231,6 +1250,8 @@ public final class GuardEngine {
 
     private void resetNearFlow() {
         mAmStartAttempts = 0;
+        mNearAmBaseAt = 0;
+        mAmRounds = 1;
         mAmStartInFlight = false;
         mPidofChecking = false;
         mGateDeadline = 0;
@@ -1251,6 +1272,7 @@ public final class GuardEngine {
         resetNearFlow();
         mState = ST_NEAR;
         mNearStartedAt = now;
+        mNearAmBaseAt = now;
         mAuthOk = false;
         mGateDeadline = 0;
         if (mLastPiAt == 0) {
@@ -1594,10 +1616,11 @@ public final class GuardEngine {
             return;
         }
         mAmStartAttempts++;
-        mLastAmStartCalledAt = now;
+        if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
         mLastAmStartAt = now;
         mAmStartInFlight = true;
-        GuardLog.i("am start (" + why + ") attempt=" + mAmStartAttempts);
+        GuardLog.i("am start (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
+                + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000) + "s");
         RootShell.exec("am start -n " + ACT_MAIN, new RootShell.Cb() {
             @Override
             public void onDone(final int code, final String out) {
@@ -1950,6 +1973,7 @@ public final class GuardEngine {
         StringBuilder sb = new StringBuilder();
         sb.append("state=").append(ST_NAMES[mState]).append(mUnlockArmed ? " ARMED" : " unarmed");
         if (mState == ST_COOLDOWN) sb.append(" cd=").append(remain(mCooldownUntil, now)).append("s(").append(mCooldownReason).append(")");
+        if (mState == ST_NEAR) sb.append(" amTry=").append(mAmStartAttempts).append("/").append(Thresholds.AM_START_MAX_ATTEMPTS).append(" round=").append(mAmRounds);
         if (mBackoffUntil > now) sb.append(" backoff=").append(remain(mBackoffUntil, now)).append("s L").append(mBackoffLevel);
         if (mUnsupported) sb.append(" UNSUPPORTED");
         sb.append('\n');

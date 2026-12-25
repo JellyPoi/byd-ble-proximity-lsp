@@ -29,6 +29,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   - CMD lockstate -> btInquiryCarCondition() query, waits for callback <=3s (else lock=unknown)
  *   - after onRecvActionAuthSuccess: auto query car condition once (parallel with G LINK near logic)
  *   - logs thread/pid/latency/cached-before/query caller stack (for docs/13 car-side test)
+ * v0.9.2: register the CMD receiver and emit HELLO(init) right after Application.onCreate returns,
+ *   BEFORE probe()/installWatch() (hook install took ~3-10 s on 3T and used to sit on the
+ *   am start -> valid HELLO critical path; measured cold start 11.6-21.9 s, docs/15 s7-6).
+ *   Hooks are still installed immediately afterwards (well before CONNECT/AUTH can finish).
  * v0.9.1: CMD receiver is dispatched on a dedicated HandlerThread ("proxmod-ipc") so the
  *   PING/HELLO handshake does not wait for the official app's busy main thread
  *   (observed 47 s main-thread stall during cold start; docs/15 s9).
@@ -73,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.9.1";
+    private static final String MODVER = "0.9.2";
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
@@ -138,9 +142,10 @@ public class BydProxModule implements IXposedHookLoadPackage {
                                 sCl = cl;
                                 log("E2 app created: " + (app == null ? "null" : app.getClass().getName())
                                         + " cl=" + (cl == null ? "null" : cl.getClass().getName()));
+                                // v0.9.2: handshake path first (receiver + HELLO), hooks afterwards
+                                if (app instanceof Context) registerCmdReceiver((Context) app);
                                 probe(cl);
                                 installWatch(cl);
-                                if (app instanceof Context) registerCmdReceiver((Context) app);
                             } catch (Throwable t) {
                                 logE("after callApplicationOnCreate", t);
                             }
@@ -1032,13 +1037,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             }
             log("CMD receiver registered action=" + ACTION_CMD + " perm=" + CMD_PERM + " thread=proxmod-ipc");
             startHbLoop();
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try { Thread.sleep(600L); } catch (Throwable t) { }
-                    emitHello("init");
-                }
-            }, "proxmod-hello").start();
+            emitHello("init");   // v0.9.2: immediate (no 600 ms delay), before probe/hooks
         } catch (Throwable t) {
             logE("register CMD receiver", t);
         }
