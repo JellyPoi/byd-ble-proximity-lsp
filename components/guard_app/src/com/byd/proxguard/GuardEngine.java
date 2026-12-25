@@ -616,6 +616,7 @@ public final class GuardEngine {
                 return;
             }
             mState = ST_ARMED;
+            persistRuntime(now); // v0.7.9: keep guard.xml rt_state in sync with IDLE->ARMED (motion)
             GuardLog.i("-> ARMED (motion)");
             startPiScan();
             maybePreheat(now);
@@ -641,6 +642,7 @@ public final class GuardEngine {
         stopPiScan();
         if (mState != ST_IDLE) {
             mState = ST_IDLE;
+            persistRuntime(now); // v0.7.9: persist IDLE (reviewer 02:25: rt_state stayed ARMED after ArmGate still)
             GuardLog.i("-> IDLE (still)");
         }
         updateStatus(now);

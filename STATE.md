@@ -1,6 +1,12 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 02:00 更新，详见 docs/13 §13–18、docs/14 v0.7.8、docs/15 §5.10–5.16）
+## ★ 当前状态（2026-12-26 02:45 更新，详见 docs/13 §13–18、docs/14 v0.7.9、docs/15 §5.10–5.17）
+
+- **02:45 v0.7.9（02:25 评审小点）：rt_state 持久化修复 + §5.16 还原命令 + 02:11 解锁太灵敏实测定性（流程无 bug，阈值由用户调，代码不改）**：
+  - **02:11 解锁太灵敏核对（评审 02:25 转述日志；设备 02:2x 起无线 adb 不可达未二次拉原始行）**：`02:11:36.555 ArmGate motion → ARMED`；`37.782 PI -88`（会话已活，`-88 ≥ PULL_ABS -92` → `ACT_SESSION` 单条即 `NEAR(session alive)`，不拉起）；`39.729 PI -80`（`≥ CONNECT_GATE -85` 且 hooks ready → `CONNECT`）；`45.043 CHAN_READY`；`46.492 AUTH_OK`；`46.746/47.792 LINK -67/-67` → fast（`streak≥2 && med≥NEAR_FAST = U+3 = -72`）→ 第 2 帧 `47.793 UNLOCK send (fast)` → ack → lock=1 → `02:12:42 LEFT done → ARMED`。即使去掉快档，normal（`streak≥3 && med≥UNLOCK_FIRE = U = -75`）在第 3 帧 -74 时 `med([-67,-67,-74])=-67 ≥ -75` 仍触发 → 只晚 ~1 s。**流程无 bug；不改阈值/相关代码**；用户自调锚点（`validAnchors` L∈[U-17,U-7]；L=-85 时 U∈[-78,-68]，-72/-70/-68 均合法，再高须同调 L）。详见 docs/15 §5.17。
+  - **代码 v0.7.9（仅 J1）**：`onArmStill` 的 `mState != ST_IDLE` 分支加 `persistRuntime(now)`（ArmGate still→IDLE 未持久化，`guard.xml rt_state` 曾停在 1=ARMED 而 SNAP `st=IDLE`）；对称补 `onArmMotion` `ST_IDLE→ST_ARMED` 的 `persistRuntime(now)`。单测 `GuardLogicTest: PASS 236 FAIL 0`；重构建 `_local/ProxGuard-v0.2-dbg-v079.apk` / `-v079-release.apk`（debug `DEBUG=true` / release `false` + `CtlReceiver.onReceive` 仅 return；dex 无 `SeaLaunchActivity`/`am start -n`/`force-stop`）。
+  - **docs**：docs/14 升 **Draft v0.7.9**（J1–J4 修订表 + §6.5 状态持久化）；docs/15 新增 **§5.17**（02:11 时间线 + 两条判据算式 + 锚点约束）、**§5.16 补还原命令**（`settings delete global captive_portal_http_url/https_url/fallback_url`；`device_config delete connectivity ip_reachability_ignore_organic_nud_failure_version`；原值 null/未设）、§7-15；STATE/README 同步。
+  - **设备 / 待做**：**v0.7.9 未装机/未真机验证**——02:2x 起 3T 无线 adb 不可达（Wi-Fi 在线但 ping 4 发丢 2–4 = 50–66%；mDNS 仅旧 `38485` 且连接被拒；`43292` 亦被拒；疑 02:1x 用户带手机近车/离开/回房后 Wi-Fi 重连，adbwifi 被系统关或端口未广播）。设备上线后：装 v0.7.9；验证 `rt_state` 随 `st`；补拉 02:11 原始 guard.log/usage 存档；其余待办不变（NUD flag 自然验证、真车解锁锚点实测、熄屏 Doze 步数、无模块对照）。
 
 - **02:00 v0.7.8 收尾：SC-55 看门狗真机模拟 PASS + captive portal 国内 204 已验生效（network 112 VALIDATED 404 ms）+ 设备收敛 IDLE；待办仅剩 NUD flag 自然验证/真车解锁/熄屏步数/无模块对照**：
   - **captive portal 生效验证**：01:46:08 network 111（01:34:12 建、早于 01:37 设置）又发生一次 `Network disconnected. Disabling adbwifi`；01:46:11 重连建 network 112（此时 MIUI 204 URL + flag=true 已生效）：`dumpsys connectivity` `firstValidated` 较 `created` 仅 404 ms（对照 network 111：https/fallback 各 10 s 超时 → `isPartialConnectivity()=true Time=23071ms`），`NetworkCapabilities … VALIDATED` 且**无 `PARTIAL_CONNECTIVITY`** → 国内 204 生效；adbwifi 随 Wi-Fi 重连自动恢复、端口变 43292（mDNS 重试可连）。NUD flag `true`，network 112 的 monitor 读的是新值；`to be ignored` 待下次自然 organic NUD 失败验证。
