@@ -755,6 +755,10 @@ public final class GuardEngine {
                 && now - mLastSessAt >= ConnectRules.LAUNCHED_LOST_RECOVER_MS) {
             recoverLaunched(now);
         }
+        // 1e. v0.7.8 binding-regression (reviewer 00:50): release an authed session that never unlocks in
+        // ARMED / NEAR / LAUNCHED too (not only LAUNCHED). Without this, official-App self-connect in
+        // ARMED/NEAR with mAuthOk=true stayed "authed" forever when RSSI never reached UNLOCK_FIRE.
+        maybeReleaseAuthed(now);
         // 2. keepalive PING in session states (keeps M's lastGuardCmdAt fresh -> HB 1 Hz)
         if ((mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT)
                 && now - mLastCmdAt >= Thresholds.PING_KEEPALIVE_MS) {
@@ -912,11 +916,32 @@ public final class GuardEngine {
         updateStatus(now);
     }
 
-    /** v0.7.7: release an authed LAUNCHED session that is no longer useful (link lost / never unlocked). */
-    private void releaseLaunched(long now, String why) {
-        GuardLog.w("LAUNCHED release (" + why + ") -> disconnect + backoff (App untouched)");
-        disconnectLink("launched " + why);
-        enterBackoff(now, "launched " + why);
+    /**
+     * v0.7.8 (reviewer 00:50): unified authed release for ARMED / NEAR / LAUNCHED.
+     *  - link stale >= LINK_STALE_MS (10 s without RSSI)
+     *  - or authed >= LAUNCHED_HOLD_MS (120 s) without unlock
+     * WATCH_LEFT keeps its own 3 min timeout/relink; COOLDOWN keeps unlock-fail retry semantics.
+     */
+    private void maybeReleaseAuthed(long now) {
+        if (!mAuthOk) return;
+        if (mState != ST_ARMED && mState != ST_NEAR && mState != ST_LAUNCHED) return;
+        int rel = ConnectRules.authedRelease(mLastLinkAt, mAuthOkAt, now);
+        if (rel == ConnectRules.REL_LINK_STALE) {
+            long ref = Math.max(mLastLinkAt, mAuthOkAt);
+            releaseAuthed(now, "link stale " + ((now - ref) / 1000) + "s");
+        } else if (rel == ConnectRules.REL_HOLD) {
+            releaseAuthed(now, "hold " + (ConnectRules.LAUNCHED_HOLD_MS / 1000) + "s without unlock");
+        }
+    }
+
+    /** v0.7.7/0.7.8: release an authed session that is no longer useful (link lost / never unlocked). */
+    private void releaseAuthed(long now, String why) {
+        boolean launched = (mState == ST_LAUNCHED);
+        String tag = launched ? "LAUNCHED" : (ST_NAMES[mState] + " authed");
+        String reason = launched ? ("launched " + why) : (ST_NAMES[mState].toLowerCase(Locale.US) + " " + why);
+        GuardLog.w(tag + " release (" + why + ") -> disconnect + backoff (App untouched)");
+        disconnectLink(reason);
+        enterBackoff(now, reason);
         stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
@@ -928,21 +953,7 @@ public final class GuardEngine {
     }
 
     private void tickLaunched(long now) {
-        if (mAuthOk) {
-            // v0.7.7: with the background binding held, an authed LAUNCHED session would otherwise stay
-            // forever (and pin the CPU-hungry official process) when the user never gets close enough to
-            // unlock: release on LINK stale (10 s no RSSI) or after LAUNCHED_HOLD_MS without unlock.
-            long ref = mLastLinkAt > 0 ? mLastLinkAt : mAuthOkAt;
-            if (ref > 0 && now - ref >= Thresholds.LINK_STALE_MS) {
-                releaseLaunched(now, "link stale " + ((now - ref) / 1000) + "s");
-                return;
-            }
-            if (mAuthOkAt > 0 && now - mAuthOkAt >= ConnectRules.LAUNCHED_HOLD_MS) {
-                releaseLaunched(now, "hold " + (ConnectRules.LAUNCHED_HOLD_MS / 1000) + "s without unlock");
-                return;
-            }
-            return;
-        }
+        if (mAuthOk) return;
         // v0.7.5 event-driven CONNECT: retry only after an explicit delay, or after a window with NO progress.
         if (mNextConnectAt > 0) {
             if (now >= mNextConnectAt) {

@@ -34,6 +34,21 @@ public final class ConnectRules {
 
     public static final int ACT_NONE = 0, ACT_RETRY = 1, ACT_FAIL = 2;
 
+    /**
+     * v0.7.8 (reviewer 00:50): unified release decision for an authed session in ARMED / NEAR / LAUNCHED.
+     * LINK_STALE takes priority over HOLD. The link reference never predates the auth (onAuthOk resets
+     * mLastLinkAt, RSSI events only move it forward), so Math.max guards against a stale value from a
+     * previous session.
+     */
+    public static final int REL_NONE = 0, REL_LINK_STALE = 1, REL_HOLD = 2;
+
+    public static int authedRelease(long lastLinkAt, long authAt, long now) {
+        long ref = Math.max(lastLinkAt, authAt);
+        if (ref > 0 && now - ref >= Thresholds.LINK_STALE_MS) return REL_LINK_STALE;
+        if (authAt > 0 && now - authAt >= LAUNCHED_HOLD_MS) return REL_HOLD;
+        return REL_NONE;
+    }
+
     private ConnectRules() { }
 
     /** events that prove a connect attempt is making progress (reset the no-progress timer). */

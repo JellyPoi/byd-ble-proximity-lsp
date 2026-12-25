@@ -372,6 +372,20 @@ public final class GuardLogicTest {
         check("hooks empty not installed", !ConnectRules.hooksInstalled(""));
         check("hooks null not installed", !ConnectRules.hooksInstalled(null));
 
+        // ---- v0.7.8 ConnectRules.authedRelease: unified release for ARMED / NEAR / LAUNCHED ----
+        final long A = 1000000L;
+        eq("authedRelease no auth", ConnectRules.authedRelease(0L, 0L, A), ConnectRules.REL_NONE);
+        eq("authedRelease fresh auth/link", ConnectRules.authedRelease(A, A, A + 1000L), ConnectRules.REL_NONE);
+        eq("authedRelease link stale boundary-1 (9999ms)", ConnectRules.authedRelease(A, A, A + 9999L), ConnectRules.REL_NONE);
+        eq("authedRelease link stale at 10000ms", ConnectRules.authedRelease(A, A, A + 10000L), ConnectRules.REL_LINK_STALE);
+        eq("authedRelease link refreshed keeps holding", ConnectRules.authedRelease(A + 9000L, A, A + 11000L), ConnectRules.REL_NONE);
+        eq("authedRelease link refreshed hits hold at 120s", ConnectRules.authedRelease(A + 119000L, A, A + 120000L), ConnectRules.REL_HOLD);
+        eq("authedRelease hold boundary-1 (119999ms)", ConnectRules.authedRelease(A + 119000L, A, A + 119999L), ConnectRules.REL_NONE);
+        eq("authedRelease both stale+hold -> link stale first", ConnectRules.authedRelease(A, A, A + 130000L), ConnectRules.REL_LINK_STALE);
+        eq("authedRelease link older than auth uses auth", ConnectRules.authedRelease(A - 60000L, A, A + 5000L), ConnectRules.REL_NONE);
+        eq("authedRelease link 0 falls back to auth stale", ConnectRules.authedRelease(0L, A, A + 10000L), ConnectRules.REL_LINK_STALE);
+        eq("authedRelease link 0 + auth < stale -> none", ConnectRules.authedRelease(0L, A, A + 9999L), ConnectRules.REL_NONE);
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }
