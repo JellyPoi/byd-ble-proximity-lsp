@@ -41,6 +41,51 @@ public final class LockRules {
         return result == 1 && (pending || flowActive || attempts > 0);
     }
 
+    // ---- v0.20.0: command failure reason (module failReason extra) + door-open reminder rules ----
+
+    public static final String FR_OK = "ok", FR_CONFLICT = "conflict", FR_OPT_FAIL = "opt_fail",
+            FR_GEAR_NOT_OFF = "gear_not_off", FR_FAIL = "fail";
+
+    /** Normalize module failReason (old module without extra falls back to numeric result codes). */
+    public static String normalizeFailReason(String reported, int result) {
+        if (reported != null && reported.length() > 0) return reported;
+        if (result == 1) return FR_OK;
+        if (result == 66) return FR_CONFLICT;
+        if (result == 65) return FR_OPT_FAIL;
+        return FR_FAIL;
+    }
+
+    /** 9002 failReason gear_not_off / conflict: skip the 2nd 9002 and go straight to VERIFY_LOCK. */
+    public static boolean lockSkipSecondAttempt(String failReason) {
+        return FR_GEAR_NOT_OFF.equals(failReason) || FR_CONFLICT.equals(failReason);
+    }
+
+    /** v0.20.0 B: parseDoorStates byte (& 0x3F) non-zero means some door not closed; -1 = unknown -> no reminder. */
+    public static boolean doorOpenWarning(int doorStates) {
+        return doorStates >= 0 && (doorStates & 0x3F) != 0;
+    }
+
+    /** Notification text for an unconfirmed lock (VERIFY_LOCK outcome). */
+    public static String lockUnconfirmedText(String failReason, boolean stillUnlocked) {
+        String prefix = null;
+        if (FR_GEAR_NOT_OFF.equals(failReason)) prefix = "上锁失败：电源挡位未关闭";
+        else if (FR_CONFLICT.equals(failReason)) prefix = "上锁失败：蓝牙控制冲突";
+        if (stillUnlocked) return prefix != null ? prefix : "上锁未确认：车锁仍未锁上";
+        if (prefix != null) return prefix + "（未收到回执，请手动确认）";
+        return "上锁未确认（未收到回执，请手动确认）";
+    }
+
+    /** 9001 failure label; only opt_fail keeps the existing one-shot retry. */
+    public static String unlockFailText(String failReason, int result) {
+        if (FR_CONFLICT.equals(failReason)) return "解锁失败：蓝牙控制冲突";
+        if (FR_GEAR_NOT_OFF.equals(failReason)) return "解锁失败：电源挡位未关闭";
+        return "解锁失败(result=" + result + ")";
+    }
+
+    public static boolean unlockRetryAllowed(String failReason, int retryCount) {
+        return FR_OPT_FAIL.equals(failReason) && retryCount < 1;
+    }
+
     /** v0.19.0: 9002 attempts are capped at LOCK_MAX_ATTEMPTS (2). */
     public static boolean lockAttemptsExhausted(int attempts) {
         return attempts >= Thresholds.LOCK_MAX_ATTEMPTS;

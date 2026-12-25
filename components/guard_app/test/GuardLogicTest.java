@@ -13,6 +13,10 @@ public final class GuardLogicTest {
         check(name + " (got " + got + ", want " + want + ")", got == want);
     }
 
+    private static void eqs(String name, String got, String want) {
+        check(name + " (got " + got + ", want " + want + ")", got == null ? want == null : got.equals(want));
+    }
+
     public static void main(String[] args) {
         // ---- thresholds: defaults (docs/14 s4.0) ----
         Thresholds t = Thresholds.defaults();
@@ -536,6 +540,39 @@ public final class GuardLogicTest {
         eq("lock verify lock=0 -> UNKNOWN", LockRules.lockVerifyOutcome(0), LockRules.VERIFY_UNKNOWN);
         eq("lock verify lock=-1 (timeout) -> UNKNOWN", LockRules.lockVerifyOutcome(-1), LockRules.VERIFY_UNKNOWN);
         eq("lock verify lock=3 -> UNKNOWN", LockRules.lockVerifyOutcome(3), LockRules.VERIFY_UNKNOWN);
+
+        // ---- v0.20.0: command failReason / lock skip / doorStates / unlock fallback / notification texts ----
+        eqs("fr normalize null result=1", LockRules.normalizeFailReason(null, 1), LockRules.FR_OK);
+        eqs("fr normalize null result=66", LockRules.normalizeFailReason(null, 66), LockRules.FR_CONFLICT);
+        eqs("fr normalize null result=65", LockRules.normalizeFailReason(null, 65), LockRules.FR_OPT_FAIL);
+        eqs("fr normalize null result=9", LockRules.normalizeFailReason(null, 9), LockRules.FR_FAIL);
+        eqs("fr normalize reported kept", LockRules.normalizeFailReason("gear_not_off", 9), LockRules.FR_GEAR_NOT_OFF);
+        check("lock skip second on gear_not_off", LockRules.lockSkipSecondAttempt("gear_not_off"));
+        check("lock skip second on conflict", LockRules.lockSkipSecondAttempt("conflict"));
+        check("lock does not skip on opt_fail", !LockRules.lockSkipSecondAttempt("opt_fail"));
+        check("lock does not skip on fail", !LockRules.lockSkipSecondAttempt("fail"));
+        check("lock does not skip on timeout/null", !LockRules.lockSkipSecondAttempt(null));
+        check("door states -1 unknown -> no warning", !LockRules.doorOpenWarning(-1));
+        check("door states 0 -> no warning", !LockRules.doorOpenWarning(0));
+        check("door states 0x40 only high bits -> no warning (&0x3F=0)", !LockRules.doorOpenWarning(0x40));
+        check("door states 1 -> warning", LockRules.doorOpenWarning(1));
+        check("door states 0x3F -> warning", LockRules.doorOpenWarning(0x3F));
+        check("door states 0x41 -> warning (&0x3F=1)", LockRules.doorOpenWarning(0x41));
+        check("lock ok + doorStates!=0 still success", LockRules.lockResultIsSuccess(true, true, 1, 1));
+        eqs("lock unconfirmed default still unlocked", LockRules.lockUnconfirmedText(null, true), "上锁未确认：车锁仍未锁上");
+        eqs("lock unconfirmed gear still unlocked", LockRules.lockUnconfirmedText("gear_not_off", true), "上锁失败：电源挡位未关闭");
+        eqs("lock unconfirmed conflict still unlocked", LockRules.lockUnconfirmedText("conflict", true), "上锁失败：蓝牙控制冲突");
+        eqs("lock unconfirmed default timeout", LockRules.lockUnconfirmedText(null, false), "上锁未确认（未收到回执，请手动确认）");
+        eqs("lock unconfirmed gear timeout", LockRules.lockUnconfirmedText("gear_not_off", false), "上锁失败：电源挡位未关闭（未收到回执，请手动确认）");
+        eqs("lock unconfirmed conflict timeout", LockRules.lockUnconfirmedText("conflict", false), "上锁失败：蓝牙控制冲突（未收到回执，请手动确认）");
+        eqs("unlock fail text conflict", LockRules.unlockFailText("conflict", 66), "解锁失败：蓝牙控制冲突");
+        eqs("unlock fail text gear", LockRules.unlockFailText("gear_not_off", 99), "解锁失败：电源挡位未关闭");
+        eqs("unlock fail text opt_fail", LockRules.unlockFailText("opt_fail", 65), "解锁失败(result=65)");
+        check("unlock retry opt_fail retry0 allowed", LockRules.unlockRetryAllowed("opt_fail", 0));
+        check("unlock retry opt_fail retry1 not allowed", !LockRules.unlockRetryAllowed("opt_fail", 1));
+        check("unlock retry conflict not allowed", !LockRules.unlockRetryAllowed("conflict", 0));
+        check("unlock retry gear not allowed", !LockRules.unlockRetryAllowed("gear_not_off", 0));
+        check("unlock retry fail not allowed", !LockRules.unlockRetryAllowed("fail", 0));
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

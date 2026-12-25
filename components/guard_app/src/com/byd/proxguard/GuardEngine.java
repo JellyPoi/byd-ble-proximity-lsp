@@ -208,6 +208,9 @@ public final class GuardEngine {
     private long mLockRetryAt = 0;
     // v0.18.0/v0.19.0 lock flow: active from LEFT_CONFIRMED until finishLeft/cancel; purpose 0 none, 1 pre-lock, 2 VERIFY_LOCK
     private boolean mLockFlowActive = false;
+    private String mLockFailReason = null;    // v0.20.0 A: gear_not_off / conflict carried into VERIFY_LOCK notification text
+    private int mLastAppCmdId = 0;            // v0.20.0 C: last official-App onSendBtKeyCmd (record only)
+    private long mLastAppCmdAt = 0;
 
     private long mLastAbortAt = 0;
 
@@ -1858,7 +1861,7 @@ public final class GuardEngine {
             mLockQueryPurpose = 0;
             mLockCmdPending = false;
             mLockRetryAt = 0;
-            finishLockUnconfirmed(now, "上锁未确认（未收到回执，请手动确认）");
+            finishLockUnconfirmed(now, LockRules.lockUnconfirmedText(mLockFailReason, false));
             return;
         }
         mLinkLost = true;
@@ -1910,6 +1913,7 @@ public final class GuardEngine {
             return;
         }
         mLockAttempts = 0;
+        mLockFailReason = null; // v0.20.0 A
         mLockFlowActive = true; // v0.18.0: blocks repeated LEFT_CONFIRMED re-entry (no LOCKSTATE rerun/reset)
         mLockQueryPurpose = 1;
         mLockQueryAt = now;
@@ -1982,11 +1986,11 @@ public final class GuardEngine {
             LockAlert.clear(mCtx);
             finishLeft(now, "LOCK verified lock=2", true);
         } else if (out == LockRules.VERIFY_UNLOCKED) {
-            GuardLog.w("LOCK verify LOCKSTATE -> lock=1 (" + src + ") -> still unlocked -> alert + finish");
-            finishLockUnconfirmed(now, "上锁未确认：车锁仍未锁上");
+            GuardLog.w("LOCK verify LOCKSTATE -> lock=1 (" + src + ", reason=" + mLockFailReason + ") -> still unlocked -> alert + finish");
+            finishLockUnconfirmed(now, LockRules.lockUnconfirmedText(mLockFailReason, true));
         } else {
-            GuardLog.w("LOCK verify LOCKSTATE -> lock=" + lock + " (" + src + ") -> no reply/unknown -> alert + finish");
-            finishLockUnconfirmed(now, "上锁未确认（未收到回执，请手动确认）");
+            GuardLog.w("LOCK verify LOCKSTATE -> lock=" + lock + " (" + src + ", reason=" + mLockFailReason + ") -> no reply/unknown -> alert + finish");
+            finishLockUnconfirmed(now, LockRules.lockUnconfirmedText(mLockFailReason, false));
         }
     }
 
@@ -1997,14 +2001,20 @@ public final class GuardEngine {
         finishLeft(now, "LOCK unconfirmed", false);
     }
 
-    private void onLockResult(int result, long now) {
+    private void onLockResult(int result, String failReason, int doorStates, long now) {
         if (LockRules.lockResultIsSuccess(mLockCmdPending, mLockFlowActive, mLockAttempts, result)) {
             GuardLog.i("LOCK result=1 ok (pending=" + mLockCmdPending + ", flow=" + mLockFlowActive
-                    + ", attempts=" + mLockAttempts + ", verify=" + (mLockQueryPurpose == 2) + ")");
+                    + ", attempts=" + mLockAttempts + ", verify=" + (mLockQueryPurpose == 2)
+                    + ", doorStates=" + doorStates + ")");
             mLockCmdPending = false;
             mLockRetryAt = 0;
+            boolean doorWarn = LockRules.doorOpenWarning(doorStates); // v0.20.0 B
             LockAlert.clear(mCtx);
             finishLeft(now, "LOCK 9002 ok", true);
+            if (doorWarn) {
+                GuardLog.w("LOCK 9002 ok but doorStates=" + doorStates + " (&0x3F != 0) -> door-open reminder");
+                LockAlert.notifyDoorOpen(mCtx, doorStates);
+            }
             return;
         }
         if (!mLockCmdPending) {
@@ -2013,9 +2023,17 @@ public final class GuardEngine {
             return;
         }
         mLockCmdPending = false;
-        GuardLog.w("LOCK 9002 failed result=" + result + " (attempt " + mLockAttempts + ")");
-        mLastError = "上锁失败(result=" + result + ")";
-        lockAttemptFailed(now, "result=" + result);
+        GuardLog.w("LOCK 9002 failed result=" + result + " failReason=" + failReason + " (attempt " + mLockAttempts + ")");
+        mLastError = "上锁失败(" + failReason + "/" + result + ")";
+        if (LockRules.lockSkipSecondAttempt(failReason)) {
+            // v0.20.0 A: gear_not_off / conflict -> skip the 2nd 9002, go straight to VERIFY_LOCK with reason kept
+            mLockFailReason = failReason;
+            GuardLog.w("LOCK failReason=" + failReason + " -> skip attempt 2, straight to VERIFY_LOCK");
+            startLockVerify(now, "failReason=" + failReason);
+            return;
+        }
+        mLockFailReason = null;
+        lockAttemptFailed(now, "result=" + result + " failReason=" + failReason);
     }
 
     private void finishLeft(long now, String why, boolean rearm) {
@@ -2024,6 +2042,7 @@ public final class GuardEngine {
         mLockRetryAt = 0;
         mLockFlowActive = false;
         mLockAttempts = 0;
+        mLockFailReason = null;
         mBackoffLevel = 0;
         mBackoffUntil = 0;
         mUnlockArmed = rearm;
@@ -2115,6 +2134,7 @@ public final class GuardEngine {
         mLockRetryAt = 0;
         mLockFlowActive = false;
         mLockAttempts = 0;
+        mLockFailReason = null;
         LockAlert.clear(mCtx);
         mUnlockArmed = false;
         mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: same walk-away suppress as LEFT
@@ -2498,7 +2518,10 @@ public final class GuardEngine {
             } else if ("LOCK".equals(ev)) {
                 onLockEvent(it.getIntExtra("lock", -1), String.valueOf(it.getStringExtra("src")), now);
             } else if ("CMD_RESULT".equals(ev)) {
-                onCmdResult(it.getIntExtra("id", 0), it.getIntExtra("result", -1), it.getIntExtra("state", -1), now);
+                onCmdResult(it.getIntExtra("id", 0), it.getIntExtra("result", -1), it.getIntExtra("state", -1),
+                        String.valueOf(it.getStringExtra("failReason")), it.getIntExtra("doorStates", -1), now);
+            } else if ("APP_CMD".equals(ev)) {
+                onAppCmd(it.getIntExtra("id", 0), String.valueOf(it.getStringExtra("src")), now);
             } else if ("READY".equals(ev)) {
                 onReadyEvent(now); // v0.7.5: module hooks installed
             } else if ("CHAN_READY".equals(ev)) {
@@ -2667,15 +2690,28 @@ public final class GuardEngine {
     }
 
     private void onCmdResult(int id, int result, int state, long now) {
-        GuardLog.i("CMD_RESULT id=" + id + " result=" + result + " state=" + state);
+        onCmdResult(id, result, state, null, -1, now);
+    }
+
+    private void onCmdResult(int id, int result, int state, String failReason, int doorStates, long now) {
+        String fr = LockRules.normalizeFailReason(failReason, result);
+        GuardLog.i("CMD_RESULT id=" + id + " result=" + result + " state=" + state + " failReason=" + fr
+                + (id == 9002 && result == 1 ? " doorStates=" + doorStates : ""));
         if (id == 9001) {
-            onUnlockResult(result, now);
+            onUnlockResult(result, fr, now);
         } else if (id == 9002) {
-            onLockResult(result, now);
+            onLockResult(result, fr, doorStates, now);
         }
     }
 
-    private void onUnlockResult(int result, long now) {
+    /** v0.20.0 C: official App sent a key command; record only (no FSM change). */
+    private void onAppCmd(int id, String src, long now) {
+        mLastAppCmdId = id;
+        mLastAppCmdAt = now;
+        GuardLog.i("APP_CMD id=" + id + " src=" + src + " (official App key cmd; record only, FSM unchanged)");
+    }
+
+    private void onUnlockResult(int result, String failReason, long now) {
         if (mUnlockPhase != 1 && mUnlockPhase != 4) {
             GuardLog.i("UNLOCK result ignored (no pending unlock)");
             return;
@@ -2684,13 +2720,13 @@ public final class GuardEngine {
             onUnlockAck(now);
             return;
         }
-        GuardLog.w("UNLOCK result=" + result + " (failed)");
-        mLastError = "解锁失败(result=" + result + ")";
-        if (result == 65 && mUnlockRetryCount < 1) {
-            scheduleUnlockRetry(now, 1000L, "result 65");
+        GuardLog.w("UNLOCK result=" + result + " failReason=" + failReason + " (failed)");
+        mLastError = LockRules.unlockFailText(failReason, result);
+        if (LockRules.unlockRetryAllowed(failReason, mUnlockRetryCount)) {
+            scheduleUnlockRetry(now, 1000L, "failReason=" + failReason);
         } else {
             mUnlockPhase = 0;
-            enterCooldown(now, Thresholds.UNLOCK_FAIL_COOLDOWN_MS, "unlock result " + result);
+            enterCooldown(now, Thresholds.UNLOCK_FAIL_COOLDOWN_MS, "unlock " + failReason + " result=" + result);
         }
     }
 
@@ -2875,6 +2911,7 @@ public final class GuardEngine {
         sb.append(" am=").append(mLastAmStartAt > 0 ? (now - mLastAmStartAt) / 1000 : -1).append('s');
         sb.append(" bg=").append(mBydConn == null ? "none" : (mBydBound ? "bound" : "binding"));
         sb.append(" iss=").append(mLastIssueAt > 0 ? (now - mLastIssueAt) / 1000 : -1).append('s');
+        sb.append(" appcmd=").append(mLastAppCmdAt > 0 ? (mLastAppCmdId + "@" + ((now - mLastAppCmdAt) / 1000) + "s") : "-");
         return sb.toString();
     }
 
@@ -3034,10 +3071,25 @@ public final class GuardEngine {
     }
 
     public void debugInjectCmdResult(final int id, final int result) {
+        debugInjectCmdResult(id, result, null, -1);
+    }
+
+    public void debugInjectCmdResult(final int id, final int result, final String failReason, final int doorStates) {
         post(new Runnable() {
             @Override
             public void run() {
-                onCmdResult(id, result, 6, SystemClock.elapsedRealtime());
+                onCmdResult(id, result, 6, failReason, doorStates, SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    /** v0.20.0 debug: inject an official-App APP_CMD event (record only; tests FSM unchanged). */
+    public void debugInjectAppCmd(final int id) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("DEBUG APP_CMD id=" + id);
+                onAppCmd(id, "app", SystemClock.elapsedRealtime());
             }
         });
     }

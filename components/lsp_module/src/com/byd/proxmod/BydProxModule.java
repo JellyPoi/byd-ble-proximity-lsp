@@ -41,7 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     (signature-level; only same-signature G can send); every CMD must carry a nonce
  *   - every event echoes nonce + monotonically increasing seq (per nonce)
  *   - events: HELLO (init / autoMac change / PING), HB 1 Hz while G sent a CMD <=60 s ago,
- *     AUTH_OK, CONN, CONN_FAIL, SCAN_FAIL, RSSI, LOCK, CMD_RESULT, ERR
+ *     AUTH_OK, CONN, CONN_FAIL, SCAN_FAIL, RSSI, LOCK, CMD_RESULT (+failReason/doorStates v0.20.0), APP_CMD (v0.20.0), ERR
  *   - lockstate query ignores all-zero placeholder frames (lock=-1) and waits for a real state
  * v0.4: H3 experiment harness (all inside the official process, everything happens in this module):
  *   - more watch hooks: ChanMgr.triggerBtConnect, BtSvc.requestConnect/prepareConnect/onChannelReady/
@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.19.0"; // v0.19.0 merged APK: G lock max 2x9002 + VERIFY_LOCK alert; module protocol unchanged
+    private static final String MODVER = "0.20.0"; // v0.20.0 merged APK: failReason/doorStates/APP_CMD + high-level cmd mutex; module protocol extended (CMD_RESULT extras, APP_CMD event)
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
@@ -92,6 +92,12 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile long sLastAppConnectReqAt = 0;
     private static final long APP_CONNECT_SERIAL_MS = 10000L; // don't add a competing direct connect while the official App just started its own
     private static final ThreadLocal<Boolean> sGRequestConnect = new ThreadLocal<Boolean>();
+    // v0.20.0: G-origin command marker (ThreadLocal covers onSendBtKeyCmd(int) -> onSendBtKeyCmd(boolean,int) chain)
+    private static final ThreadLocal<Integer> sGuardSendingId = new ThreadLocal<Integer>();
+    private static final ThreadLocal<Long> sLastAppCmdAt = new ThreadLocal<Long>();
+    private static final ThreadLocal<Integer> sLastAppCmdId = new ThreadLocal<Integer>();
+    private static final String BT_JNI = "com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils";
+    private static volatile int sGearNotOff = -2; // -2 unresolved, -1 unavailable, else value
 
     // ---- v0.8 lock linkage ----
     private static final String ACTION_EV = "com.byd.proxguard.EV";
@@ -584,23 +590,35 @@ public class BydProxModule implements IXposedHookLoadPackage {
                             int result = b[3] & 0xff;
                             int id = code == 0x05 ? 9001 : (code == 0x07 ? 9002 : 0);
                             if (id == 0) return;
+                            String failReason = failReasonOf(cl, result); // v0.20.0 A
+                            int doorStates = -1;
+                            if (id == 9002 && result == 1) doorStates = parseDoorStatesOf(cl, b); // v0.20.0 B
                             Intent i = newEvent("CMD_RESULT");
                             i.putExtra("id", id);
                             i.putExtra("result", result);
+                            i.putExtra("failReason", failReason);
+                            if (id == 9002 && result == 1) i.putExtra("doorStates", doorStates);
                             i.putExtra("state", result == 1 ? 6 : (sLastConnState > 0 ? sLastConnState : 7));
                             i.putExtra("raw", hexOf(b, 32));
                             i.putExtra("ts", System.currentTimeMillis());
                             sendEvent(i);
-                            log("EV CMD_RESULT id=" + id + " result=" + result + " raw=" + hexOf(b, 32));
+                            log("EV CMD_RESULT id=" + id + " result=" + result + " failReason=" + failReason
+                                    + (id == 9002 && result == 1 ? " doorStates=" + doorStates : "")
+                                    + " raw=" + hexOf(b, 32));
                         } catch (Throwable t) { }
                     }
                 });
                 log("W installed v0.9 CMD_RESULT hook");
             } catch (Throwable t) { logE("hook CMD_RESULT", t); }
 
+            // ---- v0.20.0 C: observe official App onSendBtKeyCmd + G-origin marking ----
+            installSendCmdHook(cl);
+
             // ---- v0.8: register car-condition listener once at startup (change -> LOCK event) ----
             ensureCarCondListener(cl, "install");
 
+            int gearVal = resolveGearNotOff(cl); // v0.20.0 A: log actual getTroubleGearNotOFF() value for verification
+            log("W gearNotOFF=" + gearVal + (gearVal < 0 ? " (unavailable)" : ""));
             sHookSummary = "installed";
             log("W all installed");
             try {
@@ -703,9 +721,123 @@ public class BydProxModule implements IXposedHookLoadPackage {
             Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
             Object svc = svcCls.getMethod("getInstance").invoke(null);
             log("H3 sendCmd onSendBtKeyCmd(" + id + ") svc=" + (svc != null));
-            if (svc != null) svcCls.getMethod("onSendBtKeyCmd", int.class).invoke(svc, id);
+            if (svc == null) return;
+            waitHighLevelIdle(svcCls, svc, id); // v0.20.0 C: wait <=1s if official high-level control is busy
+            sGuardSendingId.set(Integer.valueOf(id));
+            try {
+                svcCls.getMethod("onSendBtKeyCmd", int.class).invoke(svc, id);
+            } finally {
+                sGuardSendingId.remove();
+            }
         } catch (Throwable t) {
             logE("sendBtKeyCmd " + id, t);
+        }
+    }
+
+    /**
+     * v0.20.0 C: official blecs/d avoids the BLE channel while isHighBtControl()
+     * (getCurrentForegroundOptType() != 0). Before G-driven UNLOCK/LOCK: short wait (250 ms poll, <=1 s);
+     * if still busy, log "W cmd busy official high-level control" and send anyway.
+     */
+    private void waitHighLevelIdle(Class<?> svcCls, Object svc, int id) {
+        try {
+            Method gm = svcCls.getMethod("getCurrentForegroundOptType");
+            for (int i = 0; i <= 4; i++) {
+                Object v = gm.invoke(svc);
+                int t = (v instanceof Number) ? ((Number) v).intValue() : 0;
+                if (t == 0) {
+                    if (i > 0) log("W cmd high-level idle after " + (i * 250) + "ms (id=" + id + ")");
+                    return;
+                }
+                if (i == 0) log("W cmd busy official high-level control optType=" + t + " id=" + id + " -> wait <=1s");
+                if (i == 4) break;
+                try { Thread.sleep(250L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            }
+            log("W cmd busy official high-level control (still busy after 1s) -> send anyway id=" + id);
+        } catch (Throwable t) {
+            // getCurrentForegroundOptType unavailable -> do not block command sending
+        }
+    }
+
+    // ---- v0.20.0 A/B helpers (reflection into BtJniUtils, failure tolerant) ----
+
+    private static int resolveGearNotOff(ClassLoader cl) {
+        if (sGearNotOff >= -1) return sGearNotOff;
+        try {
+            Class<?> jni = Class.forName(BT_JNI, false, cl);
+            Object v = jni.getMethod("getTroubleGearNotOFF").invoke(null);
+            if (v instanceof Number) sGearNotOff = ((Number) v).intValue() & 0xff;
+            else sGearNotOff = -1;
+        } catch (Throwable t) {
+            sGearNotOff = -1;
+            log("W gearNotOFF unavailable: " + t);
+        }
+        return sGearNotOff;
+    }
+
+    private static String failReasonOf(ClassLoader cl, int result) {
+        if (result == 1) return "ok";
+        if (result == 66) return "conflict";
+        if (result == 65) return "opt_fail";
+        int gear = resolveGearNotOff(cl);
+        if (gear >= 0 && result == gear) return "gear_not_off";
+        return "fail";
+    }
+
+    private static int parseDoorStatesOf(ClassLoader cl, byte[] frame) {
+        try {
+            Class<?> jni = Class.forName(BT_JNI, false, cl);
+            Object v = jni.getMethod("parseDoorStates", byte[].class).invoke(null, (Object) frame);
+            if (v instanceof Number) return ((Number) v).intValue() & 0xff;
+        } catch (Throwable t) {
+            logE("parseDoorStates", t);
+        }
+        return -1;
+    }
+
+    /** v0.20.0 C: APP_CMD for official-App-originated onSendBtKeyCmd; G-origin marked via ThreadLocal. */
+    private void installSendCmdHook(final ClassLoader cl) {
+        try {
+            Class<?> svcCls = Class.forName("com.byd.ble.channel.btkey.connect.BtKeyService", false, cl);
+            XposedBridge.hookAllMethods(svcCls, "onSendBtKeyCmd", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        int id = -1;
+                        boolean intOverload = false;
+                        if (p.args != null) {
+                            if (p.args.length == 1 && p.args[0] instanceof Integer) {
+                                id = ((Integer) p.args[0]).intValue();
+                                intOverload = true;
+                            } else if (p.args.length == 2 && p.args[1] instanceof Integer) {
+                                id = ((Integer) p.args[1]).intValue();
+                            }
+                        }
+                        if (id < 0) return;
+                        Integer gid = sGuardSendingId.get();
+                        if (gid != null && gid.intValue() == id) {
+                            if (intOverload) log("W hk onSendBtKeyCmd(" + id + ") origin=g");
+                            return;
+                        }
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        Long lat = sLastAppCmdAt.get();
+                        Integer lid = sLastAppCmdId.get();
+                        if (lat != null && lid != null && lid.intValue() == id && now - lat.longValue() < 300L) return;
+                        sLastAppCmdAt.set(now);
+                        sLastAppCmdId.set(id);
+                        Intent ai = newEvent("APP_CMD");
+                        ai.putExtra("id", id);
+                        ai.putExtra("src", "app");
+                        ai.putExtra("ts", System.currentTimeMillis());
+                        sendEvent(ai);
+                        log("EV APP_CMD id=" + id + " src=app");
+                    } catch (Throwable t) {
+                    }
+                }
+            });
+            log("W installed onSendBtKeyCmd hooks (both overloads)");
+        } catch (Throwable t) {
+            logE("hook onSendBtKeyCmd", t);
         }
     }
 

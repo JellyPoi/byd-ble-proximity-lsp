@@ -6,7 +6,7 @@ import android.content.Intent;
 
 /**
  * Debug-only control entry (BuildFlags.DEBUG builds only; release builds ignore everything).
- * adb shell am broadcast -a com.byd.proxguard.CTL --es cmd <enable|disable|status|pi|lock|rssi|auth|result|hello|session|armed|scan_on|scan_off|state|cdm|motion|left|config> ...
+ * adb shell am broadcast -a com.byd.proxguard.CTL --es cmd <enable|disable|status|pi|lock|rssi|auth|result|hello|session|armed|scan_on|scan_off|state|cdm|motion|left|appcmd|config> ...
  */
 public class CtlReceiver extends BroadcastReceiver {
     @Override
@@ -32,7 +32,8 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("ready".equals(cmd)) g.debugInjectReady();
             else if ("chanready".equals(cmd)) g.debugInjectChanReady();
             else if ("connreq".equals(cmd)) g.debugInjectConnReq(intent.getStringExtra("src"));
-            else if ("result".equals(cmd)) g.debugInjectCmdResult(intent.getIntExtra("id", 9001), intent.getIntExtra("result", 1));
+            else if ("result".equals(cmd)) g.debugInjectCmdResult(intent.getIntExtra("id", 9001), intent.getIntExtra("result", 1),
+                    intent.getStringExtra("failReason"), intent.getIntExtra("doorStates", -1));
             else if ("hello".equals(cmd)) g.debugInjectHello(intent.getStringExtra("mac"));
             else if ("session".equals(cmd)) g.debugSetSession(intent.getBooleanExtra("alive", true), intent.getBooleanExtra("success", false));
             else if ("armed".equals(cmd)) g.debugSetArmed(intent.getBooleanExtra("armed", true));
@@ -42,6 +43,7 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("cdm".equals(cmd)) g.debugInjectCdm(!"disappeared".equals(intent.getStringExtra("ev")),
                     intent.getStringExtra("mac"));
             else if ("motion".equals(cmd)) g.debugInjectMotion();
+            else if ("appcmd".equals(cmd)) g.debugInjectAppCmd(intent.getIntExtra("id", 9001));
             else if ("left".equals(cmd)) g.debugInjectLeft();
             else if ("config".equals(cmd)) g.applyConfig(intent.getIntExtra("u", -75), intent.getIntExtra("l", -85),
                     intent.getBooleanExtra("preheat", false), intent.getBooleanExtra("fgs", false), intent.getBooleanExtra("pin", true));
