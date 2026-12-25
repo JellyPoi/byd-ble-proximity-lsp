@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.15"; // v0.15 merged APK: G CDM observe presence permission; module protocol unchanged
+    private static final String MODVER = "0.16"; // v0.16 merged APK: G CDM->direct CONNECT trigger; module protocol unchanged
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;

@@ -171,6 +171,14 @@ public final class GuardEngine {
     private long mBydBindAt = 0;              // v0.7.7: elapsedRealtime of the current bindService request (watchdog)
     private long mLastWakeBoundLogAt = 0;
 
+    // v0.16: CDM presence -> direct CONNECT path (screen-off discovery on HyperOS; no PI samples, no RSSI)
+    private boolean mCdmNear = false;         // current NEAR flow originated from onDeviceAppeared
+    private long mCdmLastAppearedAt = 0;
+    private long mCdmLastGoneAt = 0;
+    private long mCdmLastTriggerAt = 0;       // dedup anchor for trigger
+    private long mCdmSuppressUntil = 0;       // after LEFT done / manual_lock: ignore CDM triggers
+    private long mCdmPendingAt = 0;           // appeared arrived while backoff/cooldown -> one catch-up retry
+
     // UNLOCK phases: 0 none, 1 sent awaiting CMD_RESULT, 2 timed out awaiting LOCKSTATE LOCK,
     // 3 retry scheduled, 4 retry sent awaiting CMD_RESULT
     private int mUnlockPhase = 0;
@@ -761,6 +769,17 @@ public final class GuardEngine {
         // ARMED / NEAR / LAUNCHED too (not only LAUNCHED). Without this, official-App self-connect in
         // ARMED/NEAR with mAuthOk=true stayed "authed" forever when RSSI never reached UNLOCK_FIRE.
         maybeReleaseAuthed(now);
+        // 1f. v0.16 CDM catch-up retry: an onDeviceAppeared arrived while backoff/cooldown blocked the trigger
+        if (mCdmPendingAt > 0) {
+            if (CdmRules.pendingExpired(true, now, mCdmLastAppearedAt)) {
+                mCdmPendingAt = 0;
+                GuardLog.i("CDM pending retry expired (" + (CdmRules.PRESENT_TTL_MS / 1000) + "s since last appeared)");
+            } else if (CdmRules.retryDue(true, mEnabled, screenInteractive(), CdmRules.macUsable(mAutoMac),
+                    mState == ST_ARMED, now, mBackoffUntil, mCdmLastAppearedAt)) {
+                mCdmPendingAt = 0;
+                cdmTriggerNear(now, "catch-up retry");
+            }
+        }
         // 2. keepalive PING in session states (keeps M's lastGuardCmdAt fresh -> HB 1 Hz)
         if ((mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT)
                 && now - mLastCmdAt >= Thresholds.PING_KEEPALIVE_MS) {
@@ -904,9 +923,11 @@ public final class GuardEngine {
     /** v0.7.7: LAUNCHED lost its session (killed/ANR/frozen too long) -> fall back to NEAR and re-gate + rebind. */
     private void recoverLaunched(long now) {
         long silent = mLastSessAt > 0 ? (now - mLastSessAt) : -1;
-        GuardLog.w("LAUNCHED session lost " + (silent / 1000) + "s -> back to NEAR (re-gate + bg bind)");
+        boolean cdm = mCdmNear;
+        GuardLog.w("LAUNCHED session lost " + (silent / 1000) + "s -> back to NEAR" + (cdm ? " (cdm)" : "") + " (re-gate + bg bind)");
         mLastError = "会话丢失，回到 NEAR 重走靠近流程";
         resetNearFlow();
+        mCdmNear = cdm; // v0.16: keep CDM origin so the gate does not require a fresh PI sample
         mState = ST_NEAR;
         mNearStartedAt = now;
         mNearAmBaseAt = now;
@@ -916,7 +937,7 @@ public final class GuardEngine {
         mSessAlive = false;
         mConnectSent = false;
         persistRuntime(now); // v0.7.9: rt_state follows SNAP st
-        doAmStart(now, "launched recover");
+        doAmStart(now, cdm ? "CDM launched recover" : "launched recover");
         updateStatus(now);
     }
 
@@ -1522,10 +1543,16 @@ public final class GuardEngine {
         mUnlockRetryAt = 0;
         mUnlockWaitLockstate = false;
         mState7Phase = 0;
+        mCdmNear = false; // v0.16: cleared on every flow reset (enterNear/recoverLaunched re-set it when CDM)
     }
 
     private void enterNear(long now, int rssi, boolean launch) {
+        enterNear(now, rssi, launch, false);
+    }
+
+    private void enterNear(long now, int rssi, boolean launch, boolean cdm) {
         resetNearFlow();
+        mCdmNear = cdm;
         mState = ST_NEAR;
         mNearStartedAt = now;
         mNearAmBaseAt = now;
@@ -1534,14 +1561,16 @@ public final class GuardEngine {
         if (!mSessAlive) mAuthOk = false;
         mGateDeadline = 0;
         persistRuntime(now); // v0.7.9: rt_state follows SNAP st
-        if (mLastPiAt == 0) {
+        if (!cdm && mLastPiAt == 0) {
+            // v0.16: CDM flow never fabricates a PI sample (PI window stays untouched)
             mLastPiAt = now;
             mLastPiRssi = rssi;
         }
-        GuardLog.i("-> NEAR rssi=" + rssi + (launch ? " (bg launch)" : " (session alive)"));
-        if (launch && mFgsWindowOnPull) startFgsWindow(now);
+        GuardLog.i("-> NEAR rssi=" + rssi
+                + (cdm ? " (CDM direct, screen off, no PI sample)" : (launch ? " (bg launch)" : " (session alive)")));
+        if (launch && mFgsWindowOnPull && !cdm) startFgsWindow(now); // CDM: screen off, FGS scan window is useless
         if (launch) {
-            doAmStart(now, "PULL rssi=" + rssi);
+            doAmStart(now, cdm ? "CDM appeared" : ("PULL rssi=" + rssi));
         } else if (mBydConn == null) {
             // v0.7.7: session already alive (residual process / user-opened App) -> pin it with the same
             // background binding while the session is needed (bound priority, no Activity, App untouched).
@@ -1563,7 +1592,11 @@ public final class GuardEngine {
     private void evaluateConnectGate(long now) {
         if (mState != ST_NEAR || mConnectSent) return;
         if (mAuthOk) return; // v0.7.4: never send CONNECT on an already-authenticated session
-        if (!mSessAlive || mLastPiAt <= 0 || now - mLastPiAt > Thresholds.PI_FRESH_MS || mLastPiRssi < mTh.connectGate) return;
+        if (!mSessAlive) return;
+        // v0.16: CDM flow has no PI sample (screen off) -> bypass PI freshness/RSSI gate; hooks wait and
+        // official-App serialization below still apply.
+        if (!mCdmNear
+                && (mLastPiAt <= 0 || now - mLastPiAt > Thresholds.PI_FRESH_MS || mLastPiRssi < mTh.connectGate)) return;
         // v0.7.5: wait for module hooks (READY event / HELLO hooks=installed) before the first CONNECT;
         // 20:50 log: HELLO(init) arrived ~1.7 s before "W all installed", CONNECT was sent too early.
         if (!mHooksReady) {
@@ -1583,13 +1616,20 @@ public final class GuardEngine {
             }
             return;
         }
-        sendConnect(now, "gate rssi=" + mLastPiRssi);
+        sendConnect(now, mCdmNear ? "cdm direct" : ("gate rssi=" + mLastPiRssi));
     }
 
     private void gateTimeout(long now) {
-        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> disconnect + backoff (App untouched)");
-        disconnectLink("gate timeout");
-        enterBackoff(now, "gate timeout");
+        if (mCdmNear) {
+            GuardLog.w("CDM gate timeout " + (Thresholds.CONNECT_WAIT_MS / 1000)
+                    + "s (no CONNECT after session ready) -> disconnect + backoff (App untouched)");
+            disconnectLink("cdm gate timeout");
+            enterBackoff(now, "cdm gate timeout");
+        } else {
+            GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> disconnect + backoff (App untouched)");
+            disconnectLink("gate timeout");
+            enterBackoff(now, "gate timeout");
+        }
         stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
@@ -1622,10 +1662,12 @@ public final class GuardEngine {
         mNextConnectAt = 0;
         mGateDeadline = 0;
         mAuthOk = false;
+        int connRssi = mCdmNear ? CdmRules.CONNECT_RSSI : mLastPiRssi; // v0.16: CDM placeholder (never used for unlock)
         GuardLog.i("CONNECT (" + why + ") attempt=" + mConnectAttempts + " max=" + ConnectRules.MAX_ATTEMPTS
-                + " mac=" + maskMac(mAutoMac) + " rssi=" + mLastPiRssi + " hooks=" + (mHooksReady ? "ready" : "?"));
+                + " mac=" + maskMac(mAutoMac) + " rssi=" + connRssi + " hooks=" + (mHooksReady ? "ready" : "?")
+                + (mCdmNear ? " cdm=1" : ""));
         persistRuntime(now); // v0.7.9: rt_state follows SNAP st
-        sendCmdConnect(mLastPiRssi);
+        sendCmdConnect(connRssi);
     }
 
     private void onConnectTimeout(long now) {
@@ -1674,6 +1716,7 @@ public final class GuardEngine {
         mUnlockWaitLockstate = false;
         mNearIssuedUnlock = false;
         mState7Phase = 0;
+        mCdmNear = false; // v0.16: cooldown ends any CDM-origin NEAR flow
         persistRuntime(now); // v0.7.9: rt_state follows SNAP st
         GuardLog.w("-> COOLDOWN " + (ms / 1000) + "s (" + reason + "); PI scan keeps running");
         if (mEnabled && !mScan.isPiScanning()) startPiScan();
@@ -1851,6 +1894,8 @@ public final class GuardEngine {
         mBackoffLevel = 0;
         mBackoffUntil = 0;
         mUnlockArmed = rearm;
+        mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: do not re-trigger while walking away in BLE range
+        mCdmPendingAt = 0;
         persistRuntime(now);
         disconnectLink("left:" + why);
         stopPiScan();
@@ -1908,6 +1953,8 @@ public final class GuardEngine {
         mLockCmdPending = false;
         mLockRetryAt = 0;
         mUnlockArmed = false;
+        mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: same walk-away suppress as LEFT
+        mCdmPendingAt = 0;
         persistRuntime(now);
         disconnectLink("manual_lock");
         stopPiScan();
@@ -2122,6 +2169,71 @@ public final class GuardEngine {
         if (!bgBind(now, why)) {
             bgForegroundServiceFallback(now, why);
         }
+    }
+
+    // ---------------- v0.16 CDM presence (screen-off discovery on HyperOS) ----------------
+
+    /** Called from GuardCompanionService (binder thread); posted onto the FSM thread. */
+    public void onCdmEvent(final boolean appeared, final String mac) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                handleCdmEvent(appeared, mac, SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    private boolean screenInteractive() {
+        try {
+            PowerManager pm = (PowerManager) mCtx.getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable t) {
+            return true; // unknown -> stay on the existing PI path only
+        }
+    }
+
+    private void handleCdmEvent(boolean appeared, String mac, long now) {
+        if (appeared) {
+            mCdmLastAppearedAt = now;
+            boolean macOk = CdmRules.macMatches(mAutoMac, mac);
+            boolean interactive = screenInteractive();
+            int act = CdmRules.appearedAction(mEnabled, bootReady(), btOn(), macOk, interactive, mAuthOk,
+                    mState == ST_ARMED, mState == ST_COOLDOWN, now, mCdmLastTriggerAt, mBackoffUntil, mCdmSuppressUntil);
+            if (act == CdmRules.ACT_PENDING) {
+                mCdmPendingAt = now;
+                GuardLog.i("CDM appeared (mac=" + maskMac(mac) + ") while backoff/cooldown active -> pending retry");
+            } else if (act == CdmRules.ACT_TRIGGER) {
+                cdmTriggerNear(now, "appeared");
+            } else {
+                String why;
+                if (!mEnabled) why = "disabled";
+                else if (!bootReady()) why = "boot gate";
+                else if (!btOn()) why = "bluetooth off";
+                else if (!macOk) why = "mac mismatch/unknown (auto=" + maskMac(mAutoMac) + " evt=" + maskMac(mac) + ")";
+                else if (interactive) why = "screen on (PI path handles discovery)";
+                else if (mAuthOk) why = "already authed";
+                else if (mState != ST_ARMED) why = "state=" + ST_NAMES[mState];
+                else if (now < mCdmSuppressUntil) why = "suppress " + remain(mCdmSuppressUntil, now) + "s after left/manual_lock";
+                else why = "dedup <" + CdmRules.DEDUP_MS + "ms";
+                GuardLog.i("CDM appeared ignored (" + why + ")");
+            }
+        } else {
+            // v0.16: jitter is expected (10-40 s appeared/disappeared cycles) -> never leave/disconnect here.
+            mCdmLastGoneAt = now;
+            GuardLog.i("CDM disappeared -> ignored for FSM (presence hint only; state=" + ST_NAMES[mState]
+                    + (mCdmNear ? ", cdm flow active" : "") + ")");
+        }
+    }
+
+    private void cdmTriggerNear(long now, String why) {
+        if (!CdmRules.macUsable(mAutoMac)) {
+            GuardLog.w("CDM trigger skipped: no autoMac yet");
+            return;
+        }
+        mCdmLastTriggerAt = now;
+        mCdmPendingAt = 0;
+        GuardLog.i("CDM trigger (" + why + "): screen off, state=" + ST_NAMES[mState] + " -> NEAR (cdm direct)");
+        enterNear(now, CdmRules.CONNECT_RSSI, true, true);
     }
 
     // ---------------- IPC: events in ----------------
@@ -2790,6 +2902,18 @@ public final class GuardEngine {
             public void run() {
                 GuardLog.i("DEBUG stopPiScan");
                 stopPiScan();
+            }
+        });
+    }
+
+    /** v0.16 debug: inject a CDM presence event (mac null/empty -> current autoMac). */
+    public void debugInjectCdm(final boolean appeared, final String mac) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                String m = (mac == null || mac.length() < 17) ? mAutoMac : mac;
+                GuardLog.i("DEBUG cdm " + (appeared ? "appeared" : "disappeared") + " mac=" + maskMac(m));
+                handleCdmEvent(appeared, m, SystemClock.elapsedRealtime());
             }
         });
     }
