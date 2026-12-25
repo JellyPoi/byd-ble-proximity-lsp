@@ -15,8 +15,8 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 MOD="$(cd "$ROOT/../lsp_module" && pwd)"
 # Version scheme (v0.17.0+): versionName major.minor.patch; versionCode = major*10000 + minor*100 + patch
 # (0.17.0 -> 1700); patch only for behavior-neutral fixes (docs/log/tests/wording), behavior/protocol change bumps minor.
-VER="${1:-0.18.0}"
-VERCODE="${VERCODE:-1800}"
+VER="${1:-0.19.0}"
+VERCODE="${VERCODE:-1900}"
 DEBUG_BUILD="${GUARD_DEBUG:-0}"
 SDK="$ANDROID_SDK"
 BT="$SDK/build-tools/34.0.0"

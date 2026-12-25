@@ -206,9 +206,8 @@ public final class GuardEngine {
     private long mLockSentAt = 0;
     private int mLockAttempts = 0;
     private long mLockRetryAt = 0;
-    // v0.18.0 lock retry cleanup: flow active from LEFT_CONFIRMED until finishLeft/cancel; firstSentAt = total window base
+    // v0.18.0/v0.19.0 lock flow: active from LEFT_CONFIRMED until finishLeft/cancel; purpose 0 none, 1 pre-lock, 2 VERIFY_LOCK
     private boolean mLockFlowActive = false;
-    private long mLockFirstSentAt = 0;
 
     private long mLastAbortAt = 0;
 
@@ -410,7 +409,6 @@ public final class GuardEngine {
             mLockCmdPending = false;
             mLockRetryAt = 0;
             mLockFlowActive = false;
-            mLockFirstSentAt = 0;
             mLockAttempts = 0;
             mLinkLost = false;
             resetNearFlow();
@@ -442,7 +440,6 @@ public final class GuardEngine {
             mLockCmdPending = false;
             mLockRetryAt = 0;
             mLockFlowActive = false;
-            mLockFirstSentAt = 0;
             mLockAttempts = 0;
             mState = ST_IDLE;
             mUnlockArmed = true;
@@ -872,13 +869,16 @@ public final class GuardEngine {
         if (mLockQueryPurpose == 1 && now - mLockQueryAt > Thresholds.LOCKSTATE_TIMEOUT_MS) {
             resolvePrelockQuery(-1, now, "timeout");
         }
+        if (mLockQueryPurpose == 2 && now - mLockQueryAt > Thresholds.LOCKSTATE_TIMEOUT_MS) {
+            resolveLockVerify(-1, now, "timeout");
+        }
         if (mLockCmdPending && now - mLockSentAt > Thresholds.LOCK_TIMEOUT_MS) {
             onLockTimeout(now);
         }
         if (mLockRetryAt > 0 && now >= mLockRetryAt) {
             mLockRetryAt = 0;
             if (mLockFlowActive && mState == ST_WATCH_LEFT) {
-                sendLockCmd(now); // v0.18.0: retry only resends 9002 (no LOCKSTATE, attempts kept)
+                sendLockCmd(now); // v0.19.0: only attempt 2 (never more than LOCK_MAX_ATTEMPTS)
             } else {
                 GuardLog.w("LOCK retry dropped (flow inactive, state=" + ST_NAMES[mState] + ")");
                 mLockFlowActive = false;
@@ -1850,6 +1850,17 @@ public final class GuardEngine {
 
     private void onLinkLost(long now, String why) {
         if (mLinkLost) return;
+        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockQueryPurpose == 2
+                || mLockCmdPending || mLockRetryAt > 0) {
+            // v0.19.0: link dropped while locking/verifying -> cannot confirm -> alert + end flow (no loop)
+            GuardLog.w("WATCH_LEFT link lost (" + why + ") during lock flow (purpose=" + mLockQueryPurpose
+                    + ", attempts=" + mLockAttempts + ") -> unconfirmed");
+            mLockQueryPurpose = 0;
+            mLockCmdPending = false;
+            mLockRetryAt = 0;
+            finishLockUnconfirmed(now, "上锁未确认（未收到回执，请手动确认）");
+            return;
+        }
         mLinkLost = true;
         mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
         mRelinkAttempts = 0;
@@ -1893,13 +1904,12 @@ public final class GuardEngine {
             finishLeft(now, why, true);
             return;
         }
-        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockCmdPending || mLockRetryAt > 0) return; // v0.18.0: one lock flow only
+        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockQueryPurpose == 2 || mLockCmdPending || mLockRetryAt > 0) return; // v0.18.0: one lock flow only
         if (now - mLastAbortAt < Thresholds.ABORT_SUPPRESS_MS) {
             GuardLog.i("LEFT(" + why + ") suppressed (ABORT_SUPPRESS 30s)");
             return;
         }
         mLockAttempts = 0;
-        mLockFirstSentAt = 0;
         mLockFlowActive = true; // v0.18.0: blocks repeated LEFT_CONFIRMED re-entry (no LOCKSTATE rerun/reset)
         mLockQueryPurpose = 1;
         mLockQueryAt = now;
@@ -1913,6 +1923,7 @@ public final class GuardEngine {
         GuardLog.i("pre-lock LOCKSTATE -> lock=" + lock + " (" + why + ")");
         if (lock == 2) {
             GuardLog.i("auto_relock: lock already 2 -> skip 9002");
+            LockAlert.clear(mCtx);
             finishLeft(now, "auto_relock", true);
             return;
         }
@@ -1922,7 +1933,6 @@ public final class GuardEngine {
     private void sendLockCmd(long now) {
         mLockCmdPending = true;
         mLockSentAt = now;
-        if (mLockAttempts == 0 || mLockFirstSentAt == 0) mLockFirstSentAt = now;
         mLockAttempts++;
         mLockRetryAt = 0;
         mLastLockCmdAt = now;
@@ -1932,39 +1942,68 @@ public final class GuardEngine {
         sendCmd("LOCK");
     }
 
+    /**
+     * v0.19.0 (reviewer 07:00): max 2 x 9002. After attempt 1 no result -> resend only 9002 after 1 s;
+     * after attempt 2 still no result -> one VERIFY_LOCK LOCKSTATE query (purpose 2). Never loops.
+     */
     private void onLockTimeout(long now) {
         mLockCmdPending = false;
         GuardLog.w("LOCK 9002 timeout after " + Thresholds.LOCK_TIMEOUT_MS + "ms (attempt " + mLockAttempts + ")");
-        scheduleLockRetryOrGiveUp(now, "timeout");
+        lockAttemptFailed(now, "timeout");
     }
 
-    /** v0.18.0: non-1 result: retry only 9002 within the total window (LOCK_TOTAL_WINDOW_MS), no LOCKSTATE re-query. */
-    private void scheduleLockRetryOrGiveUp(long now, String why) {
-        if (mLockAttempts == 0) {
-            // no 9002 sent yet (should not happen here) -> keep old safe path
-            mLastError = "上锁失败(" + why + ")";
-            finishLeft(now, "LOCK failed " + why, false);
+    /** Common failure path for timeout / non-1 result: retry 9002 once, then VERIFY_LOCK query. */
+    private void lockAttemptFailed(long now, String why) {
+        if (!LockRules.lockAttemptsExhausted(mLockAttempts)) {
+            mLockRetryAt = LockRules.nextLockRetryAt(now);
+            GuardLog.i("LOCK retry (9002 only) in " + (Thresholds.LOCK_RETRY_INTERVAL_MS / 1000) + "s (next attempt="
+                    + (mLockAttempts + 1) + ", " + why + ")");
             return;
         }
-        if (LockRules.lockWindowExpired(mLockFirstSentAt, now)) {
-            mLastError = "上锁超时";
-            GuardLog.w("LOCK give up (" + why + ", attempts=" + mLockAttempts + ", window="
-                    + ((now - mLockFirstSentAt) / 1000) + "s/" + (Thresholds.LOCK_TOTAL_WINDOW_MS / 1000) + "s)");
-            finishLeft(now, "LOCK give up " + why + " (window " + (Thresholds.LOCK_TOTAL_WINDOW_MS / 1000) + "s)", false);
-            return;
+        startLockVerify(now, why + " x" + mLockAttempts);
+    }
+
+    private void startLockVerify(long now, String why) {
+        mLockCmdPending = false;
+        mLockRetryAt = 0;
+        mLockQueryPurpose = 2; // VERIFY_LOCK
+        mLockQueryAt = now;
+        GuardLog.w("LOCK verify: " + why + " no ack -> LOCKSTATE query (VERIFY_LOCK, timeout "
+                + (Thresholds.LOCKSTATE_TIMEOUT_MS / 1000) + "s)");
+        sendCmd("LOCKSTATE");
+    }
+
+    private void resolveLockVerify(int lock, long now, String src) {
+        if (mLockQueryPurpose != 2) return;
+        mLockQueryPurpose = 0;
+        int out = LockRules.lockVerifyOutcome(lock);
+        if (out == LockRules.VERIFY_LOCKED) {
+            GuardLog.i("LOCK verify LOCKSTATE -> lock=2 (" + src + ") -> locked confirmed");
+            LockAlert.clear(mCtx);
+            finishLeft(now, "LOCK verified lock=2", true);
+        } else if (out == LockRules.VERIFY_UNLOCKED) {
+            GuardLog.w("LOCK verify LOCKSTATE -> lock=1 (" + src + ") -> still unlocked -> alert + finish");
+            finishLockUnconfirmed(now, "上锁未确认：车锁仍未锁上");
+        } else {
+            GuardLog.w("LOCK verify LOCKSTATE -> lock=" + lock + " (" + src + ") -> no reply/unknown -> alert + finish");
+            finishLockUnconfirmed(now, "上锁未确认（未收到回执，请手动确认）");
         }
-        mLockRetryAt = LockRules.nextLockRetryAt(now);
-        long left = Thresholds.LOCK_TOTAL_WINDOW_MS - (now - mLockFirstSentAt);
-        GuardLog.i("LOCK retry scheduled in " + (Thresholds.LOCK_RETRY_INTERVAL_MS / 1000) + "s (next attempt="
-                + (mLockAttempts + 1) + ", " + why + ", window left " + (left / 1000) + "s)");
+    }
+
+    private void finishLockUnconfirmed(long now, String text) {
+        mLastError = "上锁未确认";
+        GuardLog.w("LOCK unconfirmed -> notify: " + text);
+        LockAlert.notifyUnconfirmed(mCtx, text);
+        finishLeft(now, "LOCK unconfirmed", false);
     }
 
     private void onLockResult(int result, long now) {
         if (LockRules.lockResultIsSuccess(mLockCmdPending, mLockFlowActive, mLockAttempts, result)) {
             GuardLog.i("LOCK result=1 ok (pending=" + mLockCmdPending + ", flow=" + mLockFlowActive
-                    + ", attempts=" + mLockAttempts + ")");
+                    + ", attempts=" + mLockAttempts + ", verify=" + (mLockQueryPurpose == 2) + ")");
             mLockCmdPending = false;
             mLockRetryAt = 0;
+            LockAlert.clear(mCtx);
             finishLeft(now, "LOCK 9002 ok", true);
             return;
         }
@@ -1976,7 +2015,7 @@ public final class GuardEngine {
         mLockCmdPending = false;
         GuardLog.w("LOCK 9002 failed result=" + result + " (attempt " + mLockAttempts + ")");
         mLastError = "上锁失败(result=" + result + ")";
-        scheduleLockRetryOrGiveUp(now, "result=" + result);
+        lockAttemptFailed(now, "result=" + result);
     }
 
     private void finishLeft(long now, String why, boolean rearm) {
@@ -1984,7 +2023,6 @@ public final class GuardEngine {
         mLockCmdPending = false;
         mLockRetryAt = 0;
         mLockFlowActive = false;
-        mLockFirstSentAt = 0;
         mLockAttempts = 0;
         mBackoffLevel = 0;
         mBackoffUntil = 0;
@@ -2014,6 +2052,8 @@ public final class GuardEngine {
             GuardLog.i("LOCK(" + src + ") unknown/placeholder ignored (lock=" + lock + ")");
             if (mLockQueryPurpose == 1) {
                 resolvePrelockQuery(-1, now, "unknown from " + src);
+            } else if (mLockQueryPurpose == 2) {
+                resolveLockVerify(lock, now, "unknown from " + src);
             } else if (mUnlockPhase == 2 && mUnlockWaitLockstate) {
                 mUnlockWaitLockstate = false;
                 GuardLog.w("UNLOCK timeout: LOCKSTATE unknown (" + src + ")");
@@ -2027,8 +2067,13 @@ public final class GuardEngine {
         if (lock == 1 && mLastUnlockAckAt > 0) mSeenLock1AfterAck = true;
         persistRuntime(now);
         GuardLog.i("LOCK(" + src + ") lock=" + lock + " prev=" + prev);
+        if (lock == 1) LockAlert.clear(mCtx); // v0.19.0: next unlock clears any stale unconfirmed alert
         if (mLockQueryPurpose == 1) {
             resolvePrelockQuery(lock, now, src);
+            return;
+        }
+        if (mLockQueryPurpose == 2) {
+            resolveLockVerify(lock, now, src);
             return;
         }
         if (mUnlockPhase == 2 && mUnlockWaitLockstate) {
@@ -2040,6 +2085,7 @@ public final class GuardEngine {
             GuardLog.w("LOCK cancel: car callback lock=1 (user unlocked) -> drop pending 9002 retries, abandon lock");
             mLockCmdPending = false;
             mLockRetryAt = 0;
+            LockAlert.clear(mCtx);
             finishLeft(now, "lock canceled (car lock=1)", true);
             return;
         }
@@ -2049,6 +2095,7 @@ public final class GuardEngine {
                     + ", pending=" + mLockCmdPending + ")");
             mLockCmdPending = false;
             mLockRetryAt = 0;
+            LockAlert.clear(mCtx);
             finishLeft(now, "LOCK cb lock=2", true);
             return;
         }
@@ -2067,8 +2114,8 @@ public final class GuardEngine {
         mLockCmdPending = false;
         mLockRetryAt = 0;
         mLockFlowActive = false;
-        mLockFirstSentAt = 0;
         mLockAttempts = 0;
+        LockAlert.clear(mCtx);
         mUnlockArmed = false;
         mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: same walk-away suppress as LEFT
         mCdmPendingAt = 0;
@@ -2656,6 +2703,7 @@ public final class GuardEngine {
         mBackoffLevel = 0;
         mBackoffUntil = 0;
         mUnlockArmed = false;
+        LockAlert.clear(mCtx);
         persistRuntime(now);
         GuardLog.i("UNLOCK ack ok (9001 result=1) -> unlockArmed=false");
         recordAnchorLocation();

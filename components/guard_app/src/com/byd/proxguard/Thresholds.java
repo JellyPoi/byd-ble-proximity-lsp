@@ -49,10 +49,13 @@ public final class Thresholds {
     public static final long RELINK_GIVEUP_COOLDOWN_MS = 20000L;
     // v0.7.5: CONNECT timeouts are event-driven -> see ConnectRules (NO_PROGRESS_MS / CHAN_AUTH_WAIT_MS / ...)
     public static final long UNLOCK_TIMEOUT_MS = 1500L;
-    // v0.18.0 lock retry cleanup (reviewer 06:36): weak-LINK 9002 result can arrive ~2.25 s late
+    // v0.19.0 final lock strategy (reviewer 07:00, user 06:55): max 2 x 9002 (each waits up to 3 s;
+    // after attempt 1 timeout resend after 1 s - only 9002, no LOCKSTATE), then one VERIFY_LOCK LOCKSTATE
+    // query (3 s) -> lock=2 ok / lock=1 unconfirmed notify / timeout-or-unknown unconfirmed notify.
+    // No 18 s window / no loop. A late result=1 is still accepted while the lock flow is active.
     public static final long LOCK_TIMEOUT_MS = 3000L;
-    public static final long LOCK_RETRY_INTERVAL_MS = 2000L; // only 9002 is resent (no LOCKSTATE re-query)
-    public static final long LOCK_TOTAL_WINDOW_MS = 18000L;  // 15-20 s total window, then give up
+    public static final long LOCK_RETRY_INTERVAL_MS = 1000L; // between attempt 1 timeout and attempt 2 (only 9002)
+    public static final int LOCK_MAX_ATTEMPTS = 2;
     public static final long LOCKSTATE_TIMEOUT_MS = 3000L;
     public static final long PING_KEEPALIVE_MS = 5000L;
     // v0.7.2 unlock budget: cold start am start -> valid HELLO 11.6-21.9 s (median 17.2 s, n=3); ANR 1/4 @ +22.9 s

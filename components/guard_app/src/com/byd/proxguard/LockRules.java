@@ -41,13 +41,22 @@ public final class LockRules {
         return result == 1 && (pending || flowActive || attempts > 0);
     }
 
-    /** total lock window (~15-20 s) expired since the first 9002. */
-    public static boolean lockWindowExpired(long firstSentAt, long now) {
-        return firstSentAt > 0 && now - firstSentAt >= Thresholds.LOCK_TOTAL_WINDOW_MS;
+    /** v0.19.0: 9002 attempts are capped at LOCK_MAX_ATTEMPTS (2). */
+    public static boolean lockAttemptsExhausted(int attempts) {
+        return attempts >= Thresholds.LOCK_MAX_ATTEMPTS;
     }
 
     public static long nextLockRetryAt(long now) {
         return now + Thresholds.LOCK_RETRY_INTERVAL_MS;
+    }
+
+    /** v0.19.0 VERIFY_LOCK outcome after both 9002 attempts got no ack. */
+    public static final int VERIFY_LOCKED = 0, VERIFY_UNLOCKED = 1, VERIFY_UNKNOWN = 2;
+
+    public static int lockVerifyOutcome(int lock) {
+        if (lock == 2) return VERIFY_LOCKED;
+        if (lock == 1) return VERIFY_UNLOCKED;
+        return VERIFY_UNKNOWN;
     }
 
     /** UNLOCK pre-check: skip 9001 when lastLock is fresh (<=10 s) and already unlocked (lock=1) */

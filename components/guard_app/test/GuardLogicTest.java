@@ -515,19 +515,27 @@ public final class GuardLogicTest {
         check("motion catch-up dedup at 3s",
                 CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A, A - 3000L, 0L, 0L, A - 1000L));
 
-        // ---- v0.18.0 lock retry cleanup (Thresholds + LockRules) ----
+        // ---- v0.18.0/v0.19.0 lock strategy (reviewer 07:00): max 2 x 9002 (3 s timeout, 1 s gap) + VERIFY_LOCK query ----
         eq("LOCK_TIMEOUT_MS 3000", Thresholds.LOCK_TIMEOUT_MS, 3000L);
-        eq("LOCK_RETRY_INTERVAL_MS 2000", Thresholds.LOCK_RETRY_INTERVAL_MS, 2000L);
-        eq("LOCK_TOTAL_WINDOW_MS 18000", Thresholds.LOCK_TOTAL_WINDOW_MS, 18000L);
+        eq("LOCK_RETRY_INTERVAL_MS 1000", Thresholds.LOCK_RETRY_INTERVAL_MS, 1000L);
+        eq("LOCK_MAX_ATTEMPTS 2", Thresholds.LOCK_MAX_ATTEMPTS, 2);
+        eq("LOCKSTATE_TIMEOUT_MS 3000", Thresholds.LOCKSTATE_TIMEOUT_MS, 3000L);
+        check("lock attempts not exhausted at 0", !LockRules.lockAttemptsExhausted(0));
+        check("lock attempts not exhausted at 1", !LockRules.lockAttemptsExhausted(1));
+        check("lock attempts exhausted at 2", LockRules.lockAttemptsExhausted(2));
+        check("lock attempts exhausted at 3", LockRules.lockAttemptsExhausted(3));
+        eq("lock next retry at +1000", LockRules.nextLockRetryAt(A), A + 1000L);
         check("lock late result=1 pending -> success", LockRules.lockResultIsSuccess(true, true, 1, 1));
         check("lock late result=1 flow active no pending -> success", LockRules.lockResultIsSuccess(false, true, 1, 1));
-        check("lock late result=1 attempts>0 legacy -> success", LockRules.lockResultIsSuccess(false, false, 1, 1));
+        check("lock late result=1 attempts>0 legacy -> success", LockRules.lockResultIsSuccess(false, false, 2, 1));
+        check("lock late result=1 during verify (attempts=2) -> success", LockRules.lockResultIsSuccess(false, true, 2, 1));
         check("lock result=1 no flow no attempts -> not success", !LockRules.lockResultIsSuccess(false, false, 0, 1));
         check("lock result=2 is not success", !LockRules.lockResultIsSuccess(true, true, 1, 2));
-        check("lock window edge 17999 not expired", !LockRules.lockWindowExpired(A, A + 17999L));
-        check("lock window at 18000 expired", LockRules.lockWindowExpired(A, A + 18000L));
-        check("lock window zero firstSent not expired", !LockRules.lockWindowExpired(0L, A + 50000L));
-        eq("lock next retry at +2000", LockRules.nextLockRetryAt(A), A + 2000L);
+        eq("lock verify lock=2 -> LOCKED", LockRules.lockVerifyOutcome(2), LockRules.VERIFY_LOCKED);
+        eq("lock verify lock=1 -> UNLOCKED", LockRules.lockVerifyOutcome(1), LockRules.VERIFY_UNLOCKED);
+        eq("lock verify lock=0 -> UNKNOWN", LockRules.lockVerifyOutcome(0), LockRules.VERIFY_UNKNOWN);
+        eq("lock verify lock=-1 (timeout) -> UNKNOWN", LockRules.lockVerifyOutcome(-1), LockRules.VERIFY_UNKNOWN);
+        eq("lock verify lock=3 -> UNKNOWN", LockRules.lockVerifyOutcome(3), LockRules.VERIFY_UNKNOWN);
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
