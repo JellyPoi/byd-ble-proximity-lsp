@@ -31,6 +31,25 @@ public final class LockRules {
         return !ownRecent;
     }
 
+    // ---- v0.18.0: lock retry / late result / cancel rules (pure, host-testable) ----
+
+    /**
+     * A CMD_RESULT for 9002 with result=1 counts as success if we are still in the lock flow or already
+     * sent at least one 9002 (late result after timeout must not be dropped as "no pending 9002").
+     */
+    public static boolean lockResultIsSuccess(boolean pending, boolean flowActive, int attempts, int result) {
+        return result == 1 && (pending || flowActive || attempts > 0);
+    }
+
+    /** total lock window (~15-20 s) expired since the first 9002. */
+    public static boolean lockWindowExpired(long firstSentAt, long now) {
+        return firstSentAt > 0 && now - firstSentAt >= Thresholds.LOCK_TOTAL_WINDOW_MS;
+    }
+
+    public static long nextLockRetryAt(long now) {
+        return now + Thresholds.LOCK_RETRY_INTERVAL_MS;
+    }
+
     /** UNLOCK pre-check: skip 9001 when lastLock is fresh (<=10 s) and already unlocked (lock=1) */
     public static boolean skipAlreadyUnlocked(boolean lockFresh, int lastKnownLock) {
         return lockFresh && lastKnownLock == 1;

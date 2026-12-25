@@ -49,7 +49,10 @@ public final class Thresholds {
     public static final long RELINK_GIVEUP_COOLDOWN_MS = 20000L;
     // v0.7.5: CONNECT timeouts are event-driven -> see ConnectRules (NO_PROGRESS_MS / CHAN_AUTH_WAIT_MS / ...)
     public static final long UNLOCK_TIMEOUT_MS = 1500L;
-    public static final long LOCK_TIMEOUT_MS = 1500L;
+    // v0.18.0 lock retry cleanup (reviewer 06:36): weak-LINK 9002 result can arrive ~2.25 s late
+    public static final long LOCK_TIMEOUT_MS = 3000L;
+    public static final long LOCK_RETRY_INTERVAL_MS = 2000L; // only 9002 is resent (no LOCKSTATE re-query)
+    public static final long LOCK_TOTAL_WINDOW_MS = 18000L;  // 15-20 s total window, then give up
     public static final long LOCKSTATE_TIMEOUT_MS = 3000L;
     public static final long PING_KEEPALIVE_MS = 5000L;
     // v0.7.2 unlock budget: cold start am start -> valid HELLO 11.6-21.9 s (median 17.2 s, n=3); ANR 1/4 @ +22.9 s

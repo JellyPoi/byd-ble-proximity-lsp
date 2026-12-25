@@ -206,6 +206,9 @@ public final class GuardEngine {
     private long mLockSentAt = 0;
     private int mLockAttempts = 0;
     private long mLockRetryAt = 0;
+    // v0.18.0 lock retry cleanup: flow active from LEFT_CONFIRMED until finishLeft/cancel; firstSentAt = total window base
+    private boolean mLockFlowActive = false;
+    private long mLockFirstSentAt = 0;
 
     private long mLastAbortAt = 0;
 
@@ -405,6 +408,10 @@ public final class GuardEngine {
             mLastWakeAt = 0;
             mLockQueryPurpose = 0;
             mLockCmdPending = false;
+            mLockRetryAt = 0;
+            mLockFlowActive = false;
+            mLockFirstSentAt = 0;
+            mLockAttempts = 0;
             mLinkLost = false;
             resetNearFlow();
             clearPiWindow();
@@ -434,6 +441,9 @@ public final class GuardEngine {
             mLockQueryPurpose = 0;
             mLockCmdPending = false;
             mLockRetryAt = 0;
+            mLockFlowActive = false;
+            mLockFirstSentAt = 0;
+            mLockAttempts = 0;
             mState = ST_IDLE;
             mUnlockArmed = true;
             mBackoffLevel = 0;
@@ -645,7 +655,22 @@ public final class GuardEngine {
             GuardLog.i("session active, disarm deferred");
         }
         maybeScanRecovery(now);
+        maybeCdmMotionCatchUp(now);
         updateStatus(now);
+    }
+
+    /**
+     * v0.18.0: motion just became fresh while a recent appeared was ignored for lack of motion
+     * (06:27:50 appeared ignored -> 06:27:52 steps+10 -> next appeared 40 s later = 30 s delay).
+     * Trigger immediately using the recent appeared (TTL 120 s, after last suppress window).
+     */
+    private void maybeCdmMotionCatchUp(long now) {
+        if (!CdmRules.motionCatchUpDue(mEnabled, bootReady(), btOn(), CdmRules.macUsable(mAutoMac),
+                screenInteractive(), mAuthOk, mState == ST_ARMED, mCdmPaused, now, mCdmLastTriggerAt,
+                mBackoffUntil, mCdmSuppressUntil, mCdmLastAppearedAt)) return;
+        GuardLog.i("CDM motion catch-up: last appeared " + ((now - mCdmLastAppearedAt) / 1000)
+                + "s ago + motion fresh -> trigger now (no wait for next appeared)");
+        cdmTriggerNear(now, "motion catch-up");
     }
 
     /** v0.17.0 optional (MOD ScanRecoveryPolicy): motion + stale scan registration (>=5 min) + ARMED + not connected. */
@@ -852,7 +877,12 @@ public final class GuardEngine {
         }
         if (mLockRetryAt > 0 && now >= mLockRetryAt) {
             mLockRetryAt = 0;
-            sendLockCmd(now);
+            if (mLockFlowActive && mState == ST_WATCH_LEFT) {
+                sendLockCmd(now); // v0.18.0: retry only resends 9002 (no LOCKSTATE, attempts kept)
+            } else {
+                GuardLog.w("LOCK retry dropped (flow inactive, state=" + ST_NAMES[mState] + ")");
+                mLockFlowActive = false;
+            }
         }
         // 8. WATCH_LEFT
         if (mState == ST_WATCH_LEFT) tickWatch(now);
@@ -1863,12 +1893,14 @@ public final class GuardEngine {
             finishLeft(now, why, true);
             return;
         }
-        if (mLockQueryPurpose == 1 || mLockCmdPending) return;
+        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockCmdPending || mLockRetryAt > 0) return; // v0.18.0: one lock flow only
         if (now - mLastAbortAt < Thresholds.ABORT_SUPPRESS_MS) {
             GuardLog.i("LEFT(" + why + ") suppressed (ABORT_SUPPRESS 30s)");
             return;
         }
         mLockAttempts = 0;
+        mLockFirstSentAt = 0;
+        mLockFlowActive = true; // v0.18.0: blocks repeated LEFT_CONFIRMED re-entry (no LOCKSTATE rerun/reset)
         mLockQueryPurpose = 1;
         mLockQueryAt = now;
         GuardLog.i("LEFT_CONFIRMED (" + why + ") -> LOCKSTATE pre-check");
@@ -1890,47 +1922,70 @@ public final class GuardEngine {
     private void sendLockCmd(long now) {
         mLockCmdPending = true;
         mLockSentAt = now;
+        if (mLockAttempts == 0 || mLockFirstSentAt == 0) mLockFirstSentAt = now;
         mLockAttempts++;
+        mLockRetryAt = 0;
         mLastLockCmdAt = now;
         persistRuntime(now);
-        GuardLog.i("LOCK send (9002) attempt=" + mLockAttempts + " (LOCK_MIN_AFTER_UNLOCK " + (now - mLastUnlockAckAt) + "ms)");
+        GuardLog.i("LOCK send (9002) attempt=" + mLockAttempts + (mLockAttempts > 1 ? " (retry)" : "")
+                + " (LOCK_MIN_AFTER_UNLOCK " + (now - mLastUnlockAckAt) + "ms)");
         sendCmd("LOCK");
     }
 
     private void onLockTimeout(long now) {
         mLockCmdPending = false;
-        GuardLog.w("LOCK 9002 timeout (attempt " + mLockAttempts + ")");
-        if (mLockAttempts < 2) {
-            mLockRetryAt = now + 1000L;
-        } else {
-            mLastError = "上锁超时";
-            finishLeft(now, "LOCK timeout", false);
+        GuardLog.w("LOCK 9002 timeout after " + Thresholds.LOCK_TIMEOUT_MS + "ms (attempt " + mLockAttempts + ")");
+        scheduleLockRetryOrGiveUp(now, "timeout");
+    }
+
+    /** v0.18.0: non-1 result: retry only 9002 within the total window (LOCK_TOTAL_WINDOW_MS), no LOCKSTATE re-query. */
+    private void scheduleLockRetryOrGiveUp(long now, String why) {
+        if (mLockAttempts == 0) {
+            // no 9002 sent yet (should not happen here) -> keep old safe path
+            mLastError = "上锁失败(" + why + ")";
+            finishLeft(now, "LOCK failed " + why, false);
+            return;
         }
+        if (LockRules.lockWindowExpired(mLockFirstSentAt, now)) {
+            mLastError = "上锁超时";
+            GuardLog.w("LOCK give up (" + why + ", attempts=" + mLockAttempts + ", window="
+                    + ((now - mLockFirstSentAt) / 1000) + "s/" + (Thresholds.LOCK_TOTAL_WINDOW_MS / 1000) + "s)");
+            finishLeft(now, "LOCK give up " + why + " (window " + (Thresholds.LOCK_TOTAL_WINDOW_MS / 1000) + "s)", false);
+            return;
+        }
+        mLockRetryAt = LockRules.nextLockRetryAt(now);
+        long left = Thresholds.LOCK_TOTAL_WINDOW_MS - (now - mLockFirstSentAt);
+        GuardLog.i("LOCK retry scheduled in " + (Thresholds.LOCK_RETRY_INTERVAL_MS / 1000) + "s (next attempt="
+                + (mLockAttempts + 1) + ", " + why + ", window left " + (left / 1000) + "s)");
     }
 
     private void onLockResult(int result, long now) {
+        if (LockRules.lockResultIsSuccess(mLockCmdPending, mLockFlowActive, mLockAttempts, result)) {
+            GuardLog.i("LOCK result=1 ok (pending=" + mLockCmdPending + ", flow=" + mLockFlowActive
+                    + ", attempts=" + mLockAttempts + ")");
+            mLockCmdPending = false;
+            mLockRetryAt = 0;
+            finishLeft(now, "LOCK 9002 ok", true);
+            return;
+        }
         if (!mLockCmdPending) {
-            GuardLog.i("LOCK result ignored (no pending 9002)");
+            GuardLog.i("LOCK result=" + result + " ignored (no pending 9002; flow=" + mLockFlowActive
+                    + ", attempts=" + mLockAttempts + ")");
             return;
         }
         mLockCmdPending = false;
-        if (result == 1) {
-            finishLeft(now, "LOCK 9002 ok", true);
-        } else {
-            GuardLog.w("LOCK 9002 failed result=" + result + " (attempt " + mLockAttempts + ")");
-            mLastError = "上锁失败(result=" + result + ")";
-            if (mLockAttempts < 2) {
-                mLockRetryAt = now + 1000L;
-            } else {
-                finishLeft(now, "LOCK failed result=" + result, false);
-            }
-        }
+        GuardLog.w("LOCK 9002 failed result=" + result + " (attempt " + mLockAttempts + ")");
+        mLastError = "上锁失败(result=" + result + ")";
+        scheduleLockRetryOrGiveUp(now, "result=" + result);
     }
 
     private void finishLeft(long now, String why, boolean rearm) {
         mLockQueryPurpose = 0;
         mLockCmdPending = false;
         mLockRetryAt = 0;
+        mLockFlowActive = false;
+        mLockFirstSentAt = 0;
+        mLockAttempts = 0;
         mBackoffLevel = 0;
         mBackoffUntil = 0;
         mUnlockArmed = rearm;
@@ -1980,6 +2035,23 @@ public final class GuardEngine {
             resolveUnlockLockstate(lock, now);
             return;
         }
+        // v0.18.0 (4): car says lock=1 while we are locking -> user unlocked; drop pending 9002 retries, abandon lock
+        if (lock == 1 && prev != 1 && mLockFlowActive && mLockAttempts > 0 && mState == ST_WATCH_LEFT) {
+            GuardLog.w("LOCK cancel: car callback lock=1 (user unlocked) -> drop pending 9002 retries, abandon lock");
+            mLockCmdPending = false;
+            mLockRetryAt = 0;
+            finishLeft(now, "lock canceled (car lock=1)", true);
+            return;
+        }
+        // v0.18.0 (3): car lock callback lock=2 during lock flow counts as success (stop retries early)
+        if (lock == 2 && prev != 2 && mLockFlowActive && (mLockCmdPending || mLockAttempts > 0 || mLockRetryAt > 0)) {
+            GuardLog.i("LOCK cb lock=2 during lock flow -> success (attempts=" + mLockAttempts
+                    + ", pending=" + mLockCmdPending + ")");
+            mLockCmdPending = false;
+            mLockRetryAt = 0;
+            finishLeft(now, "LOCK cb lock=2", true);
+            return;
+        }
         boolean posOk = mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT
                 || (mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && mLastPiRssi >= mTh.unlockPrep);
         if (LockRules.isManualLock(posOk, prev, lock, now, mLastUnlockAckAt, mSeenLock1AfterAck, mLastLockCmdAt)) {
@@ -1994,6 +2066,9 @@ public final class GuardEngine {
         mLockQueryPurpose = 0;
         mLockCmdPending = false;
         mLockRetryAt = 0;
+        mLockFlowActive = false;
+        mLockFirstSentAt = 0;
+        mLockAttempts = 0;
         mUnlockArmed = false;
         mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: same walk-away suppress as LEFT
         mCdmPendingAt = 0;
@@ -2238,8 +2313,8 @@ public final class GuardEngine {
 
     private void handleCdmEvent(boolean appeared, String mac, long now) {
         if (appeared) {
-            mCdmLastAppearedAt = now;
             boolean macOk = CdmRules.macMatches(mAutoMac, mac);
+            if (macOk) mCdmLastAppearedAt = now; // v0.18.0: only matching-car appeared feeds motion catch-up/pending TTL
             boolean interactive = screenInteractive();
             int act = CdmRules.appearedAction(mEnabled, bootReady(), btOn(), macOk, interactive, mAuthOk,
                     mState == ST_ARMED, mState == ST_COOLDOWN, mCdmPaused, now, mCdmLastTriggerAt, mBackoffUntil,
@@ -2990,6 +3065,25 @@ public final class GuardEngine {
                 String m = (mac == null || mac.length() < 17) ? mAutoMac : mac;
                 GuardLog.i("DEBUG cdm " + (appeared ? "appeared" : "disappeared") + " mac=" + maskMac(m));
                 handleCdmEvent(appeared, m, now);
+            }
+        });
+    }
+
+    /** v0.18.0 debug: force a LEFT_CONFIRMED in WATCH_LEFT (tests lock retry / late result / cancel on lock=1). */
+    public void debugInjectLeft() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                GuardLog.i("DEBUG inject LEFT_CONFIRMED");
+                if (mState != ST_WATCH_LEFT) {
+                    mState = ST_WATCH_LEFT;
+                    mWatchStartedAt = now;
+                    mAuthOk = true;
+                    mLastLinkAt = now;
+                    mLinkLost = false;
+                }
+                onLeftConfirmed(now, "debug");
             }
         });
     }

@@ -94,6 +94,26 @@ public final class CdmRules {
     }
 
     /**
+     * v0.18.0 (reviewer 06:36, 30 s delay root cause): onArmMotion catch-up. CDM does not resend
+     * onDeviceAppeared when motion becomes fresh 1.5 s later (06:27:50 ignored, 06:27:52 steps+10), so the
+     * next trigger had to wait ~40 s for the next appeared/disappeared cycle. If the last matching
+     * appeared is still recent (PRESENT_TTL_MS) and the appeared happened after the last suppress window
+     * (i.e. not before/while walking away after LEFT), a fresh motion may trigger immediately.
+     */
+    public static boolean motionCatchUpDue(boolean enabled, boolean bootReady, boolean btOn, boolean macUsable,
+                                          boolean interactive, boolean authed, boolean stateArmed, boolean paused,
+                                          long now, long lastTriggerAt, long backoffUntil, long suppressUntil,
+                                          long lastAppearedAt) {
+        if (!enabled || !bootReady || !btOn || !macUsable || interactive || authed) return false;
+        if (!stateArmed || paused) return false;
+        if (now < backoffUntil) return false;
+        if (lastTriggerAt > 0 && now - lastTriggerAt < DEDUP_MS) return false;
+        if (lastAppearedAt <= 0) return false;
+        if (suppressUntil > 0 && lastAppearedAt <= suppressUntil) return false;
+        return now - lastAppearedAt <= PRESENT_TTL_MS;
+    }
+
+    /**
      * v0.17.0 optional (MOD ScanRecoveryPolicy): on motion, if the PI scan registration is old (>= 5 min)
      * and we are ARMED & not connected & screen on, re-register once to undo HyperOS scan downgrade.
      */

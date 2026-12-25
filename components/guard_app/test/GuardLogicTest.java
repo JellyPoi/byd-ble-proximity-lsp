@@ -483,6 +483,52 @@ public final class GuardLogicTest {
         check("scan recovery no start ts",
                 !CdmRules.scanRecoveryDue(true, true, true, false, true, 0L, S + 300000L));
 
+        // ---- v0.18.0 CdmRules.motionCatchUpDue (motion becomes fresh after an appeared was ignored) ----
+        // motionCatchUpDue(enabled, bootReady, btOn, macUsable, interactive, authed, stateArmed, paused,
+        //                  now, lastTriggerAt, backoffUntil, suppressUntil, lastAppearedAt)
+        check("motion catch-up due (appeared 28s ago, ignored for no motion)",
+                CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A + 28000L, 0L, 0L, 0L, A));
+        check("motion catch-up ttl edge ok",
+                CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A + 120000L, 0L, 0L, 0L, A));
+        check("motion catch-up ttl expired",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A + 120001L, 0L, 0L, 0L, A));
+        check("motion catch-up screen on",
+                !CdmRules.motionCatchUpDue(true, true, true, true, true, false, true, false, A, 0L, 0L, 0L, A - 1000L));
+        check("motion catch-up disabled",
+                !CdmRules.motionCatchUpDue(false, true, true, true, false, false, true, false, A, 0L, 0L, 0L, A - 1000L));
+        check("motion catch-up authed",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, true, true, false, A, 0L, 0L, 0L, A - 1000L));
+        check("motion catch-up not armed",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, false, false, A, 0L, 0L, 0L, A - 1000L));
+        check("motion catch-up paused",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, true, A, 0L, 0L, 0L, A - 1000L));
+        check("motion catch-up backoff active",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A, 0L, A + 1L, 0L, A - 1000L));
+        check("motion catch-up no appeared ever",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A, 0L, 0L, 0L, 0L));
+        check("motion catch-up appeared during suppress not eligible",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A, 0L, 0L, A + 30000L, A + 5000L));
+        check("motion catch-up appeared after suppress eligible",
+                CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A + 40000L, 0L, 0L, A + 30000L, A + 31000L));
+        check("motion catch-up dedup 3s",
+                !CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A, A - 2999L, 0L, 0L, A - 1000L));
+        check("motion catch-up dedup at 3s",
+                CdmRules.motionCatchUpDue(true, true, true, true, false, false, true, false, A, A - 3000L, 0L, 0L, A - 1000L));
+
+        // ---- v0.18.0 lock retry cleanup (Thresholds + LockRules) ----
+        eq("LOCK_TIMEOUT_MS 3000", Thresholds.LOCK_TIMEOUT_MS, 3000L);
+        eq("LOCK_RETRY_INTERVAL_MS 2000", Thresholds.LOCK_RETRY_INTERVAL_MS, 2000L);
+        eq("LOCK_TOTAL_WINDOW_MS 18000", Thresholds.LOCK_TOTAL_WINDOW_MS, 18000L);
+        check("lock late result=1 pending -> success", LockRules.lockResultIsSuccess(true, true, 1, 1));
+        check("lock late result=1 flow active no pending -> success", LockRules.lockResultIsSuccess(false, true, 1, 1));
+        check("lock late result=1 attempts>0 legacy -> success", LockRules.lockResultIsSuccess(false, false, 1, 1));
+        check("lock result=1 no flow no attempts -> not success", !LockRules.lockResultIsSuccess(false, false, 0, 1));
+        check("lock result=2 is not success", !LockRules.lockResultIsSuccess(true, true, 1, 2));
+        check("lock window edge 17999 not expired", !LockRules.lockWindowExpired(A, A + 17999L));
+        check("lock window at 18000 expired", LockRules.lockWindowExpired(A, A + 18000L));
+        check("lock window zero firstSent not expired", !LockRules.lockWindowExpired(0L, A + 50000L));
+        eq("lock next retry at +2000", LockRules.nextLockRetryAt(A), A + 2000L);
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }

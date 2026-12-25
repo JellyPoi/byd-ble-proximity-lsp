@@ -6,7 +6,7 @@ import android.content.Intent;
 
 /**
  * Debug-only control entry (BuildFlags.DEBUG builds only; release builds ignore everything).
- * adb shell am broadcast -a com.byd.proxguard.CTL --es cmd <enable|disable|status|pi|lock|rssi|auth|result|hello|session|armed|scan_on|scan_off|state|cdm|motion|config> ...
+ * adb shell am broadcast -a com.byd.proxguard.CTL --es cmd <enable|disable|status|pi|lock|rssi|auth|result|hello|session|armed|scan_on|scan_off|state|cdm|motion|left|config> ...
  */
 public class CtlReceiver extends BroadcastReceiver {
     @Override
@@ -42,6 +42,7 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("cdm".equals(cmd)) g.debugInjectCdm(!"disappeared".equals(intent.getStringExtra("ev")),
                     intent.getStringExtra("mac"));
             else if ("motion".equals(cmd)) g.debugInjectMotion();
+            else if ("left".equals(cmd)) g.debugInjectLeft();
             else if ("config".equals(cmd)) g.applyConfig(intent.getIntExtra("u", -75), intent.getIntExtra("l", -85),
                     intent.getBooleanExtra("preheat", false), intent.getBooleanExtra("fgs", false), intent.getBooleanExtra("pin", true));
             else GuardLog.w("CTL(debug) unknown cmd=" + cmd);
