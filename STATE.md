@@ -1,6 +1,11 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 03:45 更新，详见 docs/13 §13–18、docs/14 v0.8.0、docs/15 §5.10–5.18）
+## ★ 当前状态（2026-12-26 04:40 更新，详见 docs/13 §13–18、docs/14 v0.8.0、docs/15 §5.10–5.18）
+
+- **04:40 决策记录（用户 04:30）：省电适配放到 UI 轮（v0.8.1 计划，现在不做）+ 小米 13 电池优化状态只读核对**：
+  - **UI 轮 v0.8.1 计划（docs/14 §11 / docs/15 §7-17）**：①「忽略电池优化」弹窗（manifest `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` + `Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` with `package:` Uri + `isIgnoringBatteryOptimizations` 状态）；②「手动设置引导页」（按步：忽略电池优化 → 省电策略→无限制 → 自启动 → 通知 → 身体传感器 ACTIVITY_RECOGNITION；能查打勾查不到标「请手动确认」；跳应用详情页 `ACTION_APPLICATION_DETAILS_SETTINGS`；理由=多品牌省电机制不同）；③「多方法自动探测」（CompanionDeviceManager/停扫重注册/厂商白名单…）记为提案暂不做（用户：不折腾）；④ 依据：G 自身耗电很小，大头是绑 BYD 时壳线程 ~42%/核，与 G 省电策略无关。
+  - **小米 13 只读核对（04:30，未改任何设置）**：`dumpsys deviceidle whitelist` 含 `user,com.byd.proxguard,10437` → `isIgnoringBatteryOptimizations=true`；`am get-standby-bucket com.byd.proxguard` = **5（ACTIVE）**；Doze `mState=QUICK_DOZE_DELAY mLightState=INACTIVE`；但 HyperOS 仍息屏 suspend 扫描（ScreenOff=0）→ 息屏适配留 UI 轮；若做「无限制」A/B 对照需用户授权（改前/后各息屏 2 分钟记 ScreenOff 计数 + usage 续写、其他设置不动、写改回方法）。
+  - **待用户回复（04:12 清单）**：03:45–03:52 手持/口袋/壳/哪侧车门/距离 + 03:38–03:40 是否在室内；是否授权同位置/车边对照；未授权前不装 nRF、不改系统设置。
 
 - **03:45 v0.8.0 合包（v0.11：G + BydProxMod 单 APK）+ 3T 换装冒烟 PASS；小米 13 E7 待用户安装（六关验证待做）**：
   - **合包产物**：`com.byd.proxguard` v0.11（versionCode 11）：manifest 加 `xposedmodule/xposeddescription/xposedminversion=82` + `<permission com.byd.proxmod.permission.CMD signature>`；`assets/xposed_init`=`com.byd.proxmod.BydProxModule`；模块源码并入（`MODVER=0.11`）；`guard_app/build.sh` 改为合并构建（G+模块+compile-only stub；d8 仍只两包，dex 110 类：proxguard 89 + proxmod 21，`de.robv` 定义 0）；签名 `bydprox.p12`。产物 `_local/ProxGuard-v0.11-dbg.apk`（DEBUG=true）/ `_local/ProxGuard-v0.11-release.apk`（DEBUG=false、`CtlReceiver.onReceive` 仅 return）；**用户可拿 `<HOME>\WorkBuddy\2026-09-17-19-10-58\ProxGuard-v0.11.apk`**。单测 236 PASS。
