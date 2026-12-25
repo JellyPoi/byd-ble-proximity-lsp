@@ -272,15 +272,32 @@ public final class GuardLogicTest {
         PullGate g40c = new PullGate();
         eq("escape boundary -76 -> confirm via gate", g40c.onSample(-76, -127, 0L, true, false, th), PullGate.ACT_CONFIRM);
 
-        // unarmed / session alive -> none and candidate cleared
+        // unarmed / session alive -> v0.7.4 session-alive branch (docs/14 s4.2: no PULL, NEAR(session alive))
         PullGate gu = new PullGate();
         gu.onSample(-88, -127, 0L, true, false, th);
         eq("unarmed none", gu.onSample(-70, -88, 1000L, false, false, th), PullGate.ACT_NONE);
         check("unarmed cleared", !gu.isCandidate());
         PullGate gs = new PullGate();
         gs.onSample(-88, -127, 0L, true, false, th);
-        eq("session alive none", gs.onSample(-84, -88, 1000L, true, true, th), PullGate.ACT_NONE);
+        eq("session alive -84 -> ACT_SESSION", gs.onSample(-84, -88, 1000L, true, true, th), PullGate.ACT_SESSION);
         check("session alive cleared", !gs.isCandidate());
+        // session alive but below PULL_ABS -> NONE (no NEAR)
+        PullGate gsLow = new PullGate();
+        eq("session alive -95 -> none", gsLow.onSample(-95, -127, 0L, true, true, th), PullGate.ACT_NONE);
+        // boundary: exactly PULL_ABS (-92) with session alive -> ACT_SESSION
+        PullGate gsB = new PullGate();
+        eq("session alive -92 boundary -> ACT_SESSION", gsB.onSample(-92, -127, 0L, true, true, th), PullGate.ACT_SESSION);
+        // unarmed takes precedence over session alive
+        PullGate gsU = new PullGate();
+        eq("unarmed+session alive -> none", gsU.onSample(-84, -127, 0L, false, true, th), PullGate.ACT_NONE);
+        check("ACT_SESSION name", "SESSION".equals(PullGate.name(PullGate.ACT_SESSION)));
+        eq("ACT_SESSION const", PullGate.ACT_SESSION, 4);
+        // anchors follow for ACT_SESSION: U=-70 -> PULL_ABS -87; -86 -> SESSION, -88 -> NONE
+        Thresholds ts = Thresholds.of(-70, -85);
+        PullGate gsA = new PullGate();
+        eq("anchor session -86 -> ACT_SESSION", gsA.onSample(-86, -127, 0L, true, true, ts), PullGate.ACT_SESSION);
+        PullGate gsA2 = new PullGate();
+        eq("anchor session -88 -> none", gsA2.onSample(-88, -127, 0L, true, true, ts), PullGate.ACT_NONE);
 
         // anchors follow (U=-70, L=-85 -> PULL -87, GATE -80, BREAK -70)
         Thresholds tk = Thresholds.of(-70, -85);
@@ -291,6 +308,31 @@ public final class GuardLogicTest {
         eq("anchor -70 escape", ga2.onSample(-70, -82, 1000L, true, false, tk), PullGate.ACT_ESCAPE);
         eq("RISE_DB", Thresholds.RISE_DB, 3);
         eq("PULL_CANDIDATE_TTL_MS", Thresholds.PULL_CANDIDATE_TTL_MS, 60000);
+
+        // ---- v0.7.4 usage log constants + UsageFormat (docs/14 s4.7) ----
+        eq("USAGE_SNAP_MS", Thresholds.USAGE_SNAP_MS, 5000);
+        eq("USAGE_KEEP_DAYS", UsageFormat.USAGE_KEEP_DAYS, 10);
+        java.util.Calendar uc = java.util.Calendar.getInstance();
+        uc.set(2026, java.util.Calendar.DECEMBER, 25, 21, 30, 15);
+        uc.set(java.util.Calendar.MILLISECOND, 123);
+        long uw = uc.getTimeInMillis();
+        check("usage dayKey 20261225 (got " + UsageFormat.dayKey(uw) + ")", "20261225".equals(UsageFormat.dayKey(uw)));
+        check("usage fileName", "usage-20261225.log".equals(UsageFormat.fileName(uw)));
+        check("usage line format (got " + UsageFormat.line(uw, "I", "hello") + ")",
+                "2026-12-25 21:30:15.123 I hello".equals(UsageFormat.line(uw, "I", "hello")));
+        check("usage dayKeyOf ok", "20261225".equals(UsageFormat.dayKeyOf("usage-20261225.log")));
+        check("usage dayKeyOf reject guard.log", UsageFormat.dayKeyOf("guard.log") == null);
+        check("usage dayKeyOf reject bad", UsageFormat.dayKeyOf("usage-2026x225.log") == null);
+        check("usage dayKeyOf reject short", UsageFormat.dayKeyOf("usage-2026125.log") == null);
+        String[] unames = {"usage-20261214.log", "usage-20261215.log", "usage-20261216.log",
+                "usage-20261225.log", "guard.log", "usage-bad.log"};
+        java.util.List<String> udel = UsageFormat.toDelete(unames, uw, UsageFormat.USAGE_KEEP_DAYS);
+        check("usage prune size 2 (got " + udel.size() + ")", udel.size() == 2);
+        check("usage prune 1214", udel.contains("usage-20261214.log"));
+        check("usage prune 1215", udel.contains("usage-20261215.log"));
+        check("usage prune keeps cutoff 1216", !udel.contains("usage-20261216.log"));
+        check("usage prune keeps today", !udel.contains("usage-20261225.log"));
+        check("usage prune empty input", UsageFormat.toDelete(null, uw, 10).isEmpty());
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

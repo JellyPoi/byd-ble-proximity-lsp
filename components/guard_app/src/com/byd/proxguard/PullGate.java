@@ -9,6 +9,9 @@ package com.byd.proxguard;
  *                      b) sample >= CONNECT_GATE (= UNLOCK_PREP)
  *                    (window just cleared / no previous sample -> only (b) is possible; wait for next frame otherwise)
  * Gate 3 escape    : sample >= BREAK_STRONG -> immediate PULL (caller already cleared backoff via breakStrong)
+ * Session alive    : v0.7.4 ACT_SESSION -> no PULL / no am start, caller goes NEAR(session alive) directly
+ *                    (docs/14 s4.2: session alive -> no PULL, NEAR opens the CONNECT gate; was dead code because
+ *                    the old sessionAlive early-return swallowed it)
  *
  * The confirmation only decides "may PULL". Clearing backoff still happens only on BREAK_STRONG /
  * LEFT confirmed / unlock success: a confirmed sample while backoff is still active does NOT pull
@@ -19,6 +22,7 @@ public final class PullGate {
     public static final int ACT_CANDIDATE = 1;  // candidate entered/refreshed (no am start)
     public static final int ACT_CONFIRM = 2;    // confirmed -> may PULL (caller checks backoff/gap)
     public static final int ACT_ESCAPE = 3;     // >= BREAK_STRONG -> immediate PULL allowed
+    public static final int ACT_SESSION = 4;    // session alive && >= PULL_ABS -> NEAR(session alive), no PULL
 
     private boolean candidate = false;
     private long candidateAt = 0;
@@ -50,7 +54,7 @@ public final class PullGate {
         }
         if (sessionAlive) {
             candidate = false;
-            return ACT_NONE;
+            return rssi >= th.pullAbs ? ACT_SESSION : ACT_NONE;
         }
         if (candidate && now - candidateAt > Thresholds.PULL_CANDIDATE_TTL_MS) {
             candidate = false;
@@ -79,6 +83,7 @@ public final class PullGate {
             case ACT_CANDIDATE: return "CANDIDATE";
             case ACT_CONFIRM: return "CONFIRM";
             case ACT_ESCAPE: return "ESCAPE";
+            case ACT_SESSION: return "SESSION";
             default: return "NONE";
         }
     }

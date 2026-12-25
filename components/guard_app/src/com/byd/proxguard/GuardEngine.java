@@ -23,6 +23,7 @@ import android.util.SparseArray;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Guard app G: FSM + IPC per docs/14 v0.7 (anchored thresholds, PI coarse / LINK fine,
@@ -83,6 +84,8 @@ public final class GuardEngine {
     private long mLastAmStartAt = 0;
     private long mCooldownUntil = 0;
     private String mCooldownReason = "";
+    private boolean mUnlockFailBreakLogged = false; // v0.7.4: log once per unlock-fail cooldown when strong sample is kept out
+    private long mLastSnapAt = 0;                  // v0.7.4: usage log 5 s snapshot throttle
     private String mLastError = "";
     private boolean mRootOk = false;
     private boolean mRootChecked = false;
@@ -198,6 +201,8 @@ public final class GuardEngine {
         mThread.start();
         mH = new Handler(mThread.getLooper());
         mSp = mCtx.getSharedPreferences("guard", Context.MODE_PRIVATE);
+        GuardLog.init(mCtx);   // v0.7.4: was never called -> files/guard.log never written
+        UsageLog.init(mCtx);   // v0.7.4: files/usage/usage-yyyyMMdd.log (docs/14 s4.7)
         loadConfig();
         restoreRuntime();
         mScan = new BleScan(mCtx, new BleScan.Listener() {
@@ -248,6 +253,7 @@ public final class GuardEngine {
             @Override
             public void run() {
                 registerBtReceiver();
+                if (mEnabled) UsageLog.setEnabled(true);
                 GuardLog.i("engine init enabled=" + mEnabled + " armed=" + mUnlockArmed + " lastLock=" + mLastKnownLock);
                 if (mEnabled) {
                     startTicker();
@@ -327,6 +333,7 @@ public final class GuardEngine {
         mEnabled = on;
         mSp.edit().putBoolean("enabled", on).apply();
         if (on) {
+            UsageLog.setEnabled(true);
             mState = ST_IDLE;
             mUnlockArmed = true;
             mLastError = "";
@@ -383,6 +390,7 @@ public final class GuardEngine {
             mFgsUntil = 0;
             persistRuntime(SystemClock.elapsedRealtime());
             updateStatus(SystemClock.elapsedRealtime());
+            UsageLog.setEnabled(false);
         }
     }
 
@@ -676,7 +684,10 @@ public final class GuardEngine {
         // 1. session liveness (HB 1 Hz during session, HELLO on PING)
         if (mSessAlive && now - mLastSessAt > Thresholds.HB_DEAD_MS) {
             mSessAlive = false;
-            GuardLog.w("SESSION LOST (no HELLO/HB for " + (now - mLastSessAt) + "ms)");
+            boolean hadAuth = mAuthOk;
+            mAuthOk = false; // v0.7.4: stale auth must not drive PI_NEAR / onLinkNear without a session
+            GuardLog.w("SESSION LOST (no HELLO/HB for " + (now - mLastSessAt) + "ms)"
+                    + (hadAuth ? " -> mAuthOk=false" : ""));
         }
         // 2. keepalive PING in session states (keeps M's lastGuardCmdAt fresh -> HB 1 Hz)
         if ((mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT)
@@ -739,10 +750,16 @@ public final class GuardEngine {
             startPiScan();
         }
         updateStatus(now);
+        // 11. usage log 5 s snapshot (docs/14 s4.7; only while the master switch is enabled)
+        if (UsageLog.isEnabled() && now - mLastSnapAt >= Thresholds.USAGE_SNAP_MS) {
+            mLastSnapAt = now;
+            UsageLog.snapshot(buildUsageSnap(now));
+        }
     }
 
     private void tickNear(long now) {
         if (mConnectSent) return;
+        if (mAuthOk) return; // v0.7.4: already connected & authed (user-opened App / ACT_SESSION): no CONNECT, no gate timeout, LINK near unlocks
         if (mSessAlive) {
             if (mGateDeadline == 0) {
                 onSessionReady(now);
@@ -1051,13 +1068,14 @@ public final class GuardEngine {
             return;
         }
         boolean broke = false;
-        if (rssi >= mTh.breakStrong) broke = breakStrong(now, rssi);
+        if (rssi >= mTh.breakStrong) broke = breakStrong(now, rssi, "PI");
         if (mState == ST_COOLDOWN) return;
         if (mState == ST_WATCH_LEFT) {
             if (mLinkLost && isNew && mPiWeakStreak >= 3) onLeftConfirmed(now, "LEFT_PI");
             return;
         }
         if (mState == ST_NEAR) {
+            if (mAuthOk) return; // v0.7.4: session alive & authed (manual App connect): LINK near handles unlock; no CONNECT, no cancel
             if (!mConnectSent) {
                 if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && rssi >= mTh.connectGate) {
                     sendConnect(now, "gate sample");
@@ -1098,6 +1116,12 @@ public final class GuardEngine {
                 return;
             }
             if (act == PullGate.ACT_NONE) return;
+            if (act == PullGate.ACT_SESSION) {
+                // v0.7.4 (PullGate dead-code fix): session already alive -> no PULL / no am start, go NEAR directly
+                GuardLog.i("PULL session alive rssi=" + rssi + " (no am start)");
+                enterNear(now, rssi, false);
+                return;
+            }
             if (act == PullGate.ACT_CANDIDATE) {
                 GuardLog.i("PULL candidate rssi=" + rssi + " prev=" + prev + " (no am start, ttl "
                         + (Thresholds.PULL_CANDIDATE_TTL_MS / 1000) + "s)");
@@ -1128,7 +1152,24 @@ public final class GuardEngine {
         }
     }
 
-    private boolean breakStrong(long now, int rssi) {
+    /**
+     * Strong-signal break (docs/14 s4.6 v0.7.4): PI and LINK inputs are equivalent. Clears am-start backoff
+     * and ends a cooldown early (-> ARMED). Exception: unlock-failure cooldowns (unlock timeout / unlock result /
+     * state7, 30 s) are retry-limited and are NOT broken, to avoid "timeout -> cooldown -> break -> 9001" loops.
+     */
+    private boolean breakStrong(long now, int rssi, String src) {
+        if (mState == ST_COOLDOWN && isUnlockFailCooldown()) {
+            if (mBackoffLevel > 0 || mBackoffUntil > now) {
+                mBackoffLevel = 0;
+                mBackoffUntil = 0;
+            }
+            if (!mUnlockFailBreakLogged) {
+                mUnlockFailBreakLogged = true;
+                GuardLog.i("BREAK_STRONG(" + src + ") rssi=" + rssi + " kept unlock-fail cooldown (" + mCooldownReason
+                        + ") retry-limited (no early 9001 loop)");
+            }
+            return false;
+        }
         boolean acted = false;
         if (mBackoffLevel > 0 || mBackoffUntil > now) {
             mBackoffLevel = 0;
@@ -1143,8 +1184,15 @@ public final class GuardEngine {
             acted = true;
             GuardLog.i("BREAK_STRONG ends cooldown early");
         }
-        GuardLog.i("BREAK_STRONG rssi=" + rssi + " (>= " + mTh.breakStrong + ")" + (acted ? " (cleared backoff/cooldown)" : ""));
+        GuardLog.i("BREAK_STRONG(" + src + ") rssi=" + rssi + " (>= " + mTh.breakStrong + ")"
+                + (acted ? " (cleared backoff/cooldown)" : ""));
         return acted;
+    }
+
+    private boolean isUnlockFailCooldown() {
+        if (mState != ST_COOLDOWN) return false;
+        return "state7".equals(mCooldownReason)
+                || (mCooldownReason != null && mCooldownReason.startsWith("unlock "));
     }
 
     private void logNearIgnored(long now, int rssi) {
@@ -1205,7 +1253,13 @@ public final class GuardEngine {
         if (rssi <= mTh.lockFire) mWeakStreak++;
         else mWeakStreak = 0;
 
-        if (mAuthOk && (mState == ST_LAUNCHED || mState == ST_ARMED)) {
+        // v0.7.4: LINK strong-signal break (docs/14 s4.3/s4.6) - same rule as PI samples.
+        // After breakStrong the state is ARMED so this same sample continues into the NEAR evaluation below.
+        if (mUnlockArmed && rssi >= mTh.breakStrong
+                && (mState == ST_COOLDOWN || mBackoffLevel > 0 || now < mBackoffUntil)) {
+            breakStrong(now, rssi, "LINK");
+        }
+        if (mAuthOk && (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_ARMED)) {
             boolean fast = mFastStreak >= 2 && med >= mTh.nearFast;
             boolean normal = mNormalStreak >= 3 && med >= mTh.unlockFire;
             if (fast || normal) onLinkNear(now, fast ? "fast" : "normal");
@@ -1309,7 +1363,9 @@ public final class GuardEngine {
         mState = ST_NEAR;
         mNearStartedAt = now;
         mNearAmBaseAt = now;
-        mAuthOk = false;
+        // v0.7.4: only forget authentication when the session is really gone. If the session is alive and
+        // already authed (user opened the App manually), keep mAuthOk -> LINK near unlocks, no CONNECT.
+        if (!mSessAlive) mAuthOk = false;
         mGateDeadline = 0;
         if (mLastPiAt == 0) {
             mLastPiAt = now;
@@ -1332,6 +1388,7 @@ public final class GuardEngine {
 
     private void evaluateConnectGate(long now) {
         if (mState != ST_NEAR || mConnectSent) return;
+        if (mAuthOk) return; // v0.7.4: never send CONNECT on an already-authenticated session
         if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && mLastPiRssi >= mTh.connectGate) {
             sendConnect(now, "gate rssi=" + mLastPiRssi);
         }
@@ -1405,6 +1462,7 @@ public final class GuardEngine {
         mState = ST_COOLDOWN;
         mCooldownUntil = now + ms;
         mCooldownReason = reason;
+        mUnlockFailBreakLogged = false;
         mGateDeadline = 0;
         mConnectSent = false;
         mNextConnectAt = 0;
@@ -1418,11 +1476,16 @@ public final class GuardEngine {
     }
 
     private void onAuthOk(long now) {
-        boolean wasLinked = mAuthOk;
-        mAuthOk = true;
-        mAuthOkAt = now;
         mSessAlive = true;
         mLastSessAt = now;
+        // v0.7.4: the same auth arrives via CONN(5) (two overloads) and the AUTH_OK event (20:51:59: four
+        // events -> two RSSI_STARTs). Duplicates within 2 s only refresh session liveness.
+        if (mAuthOk && mAuthOkAt > 0 && now - mAuthOkAt < 2000L) {
+            GuardLog.i("AUTH_OK duplicate ignored (" + (now - mAuthOkAt) + "ms)");
+            return;
+        }
+        mAuthOk = true;
+        mAuthOkAt = now;
         mConnectAttempts = 0;
         mConnFailCount = 0;
         mNextConnectAt = 0;
@@ -1587,6 +1650,7 @@ public final class GuardEngine {
         mAuthOk = false;
         mLinkLost = false;
         mState = ST_IDLE;
+        persistRuntime(now); // v0.7.4: persist the final IDLE state (rt_state was left stale as WATCH_LEFT)
         GuardLog.i("LEFT done (" + why + ") -> unlockArmed=" + rearm + ", state=IDLE");
         updateStatus(now);
     }
@@ -1641,6 +1705,7 @@ public final class GuardEngine {
         mAuthOk = false;
         mLinkLost = false;
         mState = ST_IDLE;
+        persistRuntime(now); // v0.7.4: persist the final IDLE state (rt_state was left stale as WATCH_LEFT)
         GuardLog.w("manual_lock -> force-stop + stop scan -> IDLE, unlockArmed=false (re-arm only by LEFT_PI / 100s silence)");
         updateStatus(now);
     }
@@ -1828,6 +1893,10 @@ public final class GuardEngine {
         } else if (state == 3) {
             if (mState == ST_WATCH_LEFT && !mLinkLost) {
                 onLinkLost(now, "CONN(3)");
+            } else if (mState == ST_NEAR && mAuthOk) {
+                mAuthOk = false; // v0.7.4: manual-connect link dropped inside NEAR -> fall back to normal gate flow
+                mGateDeadline = 0; // fresh CONNECT_WAIT_MS gate once the session is seen again
+                GuardLog.w("NEAR link lost (CONN 3) -> mAuthOk=false");
             }
         } else if (state == 1) {
             if (mState == ST_LAUNCHED && !mAuthOk) onConnFail(errNo > 0 ? errNo : 1, now);
@@ -2047,6 +2116,39 @@ public final class GuardEngine {
                 .append(" battIgn=").append(batteryIgnored() ? "yes" : "no");
         if (mLastError != null && mLastError.length() > 0) sb.append("\nerr: ").append(mLastError);
         mStatusText = sb.toString();
+    }
+
+    /** v0.7.4 usage log: single-line 5 s snapshot (docs/14 s4.7); called on the fsm thread only. */
+    private String buildUsageSnap(long now) {
+        StringBuilder sb = new StringBuilder(240);
+        sb.append("st=").append(ST_NAMES[mState]);
+        sb.append(" armed=").append(mUnlockArmed ? 1 : 0);
+        sb.append(" cd=");
+        if (mState == ST_COOLDOWN) sb.append(remain(mCooldownUntil, now)).append(':').append(mCooldownReason);
+        else sb.append("none");
+        sb.append(" bo=").append(mBackoffLevel).append(':').append(mBackoffUntil > now ? remain(mBackoffUntil, now) : 0);
+        sb.append(" sess=").append(mSessAlive ? 1 : 0);
+        sb.append(" auth=").append(mAuthOk ? 1 : 0);
+        sb.append(" conn=").append(mConn ? 1 : 0).append(" ready=").append(mReady ? 1 : 0)
+                .append(" succ=").append(mSuccess ? 1 : 0).append(" rmon=").append(mRssiMon ? 1 : 0);
+        sb.append(" avg=").append(String.format(Locale.US, "%.1f", mAvg)).append(" n=").append(mSampleN);
+        sb.append(" pi=").append(mLastPiAt > 0 ? String.valueOf(mLastPiRssi) : "-")
+                .append('@').append(mLastPiAt > 0 ? (now - mLastPiAt) / 1000 : -1).append('s');
+        sb.append(" med=").append(mPiGate.median()).append(" n=").append(mPiGate.size())
+                .append(" cand=").append(mPullGate.isCandidate() ? 1 : 0)
+                .append(" scan=").append(mScan != null && mScan.isPiScanning() ? 1 : 0);
+        sb.append(" link=").append(mLastLinkAt > 0 ? String.valueOf(mLastLinkRssi) : "-")
+                .append('@').append(mLastLinkAt > 0 ? (now - mLastLinkAt) / 1000 : -1).append('s');
+        sb.append(" med=").append(linkMed()).append(" n=").append(mLinkWin.size())
+                .append(" fast=").append(mFastStreak).append(" norm=").append(mNormalStreak).append(" weak=").append(mWeakStreak)
+                .append(" lost=").append(mLinkLost ? 1 : 0);
+        sb.append(" lock=").append(mLastKnownLock)
+                .append('@').append(mLastLockAt > 0 ? (now - mLastLockAt) / 1000 : -1).append('s')
+                .append(" ack=").append(mLastUnlockAckAt > 0 ? (now - mLastUnlockAckAt) / 1000 : -1).append('s')
+                .append(" seen1=").append(mSeenLock1AfterAck ? 1 : 0);
+        sb.append(" am=").append(mLastAmStartAt > 0 ? (now - mLastAmStartAt) / 1000 : -1).append('s');
+        sb.append(" iss=").append(mLastIssueAt > 0 ? (now - mLastIssueAt) / 1000 : -1).append('s');
+        return sb.toString();
     }
 
     // ---------------- manual buttons (UI) ----------------

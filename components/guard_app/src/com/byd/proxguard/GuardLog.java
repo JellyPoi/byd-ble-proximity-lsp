@@ -76,6 +76,8 @@ public final class GuardLog {
                 }
             }
         }
+        // v0.7.4: mirror every event into the usage log while the master switch is on (docs/14 s4.7)
+        UsageLog.event(lvl, msg);
         int prio = "E".equals(lvl) ? Log.ERROR : ("W".equals(lvl) ? Log.WARN : Log.INFO);
         try {
             Log.println(prio, TAG, msg);

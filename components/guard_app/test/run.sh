@@ -12,5 +12,6 @@ J="${JDK_HOME:+$JDK_HOME/bin/}java"
   "$ROOT/src/com/byd/proxguard/LockRules.java" \
   "$ROOT/src/com/byd/proxguard/PiGate.java" \
   "$ROOT/src/com/byd/proxguard/PullGate.java" \
+  "$ROOT/src/com/byd/proxguard/UsageFormat.java" \
   "$DIR/GuardLogicTest.java"
 "$J" -cp "$OUT" com.byd.proxguard.GuardLogicTest
