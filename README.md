@@ -1,6 +1,6 @@
 # 比亚迪蓝牙钥匙「靠近解锁 / 离开上锁」— 路线二：官方原签包 + LSPosed 模块（探索中）
 
-> **状态：第 1 步实现中（2026-12-26 00:55）：模块 v0.10 + 守候端正式 App `com.byd.proxguard` v0.2（已迭代到 docs/14 v0.7.8：后台 `bindService` 拉起/唤醒（不拉前台）+ 常驻 FGS + 绑定看门狗 + LAUNCHED 会话丢失恢复与释放 + 鉴权态释放统一覆盖 ARMED/NEAR/LAUNCHED + 不杀 App 红线 / 事件驱动 CONNECT）。主机单测 236 PASS；`libDexHelper.so` 壳线程 ~42–50% CPU 根因已定位（与连接/模块无关），绑定态可免被系统 cached excessive-cpu 杀；SC-49..SC-57 真机回归 PASS；v0.7.8 代码 + 单测 + 构建完成、真机安装与 SC-58 复测待设备无线 adb 上线；使用记录 3–7 天长采运行中。详见 `STATE.md` 顶部、`docs/14` v0.7.8、`docs/15` §5.10–5.16。**
+> **状态：第 1 步实现中（2026-12-26 01:30）：模块 v0.10 + 守候端正式 App `com.byd.proxguard` v0.2（已迭代到 docs/14 v0.7.8：后台 `bindService` 拉起/唤醒（不拉前台）+ 常驻 FGS + 绑定看门狗 + LAUNCHED 会话丢失恢复与释放 + 鉴权态释放统一覆盖 ARMED/NEAR/LAUNCHED + 不杀 App 红线 / 事件驱动 CONNECT）。主机单测 236 PASS；`libDexHelper.so` 壳线程 ~42–50% CPU 根因已定位（与连接/模块无关），绑定态可免被系统 cached excessive-cpu 杀；SC-49..SC-57 真机回归 PASS；v0.7.8 代码 + 单测 + 构建完成、01:20 已装 3T（FGS/ARMED/传感器访问正常，长采续写；SC-58 复测因 01:21 无线 adb 再次掉线待设备上线，掉线根因 = TP-LINK_101 2.4G 中继下网关 NUD 失败拆 Wi-Fi，非 captive portal 检测）；使用记录 3–7 天长采运行中。详见 `STATE.md` 顶部、`docs/14` v0.7.8、`docs/15` §5.10–5.16。**
 > 性质：非官方个人技术研究；仅在自有车辆/自有设备上测试。
 
 ## 与前身方案的区别
@@ -25,7 +25,7 @@
 - 官方 App 有 SecNeo 加固壳、不受控时会自己耗电（壳保护线程等）；所以官方 App **不能常驻**，需要由独立守候端按需在**后台**拉起/唤醒：**不得把官方 App 拉到前台**（v0.7.6 红线：G 用 `bindService` 绑定 BYD 导出服务 `BleICCEService` 拉起/唤醒，失败才回退 `am start-foreground-service`，均不启动 Activity、不影响用户当前前台 App）；**守候端不 force-stop 官方 App**（v0.7.5 红线：释放只发 `RSSI_STOP` → 250 ms `DISCONNECT` + `unbind`，App 后台/冻结/回收交系统省电策略）。守候端启用期间起常驻 connectedDevice FGS（`GuardKeepService`）以保证 ArmGate 步数计在后台/息屏有 `sensor access`；如果官方能力在被省电压制时不可用/调不到，则该功能降级或放到独立 App 侧自行实现。
 - 必须 root（Magisk 或 KernelSU + Zygisk Next + LSPosed）。**放弃的是「无 root 方案」，不是 root。** 还必须做好 root/LSPosed 隐藏（官方 App 检测到 root/注入会崩溃或提示风险）。
 
-## 设备与当前进展（2026-12-26 00:55）
+## 设备与当前进展（2026-12-26 01:30）
 
 - 先行测试机 **一加 3T**：已刷 **LineageOS 22.2（Android 15 / API 35，`ro.build.type=userdebug`）**；Magisk 30.7 + Zygisk Next 1.5.3 + LSPosed 2.2.3。官方原签 **9.19.0 vc590 已安装并登录**（海豹 06 DM-i）。
   - 在 Android 9 上试过并失败：LSPosed 1.9.2 / 2.2.3、Vector 2.2、EdXposed 0.5.2.2 注入官方 9.19 全部被壳的 Xposed 检测杀掉（`0x88c`）；自写 ZN 原生补丁 `byd_shell_patch` 过关率仅 20–30%（docs/09）。
