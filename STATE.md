@@ -1,6 +1,13 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 04:40 更新，详见 docs/13 §13–18、docs/14 v0.8.0、docs/15 §5.10–5.18）
+## ★ 当前状态（2026-12-26 04:55 更新，详见 docs/13 §13–18、docs/14 v0.8.1、docs/15 §5.10–5.19）
+
+- **04:55 小米 13 / HyperOS 适配事实（docs 已记）+ v0.12 CDM 实验（已装 Mi13，待用户操作）**：
+  - **息屏扫描挂起根因**（04:35 logcat）：com.xiaomi.bluetooth(6962) `MiuiScanManager(V2): Screen Off msg:3 stopThirdPartAppScan()`；com.android.bluetooth(5987) `BtScan.ScanManager MSG_SCREEN_OFF` + `track LE scan event callerPackage=[com.byd.proxguard] scanMode=0 behavior=3`；Screen On 时 `startThirdPartAppScan() mScanner.startScan → start scan successful`。G 有 FGS、whitelist `user,com.byd.proxguard,10437`、bucket 5 ACTIVE、UUID filter，仍 `Results ScreenOff=0/ScreenOn=202`、Suspended≈息屏时长；04:31 重启新扫描仍挂 → 非省电/白名单/重注册。
+  - **bindService returned false 根因**（04:15:31.977）：`WakePathChecker MIUILOG-AutoStart Service/Provider/Broadcast Reject caller=com.byd.proxguard callee=com.byd.aeri.caranywhere classname=...BleICCEService wakeType=8` → 小米自启动拦截冷绑；root 回退 `am start-foreground-service` 被允许（`callingPackage=com.android.shell code:SYSTEM_UID`）→ BYD pid 22548 → HELLO 0.11 → CONNECT→CHAN_READY→AUTH_OK 04:15:39 → `UNLOCK send (fast)` 04:15:44.315 → ack → lock=1；04:16:23 LEFT_LINK→9002→IDLE；04:16:31 热绑 4ms 成功。用户将手动开「自启动」后复测。
+  - **03:45 弱信号复核**：用户答手机揣兜+带壳+磁吸充电装置、主驾门边大半分钟；04:15 车边 Mi13 PI -67/-67/-65、LINK -73→-45 成功解锁 → Mi13 接收正常，弱信号=遮挡/站位/车状态，非 G bug。
+  - **v0.12 CDM 实验**（用户 04:45 决策：只试 CDM，不做悬浮窗）：`GuardCompanionService extends CompanionDeviceService`（manifest `BIND_COMPANION_DEVICE_SERVICE` + `android.companion.CompanionDeviceService`；加 `REQUEST_COMPANION_RUN_IN_BACKGROUND`/`..._START_FOREGROUND_SERVICES_FROM_BACKGROUND`）；`MainActivity` 加「关联车辆（CDM 系统弹窗选车）」按钮 + 已关联摘要；`onDeviceAppeared/onDeviceDisappeared` 只写 `CDM onDeviceAppeared mac=… id=…` 日志、不改 FSM；版本 0.12/vc12/MODVER=0.12；构建 `_local/ProxGuard-v0.12-dbg.apk` / `-v0.12-release.apk`；**04:47 install -r 到 Mi13（release）→ 04:48 启动 G pid 14280、ARMED、FGS、PI scan started；`dumpsys companiondevice` 关联为空**。3T 暂留 v0.11（未装 v0.12，LSPosed DB 无需动）。
+  - **待用户**：①车边亮屏打开 G → 点「关联车辆（CDM 系统弹窗选车）」选 BYD 车（需车广播中；核对 MAC <CAR_MAC>）完成后回报；②小米设置给 ProxGuard 开「自启动」后回报。之后我验：息屏 2 分钟 `CDM onDeviceAppeared` 是否触发（guard.log/dumpsys）；下次车边看 `bindService` 是否仍 false/WakePathChecker；CDM 息屏可用则下一步已知车 MAC CONNECT 直连；无效则回报再定 Mi13 定位（验证机/亮屏用）。
 
 - **04:40 决策记录（用户 04:30）：省电适配放到 UI 轮（v0.8.1 计划，现在不做）+ 小米 13 电池优化状态只读核对**：
   - **UI 轮 v0.8.1 计划（docs/14 §11 / docs/15 §7-17）**：①「忽略电池优化」弹窗（manifest `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` + `Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` with `package:` Uri + `isIgnoringBatteryOptimizations` 状态）；②「手动设置引导页」（按步：忽略电池优化 → 省电策略→无限制 → 自启动 → 通知 → 身体传感器 ACTIVITY_RECOGNITION；能查打勾查不到标「请手动确认」；跳应用详情页 `ACTION_APPLICATION_DETAILS_SETTINGS`；理由=多品牌省电机制不同）；③「多方法自动探测」（CompanionDeviceManager/停扫重注册/厂商白名单…）记为提案暂不做（用户：不折腾）；④ 依据：G 自身耗电很小，大头是绑 BYD 时壳线程 ~42%/核，与 G 省电策略无关。

@@ -2,12 +2,18 @@ package com.byd.proxguard;
 
 import android.Manifest;
 import android.app.Activity;
+import android.companion.AssociationInfo;
+import android.companion.AssociationRequest;
+import android.companion.CompanionDeviceManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentSender;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -30,7 +36,8 @@ import java.util.List;
 /** Single-Activity minimal UI (docs/14 s11): enable switch, anchors, switches, status, logs (200 lines), manual buttons. */
 public class MainActivity extends Activity {
     private GuardEngine mEng;
-    private TextView mStatus, mDerived, mLogs;
+    private TextView mStatus, mDerived, mLogs, mCdm;
+    private static final int REQ_CDM_ASSOC = 2001;
     private Switch mEnable, mPreheat, mFgs, mPiNear;
     private EditText mUnlockFire, mLockFire;
     private ScrollView mLogScroll;
@@ -212,6 +219,28 @@ public class MainActivity extends Activity {
         }
         ll.addView(rowB);
 
+        // v0.12 CDM experiment (E7 / HyperOS): CompanionDeviceManager association
+        ll.addView(label("CompanionDeviceManager 实验（v0.12，E7 息屏设备出现测试）"));
+        LinearLayout rowC = new LinearLayout(this);
+        rowC.setOrientation(LinearLayout.HORIZONTAL);
+        Button cdmAssoc = new Button(this);
+        cdmAssoc.setText("关联车辆（CDM 系统弹窗选车）");
+        cdmAssoc.setAllCaps(false);
+        cdmAssoc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cdmAssoc.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startCdmAssociate();
+            }
+        });
+        rowC.addView(cdmAssoc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ll.addView(rowC);
+        mCdm = new TextView(this);
+        mCdm.setTypeface(Typeface.MONOSPACE);
+        mCdm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        mCdm.setText("CDM: —");
+        ll.addView(mCdm);
+
         // logs
         LinearLayout rowL = new LinearLayout(this);
         rowL.setOrientation(LinearLayout.HORIZONTAL);
@@ -295,6 +324,7 @@ public class MainActivity extends Activity {
             syncSwitch(mPreheat, "anchor_preheat", false);
             syncSwitch(mFgs, "fgs_window_on_pull", false);
             syncSwitch(mPiNear, "pi_near_fallback", true);
+            if (mCdm != null) mCdm.setText(cdmSummary());
             String logs = GuardLog.recent();
             if (!logs.contentEquals(mLogs.getText())) {
                 mLogs.setText(logs);
@@ -308,6 +338,75 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
         } finally {
             mRefreshing = false;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_CDM_ASSOC) {
+            GuardLog.i("CDM chooser result code=" + resultCode);
+            refresh();
+        }
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private void startCdmAssociate() {
+        try {
+            if (Build.VERSION.SDK_INT < 31) {
+                Toast.makeText(this, "需要 Android 12+", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            final CompanionDeviceManager cdm = (CompanionDeviceManager) getSystemService(Context.COMPANION_DEVICE_SERVICE);
+            if (cdm == null) {
+                Toast.makeText(this, "CompanionDeviceManager 不可用", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            AssociationRequest req = new AssociationRequest.Builder().setSingleDevice(false).build();
+            GuardLog.i("CDM associate requested (system chooser)");
+            cdm.associate(req, new CompanionDeviceManager.Callback() {
+                @Override
+                public void onDeviceFound(final IntentSender chooserLauncher) {
+                    try {
+                        startIntentSenderForResult(chooserLauncher, REQ_CDM_ASSOC, null, 0, 0, 0);
+                    } catch (Throwable t) {
+                        GuardLog.w("CDM chooser launch failed: " + t);
+                        Toast.makeText(MainActivity.this, "CDM 选择器打开失败: " + t, Toast.LENGTH_LONG).show();
+                    }
+                }
+
+                @Override
+                public void onFailure(CharSequence error) {
+                    GuardLog.w("CDM associate failed: " + error);
+                    Toast.makeText(MainActivity.this, "CDM 关联失败: " + error, Toast.LENGTH_LONG).show();
+                }
+
+                @Override
+                public void onAssociationCreated(AssociationInfo info) {
+                    GuardLog.i("CDM association created: " + info);
+                }
+            }, new Handler(Looper.getMainLooper()));
+        } catch (Throwable t) {
+            GuardLog.w("CDM associate ex " + t);
+            Toast.makeText(this, "CDM 异常: " + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private String cdmSummary() {
+        try {
+            if (Build.VERSION.SDK_INT < 31) return "CDM: requires Android 12+";
+            CompanionDeviceManager cdm = (CompanionDeviceManager) getSystemService(Context.COMPANION_DEVICE_SERVICE);
+            if (cdm == null) return "CDM: unavailable";
+            List<AssociationInfo> list = cdm.getMyAssociations();
+            if (list == null || list.isEmpty()) return "CDM: 未关联";
+            StringBuilder sb = new StringBuilder("CDM 已关联: ");
+            for (AssociationInfo a : list) {
+                sb.append(a.getDeviceMacAddress()).append("(id=").append(a.getId()).append(") ");
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "CDM: err " + t;
         }
     }
 
