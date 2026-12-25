@@ -21,6 +21,7 @@ public class GuardCompanionService extends CompanionDeviceService {
         report("onDeviceDisappeared", associationInfo);
     }
 
+
     private void report(String ev, AssociationInfo info) {
         try {
             GuardEngine.get(getApplicationContext());

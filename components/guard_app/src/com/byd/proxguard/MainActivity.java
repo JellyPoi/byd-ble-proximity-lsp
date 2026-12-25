@@ -4,7 +4,9 @@ import android.Manifest;
 import android.app.Activity;
 import android.companion.AssociationInfo;
 import android.companion.AssociationRequest;
+import android.companion.BluetoothLeDeviceFilter;
 import android.companion.CompanionDeviceManager;
+import android.bluetooth.le.ScanFilter;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -32,6 +34,8 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
 
 /** Single-Activity minimal UI (docs/14 s11): enable switch, anchors, switches, status, logs (200 lines), manual buttons. */
 public class MainActivity extends Activity {
@@ -66,6 +70,7 @@ public class MainActivity extends Activity {
         super.onResume();
         // v0.7.6: whenever the UI is visible and the guard is enabled, make sure the persistent FGS runs.
         if (mEng != null && mEng.isEnabled()) GuardKeepService.start(this);
+        observeExistingAssociations(); // v0.13: ensure CDM presence callbacks are subscribed after restart
     }
 
     @Override
@@ -346,6 +351,7 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_CDM_ASSOC) {
             GuardLog.i("CDM chooser result code=" + resultCode);
+            observeExistingAssociations();
             refresh();
         }
     }
@@ -362,17 +368,17 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "CompanionDeviceManager 不可用", Toast.LENGTH_SHORT).show();
                 return;
             }
-            AssociationRequest req = new AssociationRequest.Builder().setSingleDevice(false).build();
-            GuardLog.i("CDM associate requested (system chooser)");
+            AssociationRequest req = buildCdmRequest();
+            GuardLog.i("CDM associate requested (self-managed, filter=serviceUuid " + BleScan.SERVICE_UUID + ")");
             cdm.associate(req, new CompanionDeviceManager.Callback() {
                 @Override
                 public void onDeviceFound(final IntentSender chooserLauncher) {
-                    try {
-                        startIntentSenderForResult(chooserLauncher, REQ_CDM_ASSOC, null, 0, 0, 0);
-                    } catch (Throwable t) {
-                        GuardLog.w("CDM chooser launch failed: " + t);
-                        Toast.makeText(MainActivity.this, "CDM 选择器打开失败: " + t, Toast.LENGTH_LONG).show();
-                    }
+                    launchCdmChooser(chooserLauncher);
+                }
+
+                @Override
+                public void onAssociationPending(final IntentSender chooserLauncher) {
+                    launchCdmChooser(chooserLauncher);
                 }
 
                 @Override
@@ -384,11 +390,72 @@ public class MainActivity extends Activity {
                 @Override
                 public void onAssociationCreated(AssociationInfo info) {
                     GuardLog.i("CDM association created: " + info);
+                    startObserving(info);
                 }
             }, new Handler(Looper.getMainLooper()));
         } catch (Throwable t) {
             GuardLog.w("CDM associate ex " + t);
             Toast.makeText(this, "CDM 异常: " + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private AssociationRequest buildCdmRequest() throws Exception {
+        ScanFilter sf = new ScanFilter.Builder()
+                .setServiceUuid(new android.os.ParcelUuid(UUID.fromString(BleScan.SERVICE_UUID)))
+                .build();
+        BluetoothLeDeviceFilter df = new BluetoothLeDeviceFilter.Builder()
+                .setScanFilter(sf)
+                .build();
+        return new AssociationRequest.Builder()
+                .setSingleDevice(true)
+                .setSelfManaged(true)
+                .setDisplayName("BYD Car")
+                .addDeviceFilter(df)
+                .build();
+    }
+
+    private void launchCdmChooser(final IntentSender chooserLauncher) {
+        try {
+            GuardLog.i("CDM chooser launching");
+            startIntentSenderForResult(chooserLauncher, REQ_CDM_ASSOC, null, 0, 0, 0);
+        } catch (Throwable t) {
+            GuardLog.w("CDM chooser launch failed: " + t);
+            Toast.makeText(MainActivity.this, "CDM 选择器打开失败: " + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private void startObserving(AssociationInfo info) {
+        try {
+            if (Build.VERSION.SDK_INT < 31 || info == null) return;
+            CompanionDeviceManager cdm = (CompanionDeviceManager) getSystemService(Context.COMPANION_DEVICE_SERVICE);
+            if (cdm == null) return;
+            String mac = String.valueOf(info.getDeviceMacAddress()).toUpperCase(Locale.US);
+            if (mac.length() < 17) {
+                GuardLog.w("CDM startObserving skipped: no mac " + info);
+                return;
+            }
+            cdm.startObservingDevicePresence(mac);
+            GuardLog.i("CDM startObservingDevicePresence ok mac=" + mac + " info=" + info);
+        } catch (Throwable t) {
+            GuardLog.w("CDM startObservingDevicePresence failed: " + t);
+        }
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private void observeExistingAssociations() {
+        try {
+            if (Build.VERSION.SDK_INT < 31) return;
+            CompanionDeviceManager cdm = (CompanionDeviceManager) getSystemService(Context.COMPANION_DEVICE_SERVICE);
+            if (cdm == null) return;
+            List<AssociationInfo> list = cdm.getMyAssociations();
+            if (list == null) return;
+            for (AssociationInfo a : list) {
+                String mac = String.valueOf(a.getDeviceMacAddress()).toUpperCase(Locale.US);
+                if (mac.length() >= 17) cdm.startObservingDevicePresence(mac);
+            }
+        } catch (Throwable t) {
         }
     }
 

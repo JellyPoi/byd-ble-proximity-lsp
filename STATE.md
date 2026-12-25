@@ -1,6 +1,11 @@
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
-## ★ 当前状态（2026-12-26 04:55 更新，详见 docs/13 §13–18、docs/14 v0.8.1、docs/15 §5.10–5.19）
+## ★ 当前状态（2026-12-26 05:10 更新，详见 docs/13 §13–18、docs/14 v0.8.2、docs/15 §5.10–5.20）
+
+- **05:10 v0.13（CDM 自管关联修复）+ 脱敏/防泄漏闸门 commit 168b637；待用户车边重试关联 + 开自启动**：
+  - **v0.12 失败根因**（guard.log）：`CDM associate ex java.lang.IllegalStateException: Must declare uses-feature android.software.companion_device_setup in manifest to use this API`（用户点 4 次失败）；另缺 self-managed 参数/device filter/`startObservingDevicePresence`（不调则 onDeviceAppeared 不会来）。
+  - **v0.13 修复**：manifest 加 `<uses-feature android:name="android.software.companion_device_setup" android:required="false" />` + `REQUEST_COMPANION_SELF_MANAGED`；`AssociationRequest.Builder().setSingleDevice(true).setSelfManaged(true).setDisplayName("BYD Car").addDeviceFilter(BluetoothLeDeviceFilter(ScanFilter serviceUuid=BleScan.SERVICE_UUID))`；Callback 覆写 `onDeviceFound`+`onAssociationPending`（IntentSender→startIntentSenderForResult）+`onAssociationCreated`；`cdm.startObservingDevicePresence(mac)` 在关联成功/onActivityResult/onResume 调用（compile SDK34 只有 String 重载，无 AssociationInfo 重载/DevicePresenceEvent）；版本 0.13/vc13/MODVER=0.13；236 PASS；产物 `<LOCAL>/ProxGuard-v0.13-dbg.apk` / `-v0.13-release.apk`、`<WORKSPACE>/ProxGuard-v0.13.apk`；04:58 `install -r` 到 Mi13 release（pid 21087，ARMED/FGS/PI scan started）→ **待用户车边点「关联车辆（CDM 系统弹窗选车）」+ 开自启动**，之后验 `CDM onDeviceAppeared`（息屏 2 分钟）与 bindService 是否仍被 WakePathChecker 拒。3T 暂留 v0.11。
+  - **脱敏 + 闸门（commit 168b637，HEAD 之一）**：README/STATE/docs 真实用户名路径/LAN IP/车 MAC/USB 序列统一换占位符（`<USER>/<HOME>/<WORKSPACE>/<LAN_IP>:<PORT>/<CAR_MAC>/<ADB_SERIAL>/<LOCAL>`）；新增 `scripts/hygiene_check.sh`（纯正则；IPv4 非 127/0 且排除 0.x 版本号、MAC、用户目录路径、8hex 序列按 adb/usb/序列号上下文、本地私有目录记号；命中文件:行 exit1）、`.githooks/pre-commit`（`git config core.hooksPath .githooks`）、`.github/workflows/hygiene.yml`、`CONTRIBUTING.md`；README L76 更正为「HEAD 已脱敏、历史旧值未重写」；已跑 hygiene_check = OK (0 hits)。**历史重写（filter-repo+force push）未做，等用户决定**。
 
 - **04:55 小米 13 / HyperOS 适配事实（docs 已记）+ v0.12 CDM 实验（已装 Mi13，待用户操作）**：
   - **息屏扫描挂起根因**（04:35 logcat）：com.xiaomi.bluetooth(6962) `MiuiScanManager(V2): Screen Off msg:3 stopThirdPartAppScan()`；com.android.bluetooth(5987) `BtScan.ScanManager MSG_SCREEN_OFF` + `track LE scan event callerPackage=[com.byd.proxguard] scanMode=0 behavior=3`；Screen On 时 `startThirdPartAppScan() mScanner.startScan → start scan successful`。G 有 FGS、whitelist `user,com.byd.proxguard,10437`、bucket 5 ACTIVE、UUID filter，仍 `Results ScreenOff=0/ScreenOn=202`、Suspended≈息屏时长；04:31 重启新扫描仍挂 → 非省电/白名单/重注册。
