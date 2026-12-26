@@ -124,7 +124,19 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - Root, LSPosed, and injecting the official app carry system/app stability risks (lag, battery drain, crashes, breakage after updates); **use at your own risk**.
 - Locking relies on the BLE link and can fail due to signal occlusion, phone sleep, or OS restrictions; no guarantee of locking is provided. Always confirm the vehicle state manually when in doubt.
 - This repository contains no official APKs, decompiled artifacts, signing keys, or vehicle/VIN/MAC/location data.
-- Licensed under **GPL-3.0** (see `LICENSE`).
+
+## References & Acknowledgements
+
+This project consulted or compared against the following during design and implementation. Unless noted, no code, resources or APKs from them were copied, included or redistributed.
+
+1. **MOD package** (third-party proximity module `com.alamri.proximity` running inside a modified BYD official app; **not a work of this project** — this repository does not include or distribute its APK or code). Scope consulted: proximity/departure decision shape (near/far anchor thresholds default -75/-88, 3-frame median filter `window[3]`, multi-frame dwell: `NEAR_DWELL` 1.5 s / 3 frames, strong near (+3 dB) / 1 s, `FAR_DWELL` 3 s / 3 frames, `COOLDOWN` 10 s, `COMMAND_TTL` 12 s, `STALE` 15 s, `ABSENCE_ARM` 60 s, auto-lock only after `visitedNear`, `DepartureStore` persistence), CDM as a hint only with a retry budget / failure backoff pause, and the scan recovery policy (`ScanRecoveryPolicy`). That package has no relative baseline drop, no quiet-after-unlock, no speed gate and no power-gear gate. Comparison notes: `docs/14` P3 and `docs/15` §5.24.
+2. **BYD official app 9.19.0 (vc590) behaviour analysis**: our own reverse-engineering observations (RKE hysteresis, 9001/9002 commands, power-gear/door fields in LOCK callbacks, the official `requestConnect` behaviour, etc.); this repository contains no official APK or decompiled artifacts.
+3. **Predecessor repository JellyPoi/byd-ble-proximity-guard** (GPL-3.0): earlier experiments and code base by the same author.
+4. (Runtime framework, not a code reference) LSPosed (Vector / Zygisk etc.) is the module runtime; this project only ships a standard Xposed module entry point.
+
+## License
+
+- Licensed under **GPL-3.0** (see `LICENSE`; see `NOTICE` for references and their scope).
 
 ## Documentation
 

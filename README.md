@@ -124,7 +124,19 @@
 - root、LSPosed 及注入官方 App 存在系统/应用稳定性风险（卡顿、耗电、崩溃、系统更新失效等），**风险自担**。
 - 上锁依赖蓝牙链路，可能因信号遮挡、手机休眠、系统限制而失败；本方案不保证 100% 锁车成功，请以车辆实际状态为准，必要时手动确认。
 - 本仓库不提供官方 APK、反编译产物、签名密钥、车辆/VIN/MAC/位置等任何隐私数据。
-- 本项目采用 **GPL-3.0** 许可证（见 `LICENSE`）。
+
+## 参考与借鉴
+
+本项目在设计与实现过程中参考或对照了以下对象。除注明外，未复制、未包含、未分发其代码、资源或 APK。
+
+1. **MOD 包**（魔改 BYD 官方 App 的第三方 proximity 模块 `com.alamri.proximity`；**非本项目作品**，本仓库不包含、不分发其 APK 或代码）。参考范围：接近/离开判定形态（near/far 双阈值默认 -75/-88、3 帧中位滤波 `window[3]`、多帧 dwell：`NEAR_DWELL` 1.5 s / 3 帧、强 near（+3 dB）/ 1 s、`FAR_DWELL` 3 s / 3 帧、`COOLDOWN` 10 s、`COMMAND_TTL` 12 s、`STALE` 15 s、`ABSENCE_ARM` 60 s、`visitedNear` 才允许自动上锁、`DepartureStore` 持久化）、CDM 仅作提示与重试预算/失败退避暂停、扫描恢复策略（`ScanRecoveryPolicy`）；该包没有「相对基线下降」、没有解锁后静默期（quiet-after-unlock）、没有车速门禁、没有上电门禁。对照记录见 `docs/14` P3 与 `docs/15` §5.24。
+2. **BYD 官方 App 9.19.0（vc590）行为分析**：本项目自行逆向分析所得（RKE 滞回、9001/9002 指令、LOCK 回调中的电源挡位/车门等车况字段、官方 `requestConnect` 行为等）；本仓库不包含、不分发官方 APK 或反编译产物。
+3. **前身仓库 JellyPoi/byd-ble-proximity-guard**（GPL-3.0）：同一作者的早期实验与代码基础。
+4. （运行框架，非代码借鉴）LSPosed（Vector / Zygisk 等）作为模块运行框架；本项目只提供标准 Xposed 模块入口。
+
+## 许可证
+
+- 本项目采用 **GPL-3.0** 许可证（见 `LICENSE`；参考对象与范围另见 `NOTICE`）。
 
 ## 文档索引
 
