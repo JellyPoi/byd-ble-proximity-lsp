@@ -69,6 +69,14 @@ public final class ModDebug {
         }
     }
 
+    public static boolean handleCmd(String cmd, android.content.Intent intent) {
+        if ("dbg_send_probe".equals(cmd)) {
+            setProbe(intent == null || intent.getBooleanExtra("on", true));
+            return true;
+        }
+        return false;
+    }
+
     public static void setProbe(boolean on) {
         sProbe = on;
         log("send probe " + (on ? "ON" : "OFF"));

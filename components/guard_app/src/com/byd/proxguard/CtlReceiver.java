@@ -45,8 +45,9 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("state".equals(cmd)) g.debugSetState(intent.getIntExtra("state", 0));
             else if ("cdm".equals(cmd)) g.debugInjectCdm(!"disappeared".equals(intent.getStringExtra("ev")),
                     intent.getStringExtra("mac"));
-            else if ("motion".equals(cmd)) g.debugInjectMotion();
+            else if ("motion".equals(cmd)) g.debugInjectMotion(intent.getBooleanExtra("steps", false));
             else if ("appcmd".equals(cmd)) g.debugInjectAppCmd(intent.getIntExtra("id", 9001));
+            else if ("manlock".equals(cmd)) g.manualLock();
             else if ("left".equals(cmd)) g.debugInjectLeft();
             else if ("config".equals(cmd)) g.applyConfig(intent.getIntExtra("u", -75), intent.getIntExtra("l", -85),
                     intent.getBooleanExtra("preheat", false), intent.getBooleanExtra("fgs", false), intent.getBooleanExtra("pin", true));

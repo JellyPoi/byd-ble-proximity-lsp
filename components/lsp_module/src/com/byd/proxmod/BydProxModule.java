@@ -89,8 +89,6 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile boolean sHbStarted = false;
     private static volatile boolean sUnsupportedReported = false;
     // ---- v0.10 event-driven CONNECT support (docs/14 v0.7.5) ----
-    private static volatile long sLastAppConnectReqAt = 0;
-    private static final long APP_CONNECT_SERIAL_MS = 10000L; // don't add a competing direct connect while the official App just started its own
     private static final ThreadLocal<Boolean> sGRequestConnect = new ThreadLocal<Boolean>();
     // v0.20.0: G-origin command marker (ThreadLocal covers onSendBtKeyCmd(int) -> onSendBtKeyCmd(boolean,int) chain)
     private static final ThreadLocal<Integer> sGuardSendingId = new ThreadLocal<Integer>();
@@ -532,7 +530,6 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam p) {
                         try {
                             boolean g = Boolean.TRUE.equals(sGRequestConnect.get());
-                            if (!g) sLastAppConnectReqAt = android.os.SystemClock.elapsedRealtime();
                             boolean ok = false;
                             Object r = p.getResult();
                             if (r instanceof Boolean) ok = ((Boolean) r).booleanValue();
@@ -614,7 +611,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             // ---- v0.20.0 C: observe official App onSendBtKeyCmd + G-origin marking ----
             installSendCmdHook(cl);
             // ---- v0.21.0 D9: debug-only outbound frame probe (release uses no-op ModDebug stub) ----
-            ModDebug.install(cl);
+            if (ModDebug.ENABLED) ModDebug.install(cl);
 
             // ---- v0.8: register car-condition listener once at startup (change -> LOCK event) ----
             ensureCarCondListener(cl, "install");
@@ -725,7 +722,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             log("H3 sendCmd onSendBtKeyCmd(" + id + ") svc=" + (svc != null));
             if (svc == null) return;
             waitHighLevelIdle(svcCls, svc, id); // v0.20.0 C: wait <=1s if official high-level control is busy
-            ModDebug.noteGuardSend(id); // v0.21.0 D9: debug probe origin marker (release no-op)
+            if (ModDebug.ENABLED) ModDebug.noteGuardSend(id); // v0.21.0 D9 debug probe marker (release no-op)
             sGuardSendingId.set(Integer.valueOf(id));
             try {
                 svcCls.getMethod("onSendBtKeyCmd", int.class).invoke(svc, id);
@@ -1169,8 +1166,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
                         log("EV AUTH_OK (synthetic, already connected)");
                         return;
                     }
-                    // v0.21.0 D7 (user: 该发连接发连接，不让路): removed the 10 s official-App
-                    // requestConnect serialization skip (APP_CONNECT_SERIAL_MS); only isBtKeyServiceHasSuccess above.
+                    // v0.21.0 D7: official-App requestConnect serialization removed; only isBtKeyServiceHasSuccess above.
                 } catch (Throwable t) { logE("CONNECT precheck", t); }
                 String mac = intent.getStringExtra("mac");
                 if (mac != null && mac.length() >= 17) connectDirect(cl, mac, intent.getIntExtra("rssi", -70));
@@ -1194,7 +1190,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             if ("send".equals(cmd)) { sendBtKeyCmd(cl, intent.getIntExtra("id", 9001)); return; }
             if ("exp".equals(cmd)) { expSlowNext = true; log("EXP armed (slow): next auth success -> 20s RSSI -> 9001"); return; }
             if ("exp_fast".equals(cmd)) { expFastNext = true; log("EXP armed (fast): next auth success -> 9001 in ~0.3s"); return; }
-            if ("dbg_send_probe".equals(cmd)) { ModDebug.setProbe(intent.getBooleanExtra("on", true)); return; }
+            if (ModDebug.ENABLED && ModDebug.handleCmd(cmd, intent)) return;
             if ("lockstate".equals(cmd)) { queryCarCondition(cl, "query"); return; }
             if ("disconnect".equals(cmd)) { disconnectNow(cl); return; }
             log("CMD unknown: " + cmd);

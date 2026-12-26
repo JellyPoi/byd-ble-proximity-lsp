@@ -35,6 +35,29 @@ public final class CdmRules {
     /** placeholder RSSI passed to CONNECT (module -> newDirectConnect(mac, true, rssi)); not used for unlock. */
     public static final int CONNECT_RSSI = -86;
 
+    // ---- v0.21.0 review 03:45 (三.1): home white-launch mitigation ----
+    /** While paused (>=2 consecutive failures), a motion may trigger at most one probe, >= 3 min after last attempt. */
+    public static final long PAUSED_PROBE_MS = 180000L;
+    /** CDM failure backoff cap 10 min (30/60/120/240/300/600 s). Never cleared by motion or IDLE. */
+    public static final long BACKOFF_MAX_MS = 600000L;
+
+    /** CDM failure backoff by failure count: 30/60/120/240/300/600 s (cap 10 min). */
+    public static long backoffMs(int failCount) {
+        if (failCount <= 1) return 30000L;
+        if (failCount == 2) return 60000L;
+        if (failCount == 3) return 120000L;
+        if (failCount == 4) return 240000L;
+        if (failCount == 5) return 300000L;
+        return BACKOFF_MAX_MS;
+    }
+
+    /** A paused CDM flow allows one motion-triggered probe only >=3 min since last attempt and after backoff. */
+    public static boolean pausedProbeDue(boolean paused, long lastAttemptAt, long nextTryAt, long now) {
+        if (!paused || lastAttemptAt <= 0) return false;
+        if (now < nextTryAt) return false;
+        return now - lastAttemptAt >= PAUSED_PROBE_MS;
+    }
+
     public static final int ACT_NONE = 0, ACT_TRIGGER = 1, ACT_PENDING = 2;
 
     /** autoMac (from HELLO) must be usable and equal to the CDM event MAC (case-insensitive). */

@@ -652,14 +652,48 @@ public final class GuardLogicTest {
                 !LeftRules.weakLeftAllowed(3, -85, -127, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
         eq("quietUntil uses max(unlock, auth)+60s",
                 LeftRules.quietUntil(now0 - 100000, now0 - 30000), now0 - 30000 + 60000);
-        check("disconnect + motion -> left", LeftRules.disconnectLeft(true, now0 - 10000, now0));
-        check("disconnect no motion -> not left", !LeftRules.disconnectLeft(true, now0 - 200000, now0));
-        check("absence + motion + presence -> left",
-                LeftRules.absenceLeft(true, false, 61000, now0 - 10000, now0, true));
-        check("absence without presence -> not left",
-                !LeftRules.absenceLeft(true, false, 61000, now0 - 10000, now0, false));
-        check("absence connected -> not left",
-                !LeftRules.absenceLeft(true, true, 61000, now0 - 10000, now0, true));
+        // ---- review 03:45: disconnect grace, steps vs sig motion, absence >=5min/non-restart ----
+        check("disconnect relink ok -> not LEFT", !LeftRules.disconnectLeft(true, true, 30000, 15000, true, true, false, false));
+        check("disconnect within grace -> not LEFT", !LeftRules.disconnectLeft(true, false, 10000, 15000, true, true, true, false));
+        check("disconnect after grace weakBefore -> LEFT", LeftRules.disconnectLeft(true, false, 15000, 15000, false, false, true, false));
+        check("disconnect after grace steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, false, false));
+        check("disconnect after grace sig-motion only (driving) -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, false, false, false));
+        check("disconnect speedBlocks -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, true, true));
+        check("restart grace 30s: 20s not LEFT", !LeftRules.disconnectLeft(true, false, 20000, LeftRules.RESTART_GRACE_MS, true, true, false, false));
+        check("restart grace 30s: 30s steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 30000, LeftRules.RESTART_GRACE_MS, true, true, false, false));
+        check("absence 60s -> NOT LEFT", !LeftRules.absenceLeft(true, false, 61000, now0 - 10000, now0, true, false));
+        check("absence 300s + motion + presence -> LEFT", LeftRules.absenceLeft(true, false, 300000, now0 - 10000, now0, true, false));
+        check("absence 300s restart -> NOT LEFT", !LeftRules.absenceLeft(true, false, 300000, now0 - 10000, now0, true, true));
+        check("absence without presence -> not left", !LeftRules.absenceLeft(true, false, 300000, now0 - 10000, now0, false, false));
+        check("absence connected -> not left", !LeftRules.absenceLeft(true, true, 300000, now0 - 10000, now0, true, false));
+        // CDM failure backoff schedule & paused probe (home white-launch mitigation)
+        eq("CDM backoff f1", CdmRules.backoffMs(1), 30000);
+        eq("CDM backoff f2", CdmRules.backoffMs(2), 60000);
+        eq("CDM backoff f3", CdmRules.backoffMs(3), 120000);
+        eq("CDM backoff f4", CdmRules.backoffMs(4), 240000);
+        eq("CDM backoff f5", CdmRules.backoffMs(5), 300000);
+        eq("CDM backoff f6 cap 10min", CdmRules.backoffMs(6), 600000);
+        eq("CDM backoff cap", CdmRules.backoffMs(99), CdmRules.BACKOFF_MAX_MS);
+        check("paused probe not due <3min", !CdmRules.pausedProbeDue(true, now0 - 179000, now0 - 1000, now0));
+        check("paused probe due >=3min and backoff passed", CdmRules.pausedProbeDue(true, now0 - 180000, now0 - 1000, now0));
+        check("paused probe blocked by backoff", !CdmRules.pausedProbeDue(true, now0 - 200000, now0 + 5000, now0));
+        check("not paused probe false", !CdmRules.pausedProbeDue(false, now0 - 200000, 0, now0));
+        // bounded lock retry (a) & new LEFT cycle (b)
+        check("retry lock allowed", LeftRules.retryLeftLockAllowed(true, true, false, true, 1, now0 - 61000, now0));
+        check("retry lock cooldown <60s", !LeftRules.retryLeftLockAllowed(true, true, false, true, 1, now0 - 59000, now0));
+        check("retry lock used", !LeftRules.retryLeftLockAllowed(true, true, true, true, 1, now0 - 61000, now0));
+        check("retry lock lock!=1", !LeftRules.retryLeftLockAllowed(true, true, false, true, 2, now0 - 61000, now0));
+        check("retry lock no link", !LeftRules.retryLeftLockAllowed(true, true, false, false, 1, now0 - 61000, now0));
+        check("new LEFT cycle blocked <5min", !LeftRules.newLeftCycleAllowed(true, now0 - 299000, now0, false));
+        check("new LEFT cycle allowed >=5min", LeftRules.newLeftCycleAllowed(true, now0 - 300000, now0, false));
+        check("new LEFT cycle blocked while flow active", !LeftRules.newLeftCycleAllowed(true, now0 - 400000, now0, true));
+        check("new LEFT cycle first time", LeftRules.newLeftCycleAllowed(false, 0, now0, false));
+        // review 03:45 (二.6): UNKNOWN + in-car manual lock -> FK unchanged + approach reset -> no unlock
+        ApproachRules man = new ApproachRules();
+        man.reset();
+        eq("manual lock UNKNOWN + approach reset -> veto no trajectory",
+                UnlockRules.decide(FactRules.canApproach(FactRules.FK_UNKNOWN), man.isFarSeen(), true, 2, false, false, false),
+                UnlockRules.ACT_VETO_NO_TRAJECTORY);
 
         // ---- D4 UnlockRules ----
         eq("unlock ok", UnlockRules.decide(true, true, true, 2, false, false, false), UnlockRules.ACT_UNLOCK);
@@ -791,7 +825,7 @@ public final class GuardLogicTest {
         // 23:30: manual App lock (external 9002) doesn't alter fact; later real leave (link lost + motion) -> LEFT.
         check("replay 23:30 external lock doesn't change FK", !FactRules.lockEventChangesFact());
         check("replay 23:30 later leave link lost + motion -> LEFT",
-                LeftRules.disconnectLeft(true, t2322 + 300000, t2322 + 305000));
+                LeftRules.disconnectLeft(true, false, 20000, LeftRules.DISCONNECT_GRACE_MS, true, true, true, false));
         // D4 unknown bootstrap: no trajectory blocks; far + 2 strong confirms; power state not a gate.
         ApproachRules aUnk = new ApproachRules();
         check("replay UNKNOWN no trajectory veto",

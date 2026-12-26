@@ -31,6 +31,23 @@ public final class LeftRules {
     public static final long RELINK_ALERT_DELAY_MS = 15000L;
     /** Fallback alert cooldown. */
     public static final long ALERT_COOLDOWN_MS = 60000L;
+    /**
+     * v0.21.0 review 03:45 (二.3): IN_USE link loss gets a reconnect grace before any LEFT decision;
+     * relink success (AUTH_OK) cancels it and keeps IN_USE (no noteFar). 5-15 s window -> 15 s normal,
+     * 30 s after an engine restart (relink failure >= 30 s).
+     */
+    public static final long DISCONNECT_GRACE_MS = 15000L;
+    public static final long RESTART_GRACE_MS = 30000L;
+    /**
+     * (c) absence + motion is only a slow fallback: 5 min, non-restart only, no link/session.
+     * Reason: HyperOS suspends screen-off PI scanning, so 60 s without samples is normal and NOT leave evidence
+     * (20:03-style room motion must not turn 60 s silence into LEFT).
+     */
+    public static final long ABSENCE_MIN_MS = 300000L;
+    /** (a) bounded supplemental lock after a failed LEFT lock flow: one retry, >= 60 s cooldown. */
+    public static final long LOCK_RETRY_COOLDOWN_MS = 60000L;
+    /** (b) after a lock flow finished, a new LEFT cycle needs >= 5 min since last LEFT. */
+    public static final long NEW_LEFT_CYCLE_MS = 300000L;
 
     private LeftRules() { }
 
@@ -57,15 +74,48 @@ public final class LeftRules {
         return CdmRules.motionFresh(lastMotionAt, now);
     }
 
-    /** (a) link lost (non-G; G never sends automatic DISCONNECT since v0.21.0) + motion. */
-    public static boolean disconnectLeft(boolean linkLost, long lastMotionAt, long now) {
-        return linkLost && CdmRules.motionFresh(lastMotionAt, now);
+    /**
+     * (a) IN_USE link loss with reconnect grace (review 03:45):
+     *   - relink success (relinked=true) cancels LEFT (AUTH keeps IN_USE, no noteFar);
+     *   - before grace expiry no LEFT;
+     *   - after grace: speedBlocks vetoes; pre-loss weak trend alone is enough; otherwise
+     *     step-type motion is required (sig-motion from a driving car must NOT count as leaving;
+     *     "行驶中蓝牙断" -> no LEFT).
+     */
+    public static boolean disconnectLeft(boolean linkLost, boolean relinked, long lostForMs, long graceMs,
+                                         boolean motionFresh, boolean motionSteps, boolean weakBefore,
+                                         boolean speedBlocks) {
+        if (!linkLost || relinked) return false;
+        if (lostForMs < graceMs) return false;
+        if (speedBlocks) return false;
+        if (weakBefore) return true;
+        return motionFresh && motionSteps;
     }
 
-    /** (c) long absence + motion, only with presence memory (FK IN_USE). */
+    /**
+     * (c) long absence + motion, only with presence memory (FK IN_USE), non-restart only and >= 5 min.
+     * Restart link loss is G-side (process restart) and must not be judged by (c) at all.
+     */
     public static boolean absenceLeft(boolean inUse, boolean connected, long gapMs,
-                                      long lastMotionAt, long now, boolean hadPresence) {
-        return inUse && !connected && hadPresence && gapMs >= Thresholds.PI_NO_SAMPLE_GAP
+                                      long lastMotionAt, long now, boolean hadPresence, boolean restart) {
+        if (restart) return false;
+        return inUse && !connected && hadPresence && gapMs >= ABSENCE_MIN_MS
                 && CdmRules.motionFresh(lastMotionAt, now);
+    }
+
+    /** (a) bounded supplemental lock: after a failed LEFT lock flow, when link recovers and LOCKSTATE=1. */
+    public static boolean retryLeftLockAllowed(boolean leftObserved, boolean pending, boolean used,
+                                               boolean linkLive, int lock, long lastLeftAt, long now) {
+        if (!leftObserved || !pending || used || !linkLive || lock != 1) return false;
+        if (lastLeftAt <= 0) return false;
+        return now - lastLeftAt >= LOCK_RETRY_COOLDOWN_MS;
+    }
+
+    /** (b) a second LEFT cycle while FK is still LEFT_OBSERVED is allowed only after >= 5 min, no flow active. */
+    public static boolean newLeftCycleAllowed(boolean alreadyLeft, long lastLeftAt, long now, boolean flowActive) {
+        if (!alreadyLeft) return true;
+        if (flowActive) return false;
+        if (lastLeftAt <= 0) return true;
+        return now - lastLeftAt >= NEW_LEFT_CYCLE_MS;
     }
 }

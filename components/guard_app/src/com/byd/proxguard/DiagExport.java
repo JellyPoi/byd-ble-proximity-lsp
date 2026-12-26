@@ -73,7 +73,15 @@ public final class DiagExport {
                         return a.getName().compareTo(b.getName());
                     }
                 });
-                for (File f : usage) copySanitized(zos, f, "usage/" + f.getName());
+                // review 03:45 (三.6): export only the most recent 3 days of usage (4.5 MB/day -> 7 days too large
+                // to share); the device itself still keeps the full 7 days.
+                String[] unames = new String[usage.size()];
+                for (int i = 0; i < usage.size(); i++) unames[i] = usage.get(i).getName();
+                java.util.List<String> older = UsageFormat.toDelete(unames, System.currentTimeMillis(), 3);
+                for (File f : usage) {
+                    if (older.contains(f.getName())) continue;
+                    copySanitized(zos, f, "usage/" + f.getName());
+                }
             }
             // Best-effort module logs (require root; the LSPosed module logs via XposedBridge/VectorLegacyBridge)
             String mod = runSu("logcat -d -t 4000 | grep -E 'BydProxMod|ProxGuard' | tail -n 1200");
@@ -109,6 +117,7 @@ public final class DiagExport {
         sb.append("no_root_fallback=").append(sp.getBoolean("no_root_fallback", false)).append('\n');
         sb.append("log_level=").append(sp.getInt("log_level", LogRules.DEFAULT_LEVEL))
                 .append(" (").append(LogRules.levelName(sp.getInt("log_level", LogRules.DEFAULT_LEVEL))).append(")\n");
+        sb.append("usage_included_days=3 (full 7 days kept on device)\n");
         sb.append("anchor_preheat=").append(sp.getBoolean("anchor_preheat", false)).append('\n');
         sb.append("fgs_window_on_pull=").append(sp.getBoolean("fgs_window_on_pull", false)).append('\n');
         sb.append("pi_near_fallback=").append(sp.getBoolean("pi_near_fallback", true)).append('\n');
