@@ -987,11 +987,14 @@ public final class GuardLogicTest {
         long weakSince0550 = ack0550 + 13500L;
         long tBeforeQuiet = ack0550 + 19800L; // 05:50:48.27 (quiet ends 05:50:48.47)
         long tJudge0550 = ack0550 + 20500L;   // 05:50:48.97 (weakStreak>=3, dwell 7 s)
+        // v0.21.2: drop reference = max(baseline -73, IN_USE peak med -54); quiet still gates the judge time
+        int ref0550 = LeftRules.dropRef(-73, -54);
+        eq("replay 05:50 dropRef peak -54", ref0550, -54);
         check("replay 05:50 before quiet (48.27) -> not yet LEFT",
-                !LeftRules.weakLeftAllowed(3, -86, -73, weakSince0550, tBeforeQuiet,
+                !LeftRules.weakLeftAllowed(3, -86, ref0550, weakSince0550, tBeforeQuiet,
                         LeftRules.stepsMotionAfterAck(steps0550, ack0550, tBeforeQuiet), quiet0550, tb));
         check("replay 05:50 at 05:50:49 -> LEFT while link alive (34 s left)",
-                LeftRules.weakLeftAllowed(3, -86, -73, weakSince0550, tJudge0550,
+                LeftRules.weakLeftAllowed(3, -86, ref0550, weakSince0550, tJudge0550,
                         LeftRules.stepsMotionAfterAck(steps0550, ack0550, tJudge0550), quiet0550, tb));
         check("replay 05:50 at 05:50:49 link still alive (lost +54.9s > +20.5s)", 54900L > 20500L);
         // 05:33 drive: unlock ack 05:33:06.56, weak from +13.5 s, steps +12.5 s after ack, link lost +40.2 s.
@@ -1002,11 +1005,14 @@ public final class GuardLogicTest {
         long weakSince0533 = ack0533 + 13500L;
         long tBeforeQuiet0533 = ack0533 + 19800L;
         long tJudge0533 = ack0533 + 20600L; // 05:33:27.1
+        // v0.21.2: drop reference = max(baseline -73, IN_USE peak med -60); quiet still gates the judge time
+        int ref0533 = LeftRules.dropRef(-73, -60);
+        eq("replay 05:33 dropRef peak -60", ref0533, -60);
         check("replay 05:33 before quiet -> not yet LEFT",
-                !LeftRules.weakLeftAllowed(3, -85, -73, weakSince0533, tBeforeQuiet0533,
+                !LeftRules.weakLeftAllowed(3, -85, ref0533, weakSince0533, tBeforeQuiet0533,
                         LeftRules.stepsMotionAfterAck(steps0533, ack0533, tBeforeQuiet0533), quiet0533, tb));
         check("replay 05:33 at 05:33:27 -> LEFT while link alive (20 s left)",
-                LeftRules.weakLeftAllowed(3, -85, -73, weakSince0533, tJudge0533,
+                LeftRules.weakLeftAllowed(3, -85, ref0533, weakSince0533, tJudge0533,
                         LeftRules.stepsMotionAfterAck(steps0533, ack0533, tJudge0533), quiet0533, tb));
         // in-car after unlock: approach steps are still fresh but BEFORE the ack; pocket occlusion weak at -85
         // with drop 13 dB must NOT count as leave (no steps after unlock).
@@ -1111,6 +1117,71 @@ public final class GuardLogicTest {
                         appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale)
                         && !CdmRules.staleMotionTriggerDue(true, true, true, true, true, false, true, false, true, true,
                         appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale));
+
+        // ---- v0.21.2 (07:03-07:07 drive, blocking #2): drop reference = max(baseline, IN_USE peak linkMed) ----
+        // Live anchors during the drive: U=-70 L=-77 -> dropDb 9, LOCK_FIRE -77.
+        Thresholds tvc = Thresholds.of(-70, -77);
+        eq("07:06 drive dropDb U-70 L-77", LeftRules.dropDb(tvc), 9);
+        // 07:06 scene (mi13_guard_0706.log): AUTH 07:03:39.698, first LINK sample -87 (CDM woke early mid-approach),
+        // UNLOCK ack 07:03:49.577 -> IN_USE, in-car med peaked -55 (07:03:50.958); weak samples 07:06:17.359 (-78)
+        // .. 07:06:22.516 (-85 med), steps 07:06:14.651, link lost 07:06:45.302.
+        // Old rule: drop from baseline -87 >= 9 needs med <= -96, lowest med -92 -> never LEFT while link alive.
+        // New rule: dropRef = max(-87, -55) = -55 -> drop 30 >= 9 -> LEFT at 07:06:22.516 (dwell 5.16 s),
+        // 22.8 s before the link died -> 9002 can still be sent on the live link.
+        long ack0706 = 100000L;               // relative anchor (UNLOCK ack ok)
+        long quiet0706 = LeftRules.quietUntil(ack0706, ack0706);
+        long steps0706 = ack0706 + 145074L;   // 07:06:14.651 steps+10
+        long w1 = ack0706 + 147782L;          // 07:06:17.359 rssi -78 med -74 (weak 1 -> weakSince)
+        long w3 = ack0706 + 149852L;          // 07:06:19.429 rssi -77 med -78 (weak 3, dwell 2.07 s)
+        long w4 = ack0706 + 150878L;          // 07:06:20.455 rssi -85 med -79 (weak 4, dwell 3.10 s)
+        long w5 = ack0706 + 151915L;          // 07:06:21.492 rssi -88 med -85 (weak 5, dwell 4.13 s)
+        long w6 = ack0706 + 152939L;          // 07:06:22.516 rssi -85 med -85 (weak 6, dwell 5.16 s) -> LEFT
+        long lost0706 = ack0706 + 175725L;    // 07:06:45.302 link lost
+        eq("07:06 judge-to-link-loss margin 22 s", (lost0706 - w6) / 1000L, 22L);
+        int peak0706 = -127;
+        peak0706 = LeftRules.nextPeakMed(peak0706, -62); // 07:03:49.927 first IN_USE sample med -62
+        peak0706 = LeftRules.nextPeakMed(peak0706, -55); // 07:03:50.958 med -55
+        peak0706 = LeftRules.nextPeakMed(peak0706, -60);
+        peak0706 = LeftRules.nextPeakMed(peak0706, -92);
+        eq("07:06 IN_USE peak med stays -55 through weak phase", peak0706, -55);
+        eq("07:06 nextPeakMed ignores -127", LeftRules.nextPeakMed(-55, -127), -55);
+        eq("07:06 nextPeakMed keeps old peak", LeftRules.nextPeakMed(-55, -70), -55);
+        int ref0706 = LeftRules.dropRef(-87, peak0706);
+        eq("07:06 dropRef = max(-87, -55) = -55", ref0706, -55);
+        eq("07:06 dropRef keeps stronger baseline", LeftRules.dropRef(-60, -70), -60);
+        eq("07:06 dropRef baseline only when no peak", LeftRules.dropRef(-85, -127), -85);
+        eq("07:06 live med -92 still not enough for old baseline -87 (drop 5 < 9)", -87 - (-92), 5);
+        check("07:06 old baseline-only ref never fires (even at lowest med -92)",
+                !LeftRules.weakLeftAllowed(3, -92, -87, w1, w6 + 20000L,
+                        LeftRules.stepsMotionAfterAck(steps0706, ack0706, w6 + 20000L), quiet0706, tvc));
+        check("07:06 before dwell end (19.429, med -78, 2.1 s) -> not yet",
+                !LeftRules.weakLeftAllowed(3, -78, ref0706, w1, w3,
+                        LeftRules.stepsMotionAfterAck(steps0706, ack0706, w3), quiet0706, tvc));
+        check("07:06 at 20.455 (med -79, 3.1 s) -> not yet",
+                !LeftRules.weakLeftAllowed(4, -79, ref0706, w1, w4,
+                        LeftRules.stepsMotionAfterAck(steps0706, ack0706, w4), quiet0706, tvc));
+        check("07:06 at 21.492 (med -85, 4.1 s) -> not yet",
+                !LeftRules.weakLeftAllowed(5, -85, ref0706, w1, w5,
+                        LeftRules.stepsMotionAfterAck(steps0706, ack0706, w5), quiet0706, tvc));
+        check("07:06 at 22.516 (med -85, dwell 5.2 s, drop 30 >= 9, quiet passed, steps 7.9 s after ack) -> LEFT",
+                LeftRules.weakLeftAllowed(6, -85, ref0706, w1, w6,
+                        LeftRules.stepsMotionAfterAck(steps0706, ack0706, w6), quiet0706, tvc));
+        check("07:06 dwell 5157 ms / steps age 7865 ms / quiet passed",
+                w6 - w1 == 5157L && w6 - steps0706 == 7865L && w6 > quiet0706 && (w6 - ack0706) == 152939L);
+        check("07:06 LEFT fires while link still alive (>= 22 s margin)", lost0706 - w6 >= 22000L);
+        // ④ 23:22 in-car: AUTH re-established at -85, all med <= -85 -> peak stays -85, drop 2 dB < 10 -> NOT LEFT
+        int ref2322 = LeftRules.dropRef(-85, LeftRules.nextPeakMed(-127, -85));
+        eq("23:22 dropRef stays -85 (peak = baseline)", ref2322, -85);
+        check("23:22 in-car weak+motion still not LEFT with peak rule (drop 2 < 10)",
+                !LeftRules.weakLeftAllowed(55, -87, ref2322, 1000L, 120000L, true, 60000L, tb));
+        // ⑤ 21:58 in-car: -62..-70 (med -68), peak -62 -> drop 6 < 10; weak never starts (med > LOCK_FIRE)
+        int ref2158 = LeftRules.dropRef(-62, -62);
+        eq("21:58 dropRef stays -62 (peak = baseline)", ref2158, -62);
+        check("21:58 in-car not LEFT with peak rule (drop 6 < 10, weak streak 0)",
+                !LeftRules.weakLeftAllowed(0, -68, ref2158, 0L, 178000L, false, 20000L, ta)
+                        && (-62 - (-68)) < LeftRules.dropDb(ta));
+        check("21:58 live anchors: med -68 above LOCK_FIRE -77 (not weak)",
+                !LeftRules.weakLeftAllowed(1, -68, ref2158, 1000L, 40000L, true, 20000L, tvc));
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

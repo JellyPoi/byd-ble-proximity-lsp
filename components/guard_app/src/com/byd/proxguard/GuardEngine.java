@@ -220,6 +220,7 @@ public final class GuardEngine {
 
     // v0.21.0 D1-D10: fact/left/car/log state
     private int mLinkBaseline = -127;        // first LINK RSSI of the current auth session (same-link baseline)
+    private int mInUsePeakMed = -127;        // v0.21.2: highest linkMed seen while IN_USE this session (drop reference)
     private long mWeakSinceAt = 0;
     private long mLastLeftAt = 0;
     private long mLeftAlertAt = 0;
@@ -475,6 +476,7 @@ public final class GuardEngine {
             mApproach.reset();
             mCar.clear();
             mLinkBaseline = -127;
+            mInUsePeakMed = -127;
             mWeakSinceAt = 0;
             mLockPendingAfterLeft = false;
             clearIdleResidue();
@@ -873,6 +875,7 @@ public final class GuardEngine {
         }
         GuardLog.i("LEFT evidence (" + why + "): fk=" + FactRules.name(mFk)
                 + " linkMed=" + linkMed() + " weak=" + mWeakStreak + " baseline=" + mLinkBaseline
+                + " peak=" + mInUsePeakMed + " dropRef=" + LeftRules.dropRef(mLinkBaseline, mInUsePeakMed)
                 + " motionAge=" + (mLastMotionAt > 0 ? ((now - mLastMotionAt) / 1000) + "s" : "-")
                 + " linkLost=" + mLinkLost + " auth=" + mAuthOk);
         mH.removeCallbacks(mLeftGraceCheck);
@@ -932,10 +935,12 @@ public final class GuardEngine {
         long quietUntil = LeftRules.quietUntil(mLastUnlockAckAt, mAuthOkAt);
         long ackRef = mLastUnlockAckAt > 0 ? mLastUnlockAckAt : mAuthOkAt;
         boolean stepsAfterAck = LeftRules.stepsMotionAfterAck(mLastStepsMotionAt, ackRef, now);
-        if (LeftRules.weakLeftAllowed(mWeakStreak, linkMed(), mLinkBaseline, mWeakSinceAt,
+        int dropRef = LeftRules.dropRef(mLinkBaseline, mInUsePeakMed); // v0.21.2: max(session baseline, IN_USE peak med)
+        if (LeftRules.weakLeftAllowed(mWeakStreak, linkMed(), dropRef, mWeakSinceAt,
                 now, stepsAfterAck, quietUntil, mTh)) {
-            onLeftEvidence(now, "weak+drop(" + (mLinkBaseline - linkMed()) + "dB>=" + LeftRules.dropDb(mTh)
-                    + ")+steps-after-ack (baseline=" + mLinkBaseline + " med=" + linkMed()
+            onLeftEvidence(now, "weak+drop(" + (dropRef - linkMed()) + "dB>=" + LeftRules.dropDb(mTh)
+                    + ")+steps-after-ack (dropRef=" + dropRef + " baseline=" + mLinkBaseline
+                    + " peak=" + mInUsePeakMed + " med=" + linkMed()
                     + " stepsAge=" + ((now - mLastStepsMotionAt) / 1000) + "s dwell="
                     + ((now - mWeakSinceAt) / 1000) + "s quietUntilPassed)");
         }
@@ -1877,6 +1882,8 @@ public final class GuardEngine {
         int med = linkMed();
         GuardLog.v("RSSI " + rssi + " med=" + med + " avg=" + avg + " st=" + state + " n=" + n);
         if (mLinkBaseline <= -127) mLinkBaseline = rssi; // same-link baseline = first sample of this auth session
+        // v0.21.2 (07:03 drive): strongest linkMed while IN_USE this session; dropRef = max(baseline, peak)
+        if (mFk == FactRules.FK_IN_USE) mInUsePeakMed = LeftRules.nextPeakMed(mInUsePeakMed, med);
         mApproach.onLinkSample(rssi, mTh);
         if (rssi >= mTh.nearFast) mFastStreak++;
         else if (rssi < mTh.nearFast - Thresholds.HYST_DB) mFastStreak = 0;
@@ -2250,6 +2257,7 @@ public final class GuardEngine {
         mHoldDeadlineAt = now + ConnectRules.LAUNCHED_HOLD_MS;
         mHoldExtendCount = 0;
         mLinkBaseline = -127; // v0.21.0 D3: same-link baseline resets on every auth
+        mInUsePeakMed = -127; // v0.21.2: IN_USE peak resets with every auth session
         mWeakSinceAt = 0;
         GuardLog.i("AUTH_OK -> RSSI_START (baseline reset; fk=" + FactRules.name(mFk) + ")");
         sendCmd("RSSI_START");
@@ -3560,6 +3568,7 @@ public final class GuardEngine {
                 .append('@').append(mLastLinkAt > 0 ? (now - mLastLinkAt) / 1000 : -1).append('s');
         sb.append(" med=").append(linkMed()).append(" n=").append(mLinkWin.size())
                 .append(" fast=").append(mFastStreak).append(" norm=").append(mNormalStreak).append(" weak=").append(mWeakStreak)
+                .append(" base=").append(mLinkBaseline).append(" peak=").append(mInUsePeakMed)
                 .append(" lost=").append(mLinkLost ? 1 : 0);
         sb.append(" lock=").append(mLastKnownLock)
                 .append('@').append(mLastLockAt > 0 ? (now - mLastLockAt) / 1000 : -1).append('s')

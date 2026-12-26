@@ -6,9 +6,13 @@ package com.byd.proxguard;
  * Evidence accepted (direct observation only):
  *   (a) non-G link disconnect + motion fresh (<= 120 s)          -> disconnectLeft
  *   (b) weak link (3 frames <= LOCK_FIRE & med <= LOCK_FIRE) + drop from the SAME link
- *       baseline >= dropDb(U,L) + dwell >= 5 s + quiet 20 s (from max(unlock ack, last auth))
+ *       dropRef >= dropDb(U,L) + dwell >= 5 s + quiet 20 s (from max(unlock ack, last auth))
  *       + STEP-type motion that happened AFTER the unlock ack and is fresh (<= 120 s)
  *                                                                  -> weakLeftAllowed
+ *       v0.21.2 (07:03 drive): dropRef = max(session baseline, IN_USE peak linkMed), NOT the first
+ *       sample alone. CDM can wake early so AUTH lands mid-approach at a weak RSSI (07:03: AUTH at
+ *       -87, in-car median peaked -55); with dropDb 9 the old rule needed med <= -96 but the link
+ *       died at -92 -> leave was never judged while the link was alive (relink 302 -> unlocked).
  *       Why: the lock command can only be sent while the link is alive (05:50: weak from 05:50:42,
  *       link lost 05:51:23; a 60 s quiet window expired only at 05:51:28 -> too late, lock pending ->
  *       far GATT relink 302). 20 s quiet + 5 s dwell + steps-after-ack judges at ~05:50:49 while the
@@ -61,10 +65,29 @@ public final class LeftRules {
 
     private LeftRules() { }
 
-    /** Minimum drop from the same-link baseline (derived from the U/L span). */
+    /** Minimum drop from the same-link drop reference (derived from the U/L span). */
     public static int dropDb(Thresholds th) {
         int span = Math.abs(th.unlockFire - th.lockFire);
         return Math.max(8, span + 2);
+    }
+
+    /**
+     * v0.21.2 (07:03 drive): running peak of linkMed while IN_USE in the current auth session.
+     * Callers feed only samples that arrived while FK == IN_USE; -127 (no sample) is ignored.
+     */
+    public static int nextPeakMed(int peakMed, int med) {
+        if (med <= -127) return peakMed;
+        return Math.max(peakMed, med);
+    }
+
+    /**
+     * v0.21.2: drop reference for weak-based leave = max(session baseline (first LINK sample after
+     * AUTH), IN_USE peak linkMed). Why: CDM can wake early so AUTH lands mid-approach at a weak RSSI
+     * (07:03: baseline -87, in-car median peaked -55); dropping dropDb from -87 requires med <= -96,
+     * which never happens (link died at -92) -> leave was never judged while the link was alive.
+     */
+    public static int dropRef(int baseline, int peakMed) {
+        return Math.max(baseline, peakMed);
     }
 
     public static long quietUntil(long lastUnlockAckAt, long lastAuthAt) {
@@ -86,12 +109,12 @@ public final class LeftRules {
      * (b) weak + same-link drop + dwell + quiet + steps-after-ack (R-1: sig-motion no longer counts;
      * generic motionFresh is not enough for the weak path because approach steps stay fresh 120 s).
      */
-    public static boolean weakLeftAllowed(int weakStreak, int linkMed, int baseline,
+    public static boolean weakLeftAllowed(int weakStreak, int linkMed, int dropRef,
                                           long weakSinceAt, long now, boolean stepsMotionAfterAck,
                                           long quietUntil, Thresholds th) {
         if (weakStreak < 3 || linkMed > th.lockFire) return false;
-        if (baseline <= -127 || linkMed <= -127) return false;
-        if (baseline - linkMed < dropDb(th)) return false;
+        if (dropRef <= -127 || linkMed <= -127) return false;
+        if (dropRef - linkMed < dropDb(th)) return false;
         if (weakSinceAt <= 0 || now - weakSinceAt < WEAK_MIN_DWELL_MS) return false;
         if (now < quietUntil) return false;
         return stepsMotionAfterAck;
