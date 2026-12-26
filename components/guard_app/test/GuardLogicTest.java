@@ -1173,7 +1173,7 @@ public final class GuardLogicTest {
         // (evaluated only while FK == IN_USE) is not applied at all.
         int fk2322b = FactRules.restore(FactRules.FK_LEFT_OBSERVED, true);
         check("23:22 re-read: FK not IN_USE -> weak leave rule not applicable", fk2322b != FactRules.FK_IN_USE);
-        // speed gate for LEFT lock flow (v0.21.3 B; MOD parity: speed > 2 km/h does not lock; unknown passes)
+        // speed gate for LEFT lock flow (v0.21.3 B; our own rule, NOT from the MOD package: speed > 2 km/h does not lock; unknown passes)
         check("speed gate: LEFT flow + unknown speed -> allowed (send 9002)",
                 LeftRules.leftLockSpeedAllowed(true, new CarCondition().speedVeto(now0, Thresholds.LOCK_FRESH_MS)));
         check("speed gate: LEFT flow + fresh speed 10 km/h -> skip 9002",

@@ -8,7 +8,8 @@ package com.byd.proxguard;
  * powerGear=1 -> power off (下电). readyLight/carStatus meanings are not fully confirmed;
  * they are logged raw and NEVER gate unlock (user 02:47: car may stay powered+locked).
  *
- * Gate uses ONLY speedKmh when available (MOD default: speed <= 2 km/h; unknown passes).
+ * Gate uses ONLY speedKmh when available (our rule: speed <= 2 km/h passes, > 2 km/h blocks; unknown
+ * passes; the MOD package com.alamri.proximity has no speed gate).
  * Current module does not expose speed -> engine leaves speedKmh = -1 (unknown) and logs it.
  */
 public final class CarCondition {

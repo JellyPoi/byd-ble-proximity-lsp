@@ -13,11 +13,13 @@ package com.byd.proxguard;
  *       far GATT relink 302). 20 s quiet + 5 s dwell + steps-after-ack judges at ~05:50:49 while the
  *       link still has ~34 s left.
  *       v0.21.3 (B, DEBT-1 closed): the relative "drop from baseline" line (dropDb / mLinkBaseline /
- *       mInUsePeakMed / dropRef) was REMOVED. MOD (BleHitDetector/LeaveTrend) has no baseline/drop
- *       either: absolute exit line (exit = enter - 10) + short trend + quiet 30 s + speed/power gate.
- *       Our relative line had been added for a single 23:22 scene that a later log re-read showed was
- *       NOT in-car (user outside the car, phone in hand, never unlocked -> FK never IN_USE); it then
- *       caused the 07:03 failure (baseline pinned at AUTH first sample -87, 9 dB drop unreachable).
+ *       mInUsePeakMed / dropRef) was REMOVED. It had been added for a single 23:22 scene that a later
+ *       log re-read showed was NOT in-car (user outside the car, phone in hand, never unlocked ->
+ *       FK never IN_USE); it did not decide 05:50/05:33 (quiet did) and caused the 07:03 failure
+ *       (baseline pinned at AUTH first sample -87, 9 dB drop unreachable). The MOD package
+ *       (com.alamri.proximity) has no baseline / relative drop: it uses near/far anchor thresholds
+ *       (default -75/-88), a 3-frame median filter, multi-frame dwell (NEAR_DWELL 1.5 s /
+ *       FAR_DWELL 3 s), COOLDOWN 10 s / TTL and visitedNear / DepartureStore.
  *       P1 accepted by user 06:22: in-car pocket occlusion can now judge LEFT (inner handle opens).
  *   (c) absence (>= PI_NO_SAMPLE_GAP without PI samples, no link) + motion fresh,
  *       only with presence memory (FK IN_USE persisted)          -> absenceLeft
@@ -29,8 +31,11 @@ package com.byd.proxguard;
  *   - 21:58/22:03: LINK -62..-70 for 3 min inside the car (above LOCK_FIRE -78 -> no weak streak);
  *     real walk-away later drops to <= LOCK_FIRE and stays there;
  *   - 05:33 / 05:50 / 07:06 drives: weak range -78..-92 for 20+ s while the link is still alive;
- *   - MOD reference: exit = enter - 10, short trend (3 of last 10 frames non-rising, span >= 2 s),
- *     quiet 30 s after unlock, speed > 2 km/h / power gear gate, gap 30 s.
+ *   - MOD package (com.alamri.proximity / ProximityPolicy etc.) comparison: near/far anchor
+ *     thresholds (default -75/-88), 3-frame median filter window[3], multi-frame dwell
+ *     (NEAR_DWELL 1.5 s / FAR_DWELL 3 s), COOLDOWN 10 s, COMMAND_TTL 12 s, STALE 15 s,
+ *     ABSENCE_ARM 60 s, visitedNear -> autoLock, DepartureStore persistence; no baseline /
+ *     relative drop, no quiet-after-unlock, no speed gate, no power-gear gate.
  */
 public final class LeftRules {
     /**
@@ -99,10 +104,10 @@ public final class LeftRules {
     }
 
     /**
-     * v0.21.3 (B): speed gate for the LEFT-initiated lock flow (MOD parity: speed > 2 km/h does not
-     * lock). Only blocks the G-side 9002 send of the LEFT flow; the manual lock button is never
-     * blocked; unknown speed (speedVeto=false) always passes. When blocked: FK stays LEFT_OBSERVED,
-     * the pending alert is retained, no 9002 is sent.
+     * v0.21.3 (B): our own speed gate for the LEFT-initiated lock flow (NOT from the MOD package,
+     * which has no speed gate: speed > 2 km/h does not lock). Only blocks the G-side 9002 send of
+     * the LEFT flow; the manual lock button is never blocked; unknown speed (speedVeto=false)
+     * always passes. When blocked: FK stays LEFT_OBSERVED, the pending alert is retained, no 9002.
      */
     public static boolean leftLockSpeedAllowed(boolean leftFlow, boolean speedVeto) {
         return !(leftFlow && speedVeto);

@@ -931,7 +931,7 @@ public final class GuardEngine {
         long ackRef = mLastUnlockAckAt > 0 ? mLastUnlockAckAt : mAuthOkAt;
         boolean stepsAfterAck = LeftRules.stepsMotionAfterAck(mLastStepsMotionAt, ackRef, now);
         // v0.21.3 (B, DEBT-1 closed): absolute line only (3 frames <= LOCK_FIRE & med <= LOCK_FIRE) + dwell
-        // + quiet + steps-after-ack; the relative baseline/drop line was removed (MOD has no baseline/drop).
+        // + quiet + steps-after-ack; the relative baseline/drop line was removed (DEBT-1 closed).
         if (LeftRules.weakLeftAllowed(mWeakStreak, linkMed(), mWeakSinceAt,
                 now, stepsAfterAck, quietUntil, mTh)) {
             onLeftEvidence(now, "weak+steps-after-ack (med=" + linkMed() + " weak=" + mWeakStreak
@@ -2389,7 +2389,8 @@ public final class GuardEngine {
 
     private void sendLockCmd(long now) {
         if (!LeftRules.leftLockSpeedAllowed(mLockFlowFromLeft, mCar.speedVeto(now, Thresholds.LOCK_FRESH_MS))) {
-            // v0.21.3 (B, MOD parity): speed > 2 km/h (fresh snapshot) -> skip the LEFT-flow 9002 only.
+            // v0.21.3 (B): our own speed gate (NOT the MOD package, which has no speed gate):
+            // speed > 2 km/h (fresh snapshot) -> skip the LEFT-flow 9002 only.
             // FK stays LEFT_OBSERVED, mLockPendingAfterLeft stays true (pending/alert path kept); unknown speed passes.
             mLockQueryPurpose = 0;
             mLockCmdPending = false;
