@@ -336,7 +336,13 @@ public final class GuardEngine {
                     // background context (Android 15 may reject; UI enable path always succeeds).
                     GuardKeepService.start(mCtx);
                 }
-                GuardLog.i("engine init enabled=" + mEnabled + " fk=" + FactRules.name(mFk)
+                String initVer = "?";
+                try {
+                    initVer = mCtx.getPackageManager().getPackageInfo(mCtx.getPackageName(), 0).versionName;
+                } catch (Throwable t) {
+                    // v0.21.1: log-only app version for matching logs to builds; never affects state
+                }
+                GuardLog.i("engine init v=" + initVer + " enabled=" + mEnabled + " fk=" + FactRules.name(mFk)
                         + " armed=" + armedNow() + " state=" + ST_NAMES[mState] + " lastLock=" + mLastKnownLock);
                 if (mRootDetectState == RootRules.UNKNOWN) detectRootAuto("init");
                 if (mEnabled) {
