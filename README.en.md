@@ -2,7 +2,7 @@
 
 # BYD BLE Key "Auto Unlock / Auto Lock" — LSPosed Module + Companion App (Unofficial Research)
 
-> **Version v0.20.0** · Unofficial project, not affiliated with BYD. For research and personal use only on your own vehicle and devices.
+> **Version v0.21.0** · Unofficial project, not affiliated with BYD. For research and personal use only on your own vehicle and devices.
 
 ## Read Before Installing
 
@@ -30,6 +30,8 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - **HyperOS (Xiaomi) adaptation**: because HyperOS suspends third-party BLE scans while the screen is off, discovery uses CompanionDeviceManager presence events gated by recent motion (within 120 s). If the system blocks starting the official app's service via `bindService`, it falls back to starting the service as root, and the module injects into the restarted process.
 - **Tunable thresholds**: unlock/lock RSSI anchors are adjustable in the companion app's settings to fit your car and occlusion conditions.
 - **Manual control & usage log**: Connect / Unlock / Lock / Disconnect / Query lock state buttons in the app (requires the module injected and session alive); local usage log for observation and troubleshooting.
+- **v0.21.0 fact state & false-trigger guards**: a persisted fact state (UNKNOWN / IN_USE / LEFT_OBSERVED) replaces timeout-based arming — the link is kept after unlock, and the 3-minute timeout / silence / no-sample events no longer end observation; approach unlock needs a far→near trajectory (a single strong sample never triggers); after a successful leave-lock the app only stops monitoring and unbinds (it no longer sends DISCONNECT to the official app); automatic/driving relock is not treated as leaving; if the car is still powered after locking, a notification asks you to power off manually (**no automatic power-off**).
+- **Logging & diagnostics**: three log levels (detail / daily / compact, full usage kept 7 days); segmented `guard.log` rotation (no full delete); one-tap redacted diagnostic zip (logs, best-effort module logcat/LSPosed log, config and version).
 
 ## How It Works
 
@@ -54,12 +56,15 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - Verified only on this vehicle and the two devices above; other vehicles, head units, app versions, ROMs, or frameworks are untested.
 - BLE signal is strongly affected by pockets, cases, and metal occlusion. Locking over BLE is best-effort; if you receive a "lock unconfirmed" alert, verify the car manually.
 - On the Xiaomi 13, a completely stationary phone will not trigger CDM discovery while the screen is off (by design, to avoid false triggers at home); walking toward the car produces steps/motion and triggers it immediately.
+- On first enable or after upgrading from an older version, the fact state is UNKNOWN: one far→near trajectory (approach with screen on, or unlock manually once) is required to establish eligibility; a first screen-off CDM approach will not auto-unlock by design.
+- Car-condition semantics confirmed so far: power gear only (`powerGear=3` powered / `1` power off), used for the after-lock "still powered" reminder; **power-off is never required for unlock**. Speed is not exposed yet and is treated as unknown (the >2 km/h veto hook is reserved).
+- A lock sent by the official app itself (9002 response) is recorded only and does not change the companion fact state; if the official app connects/unlocks manually, the companion enters IN_USE directly without sending 9001 again.
 
 ## Installation & Usage
 
 > Prerequisites: rooted device, working LSPosed (Zygisk / Vector or similar), **ProxGuard's root request allowed in your root manager** (needed for cold start on HyperOS; may need re-granting after reinstall/update), official BYD app 9.19.0 installed and logged in to your vehicle, and an environment where the official app process can be injected (hide root and injection from it as appropriate for your setup).
 
-1. **Download** `ProxGuard-v0.20.0.apk` (release build; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
+1. **Download** `ProxGuard-v0.21.0.apk` (release build; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
 2. **Install & enable the module**: install the APK → open the LSPosed manager → enable the **ProxGuard** module → check the official app (`com.byd.aeri.caranywhere`) in its scope → restart the official app (or reboot). Then allow ProxGuard's root request in your root manager (Magisk / KernelSU / APatch).
 3. **Configure the companion app (first-time setup)**: open ProxGuard:
    - Allow the **5 runtime permission popups**: Bluetooth scan (Nearby devices), Bluetooth connect, location, activity recognition/steps, and notifications (some ROMs split them into two dialogs);
@@ -68,7 +73,8 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
      - Battery policy "Unrestricted" / ignore battery optimization: Xiaomi: Settings → Apps → Manage apps → ProxGuard → Battery saver → "Unrestricted"; AOSP-like: Settings → Apps → ProxGuard → Battery → Unrestricted;
      - Enable "Autostart" (Xiaomi: Manage apps → ProxGuard → Autostart; other ROMs under Autostart / background management);
      - If your ROM has "Background pop-up / overlay" switches, allow as needed;
-   - Turn on the master switch "Enable guard"; a persistent notification appears when it is running.
+   - Turn on the master switch "Enable guard"; a persistent notification appears when it is running;
+   - Other settings (v0.21.0): out-of-range anchors are **rejected** with the valid range shown (U/L∈[-100,-30], L∈[U-17,U-7]) and derived thresholds previewed live; "Log level" cycles detail/daily/compact; "Export diagnostic package (zip)" builds a redacted zip and opens the system share sheet; "No-root cold start" is off by default (skips the `su` fallback and `pidof` diagnostics — HyperOS cold start normally needs root, or a background-startable official app).
 4. **Use**: keep the official app logged in and use it normally; approach the car to unlock, walk away to lock. If you get a "lock unconfirmed" or "locked, door open" alert, check the car manually.
 5. **Uninstall / rollback**: turn off the master switch → uninstall ProxGuard → disable the module in LSPosed → the official app returns to stock behavior. No system files or official app files are modified; uninstalling the app is sufficient to revert (any companion association can be removed in system settings or the app).
 
@@ -87,7 +93,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 | Autostart | **Manual system settings** (Xiaomi and similar ROMs) | Background may be blocked; cold-starting the official service may fail (even when enabled on HyperOS it may still be rejected; root fallback applies) |
 | Background pop-up / overlay (if ROM has it) | **Manual system settings** (ROM-dependent) | May affect background wake-up or notification display (possible) |
 
-> Note: v0.20.0 only shows the 5 runtime permission popups above plus the "Associate vehicle" system dialog when opening the app. **Battery policy "Unrestricted", Autostart and background pop-up are NOT prompted by the app and must be set manually in system settings.** A battery-optimization popup and a manual setup guide are planned for a future version.
+> Note: v0.21.0 only shows the 5 runtime permission popups above plus the "Associate vehicle" system dialog when opening the app. **Battery policy "Unrestricted", Autostart and background pop-up are NOT prompted by the app and must be set manually in system settings.** A battery-optimization popup and a manual setup guide are planned for a future version.
 >
 > Root permission is requested by your root manager (Magisk / KernelSU / APatch etc.), not by ProxGuard itself; if you accidentally denied it, re-enable ProxGuard in the root manager's superuser list.
 
@@ -101,7 +107,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - **⑥ Why does locking report "lock unconfirmed"?** After leaving, 9002 is sent at most 2 times (3 s wait each); with no ack it queries LOCKSTATE: still unlocked, query timeout or link lost → an alert on the `proxguard_alert` channel asks you to confirm manually. The text may include a reason (e.g. power gear not OFF, BLE control conflict). Verify the car manually. The alert clears after the next successful lock / unlock / manual lock.
 - **⑦ Why "locked, door open"?** 9002 succeeded but the door-state bitmask in the response was non-zero (`doorStates & 0x3F != 0`). The flow still counts as a successful lock and does not retry; check the doors. No false alarm when the door state is unavailable.
 - **⑧ Why does a stationary phone not trigger on approach?** By design: HyperOS stops third-party BLE scans while the screen is off, so triggering relies on CompanionDeviceManager presence events plus **motion/steps within the last 120 s** (to avoid repeated false triggers at home / by the window). Walking produces steps and triggers immediately; a completely stationary phone does not trigger.
-- **⑨ How do I set battery optimization / why is there no popup in the app?** In v0.20.0, opening the app only shows the 5 runtime permission popups plus the "Associate vehicle" system dialog; battery policy "Unrestricted", Autostart, and background pop-up / overlay are NOT prompted by the app and must be set manually in system settings (paths in "Permissions & System Settings" above). The root permission prompt comes from the root manager, not the app. A battery-optimization popup and setup guide are planned for a future version.
+- **⑨ How do I set battery optimization / why is there no popup in the app?** In v0.21.0, opening the app only shows the 5 runtime permission popups plus the "Associate vehicle" system dialog; battery policy "Unrestricted", Autostart, and background pop-up / overlay are NOT prompted by the app and must be set manually in system settings (paths in "Permissions & System Settings" above). The root permission prompt comes from the root manager, not the app. A battery-optimization popup and setup guide are planned for a future version.
 
 ## Risks & Disclaimer
 
@@ -117,4 +123,5 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 
 - The root `README.md` (Chinese) and `README.en.md` (English) are for end users.
 - Files under `docs/` are Chinese **developer notes**, not a user manual; they may be outdated and use internal codenames. Design spec: `docs/14-守候端设计规格.md`; implementation & test records: `docs/15-第1步守候端G与模块v0.9实现.md`; historical developer README: `docs/16-旧README开发记录归档.md`.
+- See [CHANGELOG.md](CHANGELOG.md) for version history.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution, build environment, and leak-prevention rules.
