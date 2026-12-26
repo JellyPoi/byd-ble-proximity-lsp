@@ -5,9 +5,14 @@ package com.byd.proxguard;
  *
  * Evidence accepted (direct observation only):
  *   (a) non-G link disconnect + motion fresh (<= 120 s)          -> disconnectLeft
- *   (b) weak link (3 frames <= LOCK_FIRE & med <= LOCK_FIRE) + motion fresh
- *       + drop from the SAME link baseline >= dropDb(U,L) + dwell >= 5 s + quiet 60 s
- *       (quiet counts from max(unlock ack, last auth))           -> weakLeftAllowed
+ *   (b) weak link (3 frames <= LOCK_FIRE & med <= LOCK_FIRE) + drop from the SAME link
+ *       baseline >= dropDb(U,L) + dwell >= 5 s + quiet 20 s (from max(unlock ack, last auth))
+ *       + STEP-type motion that happened AFTER the unlock ack and is fresh (<= 120 s)
+ *                                                                  -> weakLeftAllowed
+ *       Why: the lock command can only be sent while the link is alive (05:50: weak from 05:50:42,
+ *       link lost 05:51:23; a 60 s quiet window expired only at 05:51:28 -> too late, lock pending ->
+ *       far GATT relink 302). 20 s quiet + 5 s dwell + steps-after-ack judges at ~05:50:49 while the
+ *       link still has ~34 s left, and still rejects in-car pocket occlusion (no steps after unlock).
  *   (c) absence (>= PI_NO_SAMPLE_GAP without PI samples, no link) + motion fresh,
  *       only with presence memory (FK IN_USE persisted)          -> absenceLeft
  *
@@ -23,9 +28,14 @@ package com.byd.proxguard;
  *   dropDb = max(8, |U - L| + 2). Anchors allow L in [U-17, U-7], so dropDb is 10..19 dB.
  */
 public final class LeftRules {
-    /** Quiet window after unlock/auth for weak-based leave (in-car pocket occlusion can reach ~-84). */
-    public static final long QUIET_AFTER_USE_MS = 60000L;
-    /** Weak evidence must persist at least this long before it counts as leaving. */
+    /**
+     * Quiet window after unlock/auth for weak-based leave (in-car pocket occlusion can reach ~-84).
+     * v0.21.0 close-out (R-1/R-2): 60 s -> 20 s. 20 s (> DISCONNECT_GRACE_MS=15 s) makes the shared
+     * quiet check meaningful on the disconnect path too, and still fits the real walk-away window
+     * (05:50 unlock 05:50:28.5 + 20 s = 05:50:48.5 -> LEFT ~05:50:49, 34 s before the link died).
+     */
+    public static final long QUIET_AFTER_USE_MS = 20000L;
+    /** Weak evidence must persist at least this long before it counts as leaving (kept 5 s + step guard). */
     public static final long WEAK_MIN_DWELL_MS = 5000L;
     /** If LEFT_OBSERVED has no live link, wait this long for relink before posting the fallback alert. */
     public static final long RELINK_ALERT_DELAY_MS = 15000L;
@@ -62,16 +72,29 @@ public final class LeftRules {
         return ref > 0 ? ref + QUIET_AFTER_USE_MS : 0L;
     }
 
-    /** (b) weak + same-link drop + motion + dwell + quiet. */
+    /**
+     * Step-type motion that happened AFTER the unlock reference time and is still fresh.
+     * Prevents false leave right after unlock when approach steps are still within 120 s but the
+     * user is sitting in the car with the phone occluded (weak pocket signal, drop from baseline).
+     */
+    public static boolean stepsMotionAfterAck(long lastStepsAt, long ackRef, long now) {
+        if (lastStepsAt <= 0 || ackRef <= 0) return false;
+        return lastStepsAt >= ackRef && now - lastStepsAt <= CdmRules.MOTION_GATE_MS;
+    }
+
+    /**
+     * (b) weak + same-link drop + dwell + quiet + steps-after-ack (R-1: sig-motion no longer counts;
+     * generic motionFresh is not enough for the weak path because approach steps stay fresh 120 s).
+     */
     public static boolean weakLeftAllowed(int weakStreak, int linkMed, int baseline,
-                                          long weakSinceAt, long now, long lastMotionAt,
+                                          long weakSinceAt, long now, boolean stepsMotionAfterAck,
                                           long quietUntil, Thresholds th) {
         if (weakStreak < 3 || linkMed > th.lockFire) return false;
         if (baseline <= -127 || linkMed <= -127) return false;
         if (baseline - linkMed < dropDb(th)) return false;
         if (weakSinceAt <= 0 || now - weakSinceAt < WEAK_MIN_DWELL_MS) return false;
         if (now < quietUntil) return false;
-        return CdmRules.motionFresh(lastMotionAt, now);
+        return stepsMotionAfterAck;
     }
 
     /**
@@ -84,9 +107,10 @@ public final class LeftRules {
      */
     public static boolean disconnectLeft(boolean linkLost, boolean relinked, long lostForMs, long graceMs,
                                          boolean motionFresh, boolean motionSteps, boolean weakBefore,
-                                         boolean speedBlocks) {
+                                         boolean speedBlocks, long quietUntil, long now) {
         if (!linkLost || relinked) return false;
         if (lostForMs < graceMs) return false;
+        if (now < quietUntil) return false; // R-2: same quiet definition as the weak path (elevator right after unlock)
         if (speedBlocks) return false;
         if (weakBefore) return true;
         return motionFresh && motionSteps;

@@ -634,33 +634,47 @@ public final class GuardLogicTest {
         eq("dropDb U-70 L-78", LeftRules.dropDb(tb), 10);
         eq("dropDb default -75/-85", LeftRules.dropDb(Thresholds.defaults()), 12);
         long now0 = 5000000L;
-        check("weak left: baseline -62 med -85 weak3 motion dwell quiet -> true",
-                LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+        // R-1: weak path requires step-type motion AFTER unlock ack; quiet 20 s; dwell 5 s kept.
+        eq("QUIET_AFTER_USE_MS is 20s", LeftRules.QUIET_AFTER_USE_MS, 20000L);
+        eq("WEAK_MIN_DWELL_MS is 5s", LeftRules.WEAK_MIN_DWELL_MS, 5000L);
+        check("weak left: baseline -62 med -85 weak3 stepsAfterAck dwell quiet -> true",
+                LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, true, now0 - 20000, ta));
         check("weak left: drop only 9 dB -> false (needs 10)",
-                !LeftRules.weakLeftAllowed(3, -71, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+                !LeftRules.weakLeftAllowed(3, -71, -62, now0 - 8000, now0, true, now0 - 20000, ta));
         check("weak left: weak streak 2 -> false",
-                !LeftRules.weakLeftAllowed(2, -85, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+                !LeftRules.weakLeftAllowed(2, -85, -62, now0 - 8000, now0, true, now0 - 20000, ta));
         check("weak left: med above LOCK_FIRE -> false",
-                !LeftRules.weakLeftAllowed(3, -79, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
-        check("weak left: no motion -> false",
-                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, now0 - 200000, now0 - 20000, ta));
+                !LeftRules.weakLeftAllowed(3, -79, -62, now0 - 8000, now0, true, now0 - 20000, ta));
+        check("weak left: no steps-after-ack (sig-motion / approach steps only) -> false",
+                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, false, now0 - 20000, ta));
         check("weak left: dwell < 5s -> false",
-                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 4000, now0, now0 - 10000, now0 - 20000, ta));
+                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 4000, now0, true, now0 - 20000, ta));
         check("weak left: inside quiet window -> false",
-                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, now0 - 10000, now0 + 1000, ta));
+                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, true, now0 + 1000, ta));
         check("weak left: no baseline -> false",
-                !LeftRules.weakLeftAllowed(3, -85, -127, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
-        eq("quietUntil uses max(unlock, auth)+60s",
-                LeftRules.quietUntil(now0 - 100000, now0 - 30000), now0 - 30000 + 60000);
+                !LeftRules.weakLeftAllowed(3, -85, -127, now0 - 8000, now0, true, now0 - 20000, ta));
+        eq("quietUntil uses max(unlock, auth)+20s",
+                LeftRules.quietUntil(now0 - 100000, now0 - 30000), now0 - 30000 + 20000L);
+        // steps-after-ack helper
+        long ackRef = 1000000L;
+        check("steps after ack fresh -> true", LeftRules.stepsMotionAfterAck(ackRef + 8500, ackRef, ackRef + 20500));
+        check("steps before ack (approach) -> false", !LeftRules.stepsMotionAfterAck(ackRef - 500, ackRef, ackRef + 20500));
+        check("steps after ack but stale >120s -> false", !LeftRules.stepsMotionAfterAck(ackRef + 1000, ackRef, ackRef + 125000));
+        check("steps with no ack ref -> false", !LeftRules.stepsMotionAfterAck(ackRef + 1000, 0, ackRef + 20500));
         // ---- review 03:45: disconnect grace, steps vs sig motion, absence >=5min/non-restart ----
-        check("disconnect relink ok -> not LEFT", !LeftRules.disconnectLeft(true, true, 30000, 15000, true, true, false, false));
-        check("disconnect within grace -> not LEFT", !LeftRules.disconnectLeft(true, false, 10000, 15000, true, true, true, false));
-        check("disconnect after grace weakBefore -> LEFT", LeftRules.disconnectLeft(true, false, 15000, 15000, false, false, true, false));
-        check("disconnect after grace steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, false, false));
-        check("disconnect after grace sig-motion only (driving) -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, false, false, false));
-        check("disconnect speedBlocks -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, true, true));
-        check("restart grace 30s: 20s not LEFT", !LeftRules.disconnectLeft(true, false, 20000, LeftRules.RESTART_GRACE_MS, true, true, false, false));
-        check("restart grace 30s: 30s steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 30000, LeftRules.RESTART_GRACE_MS, true, true, false, false));
+        check("disconnect relink ok -> not LEFT", !LeftRules.disconnectLeft(true, true, 30000, 15000, true, true, false, false, 0, now0));
+        check("disconnect within grace -> not LEFT", !LeftRules.disconnectLeft(true, false, 10000, 15000, true, true, true, false, 0, now0));
+        check("disconnect after grace weakBefore -> LEFT", LeftRules.disconnectLeft(true, false, 15000, 15000, false, false, true, false, 0, now0));
+        check("disconnect after grace steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, false, false, 0, now0));
+        check("disconnect after grace sig-motion only (driving) -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, false, false, false, 0, now0));
+        check("disconnect speedBlocks -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, true, true, 0, now0));
+        // R-2: shared quiet on the disconnect path (elevator right after unlock)
+        check("R-2 disconnect after grace but inside quiet -> NOT LEFT",
+                !LeftRules.disconnectLeft(true, false, 15000, 15000, false, false, true, false, now0 + 5000, now0));
+        check("R-2 disconnect after grace and quiet passed -> LEFT",
+                LeftRules.disconnectLeft(true, false, 15000, 15000, false, false, true, false, now0 - 5000, now0));
+        check("restart grace 30s: 20s not LEFT", !LeftRules.disconnectLeft(true, false, 20000, LeftRules.RESTART_GRACE_MS, true, true, false, false, 0, now0));
+        check("restart grace 30s: 30s steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 30000, LeftRules.RESTART_GRACE_MS, true, true, false, false, 0, now0));
         check("absence 60s -> NOT LEFT", !LeftRules.absenceLeft(true, false, 61000, true, true, false));
         check("absence 300s + steps motion + presence -> LEFT", LeftRules.absenceLeft(true, false, 300000, true, true, false));
         check("absence 300s + sig-motion only -> NOT LEFT (review 03:59)", !LeftRules.absenceLeft(true, false, 300000, false, true, false));
@@ -782,10 +796,10 @@ public final class GuardLogicTest {
         long unlock2200 = 86400L;
         long quiet = LeftRules.quietUntil(unlock2200, unlock2200);
         check("replay 21:58 in-car strong 3min not LEFT",
-                !LeftRules.weakLeftAllowed(0, -68, -62, 0, unlock2200 + 178000, unlock2200 + 170000, quiet, ta));
-        check("replay 21:58 leave weak+drop+motion -> LEFT",
+                !LeftRules.weakLeftAllowed(0, -68, -62, 0, unlock2200 + 178000, false, quiet, ta));
+        check("replay 21:58 leave weak+drop+steps-after-ack -> LEFT",
                 LeftRules.weakLeftAllowed(3, -85, -62, unlock2200 + 190000, unlock2200 + 198000,
-                        unlock2200 + 195000, quiet, ta));
+                        LeftRules.stepsMotionAfterAck(unlock2200 + 195000, unlock2200, unlock2200 + 198000), quiet, ta));
         eq("replay 21:58 FK still IN_USE after timeout", fk2158, FactRules.FK_IN_USE);
         eq("replay 21:58 LEFT observed -> LEFT_OBSERVED",
                 FactRules.onLeftObserved(FactRules.FK_IN_USE), FactRules.FK_LEFT_OBSERVED);
@@ -800,9 +814,9 @@ public final class GuardLogicTest {
         // 23:22: in car, powered, AUTH re-established at -85 (same-link baseline -85), weak 55+, motion fresh:
         // drop ~2 dB < dropDb(10) -> NOT LEFT; lock=1 fresh -> already unlocked (no 9001).
         long t2322 = 90000L;
-        check("replay 23:22 in-car weak+motion not LEFT",
+        check("replay 23:22 in-car weak+motion not LEFT (drop 2 dB < 10)",
                 !LeftRules.weakLeftAllowed(55, -87, -85, t2322 + 1000, t2322 + 120000,
-                        t2322 + 110000, t2322 + 60000, tb));
+                        true, t2322 + 60000, tb));
         eq("replay 23:22 lock=1 -> ALREADY_UNLOCKED (no 9001)",
                 UnlockRules.decide(true, true, true, 1, false, false, false), UnlockRules.ACT_ALREADY_UNLOCKED);
         // ---- 03:22 addendum A/C: ARMED no-sample power idle (never changes fact/left) ----
@@ -834,7 +848,7 @@ public final class GuardLogicTest {
         // 23:30: manual App lock (external 9002) doesn't alter fact; later real leave (link lost + motion) -> LEFT.
         check("replay 23:30 external lock doesn't change FK", !FactRules.lockEventChangesFact());
         check("replay 23:30 later leave link lost + motion -> LEFT",
-                LeftRules.disconnectLeft(true, false, 20000, LeftRules.DISCONNECT_GRACE_MS, true, true, true, false));
+                LeftRules.disconnectLeft(true, false, 20000, LeftRules.DISCONNECT_GRACE_MS, true, true, true, false, 0, t2322 + 305000));
         // D4 unknown bootstrap: no trajectory blocks; far + 2 strong confirms; power state not a gate.
         ApproachRules aUnk = new ApproachRules();
         check("replay UNKNOWN no trajectory veto",
@@ -852,8 +866,6 @@ public final class GuardLogicTest {
         check("root id uid=2000 -> not root", !RootRules.isRootId("uid=2000(shell) gid=2000(shell)"));
         check("root id uid=10 -> not root", !RootRules.isRootId("uid=10(foo)"));
         check("root id null/empty -> not root", !RootRules.isRootId(null) && !RootRules.isRootId("  "));
-        check("root useRoot YES only", RootRules.useRoot(RootRules.YES) && !RootRules.useRoot(RootRules.NO)
-                && !RootRules.useRoot(RootRules.UNKNOWN));
         eq("root probe no su binary", RootRules.fromProbe(false, false, 0, "uid=0(root)"), RootRules.NO);
         eq("root probe timeout", RootRules.fromProbe(true, true, 0, "uid=0(root)"), RootRules.NO);
         eq("root probe exit 0 uid=0", RootRules.fromProbe(true, false, 0, "uid=0(root) gid=0(root)"), RootRules.YES);
@@ -964,6 +976,58 @@ public final class GuardLogicTest {
                 && UiText.HINT_LOCK.contains("越负") && UiText.HINT_LOCK.contains("越晚锁"));
         check("threshold hint diff range 7-17", UiText.HINT_DIFF.contains("7～17") && UiText.HINT_DIFF.contains("差 15 也可以"));
         check("old wrong hint sentence removed", !UiText.HINT_UNLOCK.contains("数值越接近 0，触发越早/越灵敏"));
+
+        // ---- v0.21.0 close-out (06:05): R-1/R-2 walk-away replay cases + R-5 unified root flow ----
+        // 05:50 drive: unlock ack 05:50:28.47, baseline -73, weak from +13.5 s (-78 -> -84/-86),
+        // steps +8.5 s after ack, link lost at +54.9 s. quiet 20 s -> judge at ~+20.0-20.5 s (05:50:49),
+        // ~34 s BEFORE the link died -> 9002 can still be sent on the live link.
+        long ack0550 = 1000000L;
+        long quiet0550 = LeftRules.quietUntil(ack0550, ack0550);
+        long steps0550 = ack0550 + 8500L;
+        long weakSince0550 = ack0550 + 13500L;
+        long tBeforeQuiet = ack0550 + 19800L; // 05:50:48.27 (quiet ends 05:50:48.47)
+        long tJudge0550 = ack0550 + 20500L;   // 05:50:48.97 (weakStreak>=3, dwell 7 s)
+        check("replay 05:50 before quiet (48.27) -> not yet LEFT",
+                !LeftRules.weakLeftAllowed(3, -86, -73, weakSince0550, tBeforeQuiet,
+                        LeftRules.stepsMotionAfterAck(steps0550, ack0550, tBeforeQuiet), quiet0550, tb));
+        check("replay 05:50 at 05:50:49 -> LEFT while link alive (34 s left)",
+                LeftRules.weakLeftAllowed(3, -86, -73, weakSince0550, tJudge0550,
+                        LeftRules.stepsMotionAfterAck(steps0550, ack0550, tJudge0550), quiet0550, tb));
+        check("replay 05:50 at 05:50:49 link still alive (lost +54.9s > +20.5s)", 54900L > 20500L);
+        // 05:33 drive: unlock ack 05:33:06.56, weak from +13.5 s, steps +12.5 s after ack, link lost +40.2 s.
+        // quiet 20 s -> judge ~+20.0 s (05:33:26.6), ~20 s before link loss.
+        long ack0533 = 2000000L;
+        long quiet0533 = LeftRules.quietUntil(ack0533, ack0533);
+        long steps0533 = ack0533 + 12500L;
+        long weakSince0533 = ack0533 + 13500L;
+        long tBeforeQuiet0533 = ack0533 + 19800L;
+        long tJudge0533 = ack0533 + 20600L; // 05:33:27.1
+        check("replay 05:33 before quiet -> not yet LEFT",
+                !LeftRules.weakLeftAllowed(3, -85, -73, weakSince0533, tBeforeQuiet0533,
+                        LeftRules.stepsMotionAfterAck(steps0533, ack0533, tBeforeQuiet0533), quiet0533, tb));
+        check("replay 05:33 at 05:33:27 -> LEFT while link alive (20 s left)",
+                LeftRules.weakLeftAllowed(3, -85, -73, weakSince0533, tJudge0533,
+                        LeftRules.stepsMotionAfterAck(steps0533, ack0533, tJudge0533), quiet0533, tb));
+        // in-car after unlock: approach steps are still fresh but BEFORE the ack; pocket occlusion weak at -85
+        // with drop 13 dB must NOT count as leave (no steps after unlock).
+        long ackCar = 3000000L;
+        check("R-1 in-car pocket occlusion after unlock (approach steps before ack) -> NOT LEFT",
+                !LeftRules.weakLeftAllowed(5, -85, -73, ackCar + 16000L, ackCar + 40000L,
+                        LeftRules.stepsMotionAfterAck(ackCar - 5000L, ackCar, ackCar + 40000L),
+                        LeftRules.quietUntil(ackCar, ackCar), tb));
+        // R-5 root unified flow: any non-zero su exit = root unavailable (hint only)
+        eq("R-5 su 0 -> YES", RootRules.fromSuCommand(0), RootRules.YES);
+        eq("R-5 su 127 -> NO", RootRules.fromSuCommand(127), RootRules.NO);
+        eq("R-5 su -3 timeout -> NO", RootRules.fromSuCommand(-3), RootRules.NO);
+        eq("R-5 su -1 exec -> NO", RootRules.fromSuCommand(-1), RootRules.NO);
+        eq("R-5 su 1 -> NO", RootRules.fromSuCommand(1), RootRules.NO);
+        check("R-5 rootUnavailable 0 false", !RootRules.rootUnavailable(0));
+        check("R-5 rootUnavailable non-zero true", RootRules.rootUnavailable(127) && RootRules.rootUnavailable(-3)
+                && RootRules.rootUnavailable(-1) && RootRules.rootUnavailable(1));
+        check("R-5 pidof root channel unavailable 127/-3/-1", RootRules.pidofRootUnavailable(127)
+                && RootRules.pidofRootUnavailable(-3) && RootRules.pidofRootUnavailable(-1));
+        check("R-5 pidof exit 1 = process not running (root fine), NOT no-root",
+                !RootRules.pidofRootUnavailable(1) && !RootRules.pidofRootUnavailable(0));
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

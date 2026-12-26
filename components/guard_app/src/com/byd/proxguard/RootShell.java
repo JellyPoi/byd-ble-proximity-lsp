@@ -29,6 +29,15 @@ public final class RootShell {
 
     private RootShell() { }
 
+    /** R-5: su command timeout 6 s -> 2 s (commands here are only pidof / am start-foreground-service). */
+    public static final long CMD_TIMEOUT_MS = 2000L;
+
+    /** R-5: explicit "重新检测" clears the failure cache so the next exec probes su again. */
+    public static synchronized void resetProbe() {
+        sProbed = false;
+        sSu = null;
+    }
+
     public static void exec(final String cmd, final Cb cb) {
         EX.execute(new Runnable() {
             @Override
@@ -48,16 +57,18 @@ public final class RootShell {
         Result(int c, String o) { code = c; out = o; }
     }
 
+    /**
+     * R-5: single candidate `su -c id` with the 2 s timeout (previously two candidates x 6 s = up to 12 s).
+     * Failure is cached (sProbed=true, sSu=null): later calls return 127 with ZERO wait this process.
+     */
     private static synchronized String[] probe() {
         if (sProbed) return sSu;
         sProbed = true;
-        String[][] cands = {{"su", "-M", "-c"}, {"su", "-c"}};
-        for (String[] c : cands) {
-            Result r = execRaw(c, "id");
-            if (r.code == 0 && r.out != null && r.out.contains("uid=0")) {
-                sSu = c;
-                return sSu;
-            }
+        String[] cand = {"su", "-c"};
+        Result r = execRaw(cand, "id");
+        if (r.code == 0 && r.out != null && r.out.contains("uid=0")) {
+            sSu = cand;
+            return sSu;
         }
         sSu = null;
         return null;
@@ -95,7 +106,7 @@ public final class RootShell {
             });
             rd.setDaemon(true);
             rd.start();
-            boolean done = p.waitFor(6, java.util.concurrent.TimeUnit.SECONDS);
+            boolean done = p.waitFor(CMD_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
             if (!done) {
                 try { p.destroy(); } catch (Throwable t) { }
                 return new Result(-3, "timeout: " + cmd);

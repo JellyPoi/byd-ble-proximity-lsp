@@ -35,9 +35,28 @@ public final class RootRules {
         }
     }
 
-    /** Only a positive detection allows the two su call sites (fallback start / pidof diagnostics). */
-    public static boolean useRoot(int detectedState) {
-        return detectedState == YES;
+    /**
+     * R-5 (user 06:05): root state is a HINT only; the runtime flow is always the same:
+     *   bg bind first -> on failure just try su -> if su is unavailable (any non-zero: 127 denied /
+     *   -3 timeout / -1 exec / other) -> info-only no-root tail, state=NO hint, no lastError, cached
+     *   in RootShell so no further su attempts wait this process.
+     */
+    public static boolean rootUnavailable(int suExitCode) {
+        return suExitCode != 0;
+    }
+
+    /** State recorded after a su command: 0 -> YES, anything else -> NO (hint only). */
+    public static int fromSuCommand(int suExitCode) {
+        return suExitCode == 0 ? YES : NO;
+    }
+
+    /**
+     * pidof specific: 127 (su unavailable/denied), -3 (timeout), -1 (exec error) mean the root channel
+     * itself is unavailable. Exit code 1 with empty output is a NORMAL "process not running" result from
+     * a working root channel (must not be misread as no-root).
+     */
+    public static boolean pidofRootUnavailable(int exitCode) {
+        return exitCode == 127 || exitCode == -3 || exitCode == -1;
     }
 
     /** R-8: automatic foreground/init probes are rate-limited (explicit "re-detect" is always allowed). */

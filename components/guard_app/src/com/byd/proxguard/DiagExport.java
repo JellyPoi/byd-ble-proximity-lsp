@@ -83,19 +83,13 @@ public final class DiagExport {
                     copySanitized(zos, f, "usage/" + f.getName());
                 }
             }
-            // Best-effort module logs (require root; the LSPosed module logs via XposedBridge/VectorLegacyBridge).
-            // v0.21.0 UI R-2: only attempt su when the runtime probe found root (avoid a root-manager prompt).
-            boolean rootOk = false;
-            try { rootOk = RootRules.useRoot(GuardEngine.get(ctx).rootState()); } catch (Throwable t) { }
-            if (rootOk) {
-                String mod = runSu("logcat -d -t 4000 | grep -E 'BydProxMod|ProxGuard' | tail -n 1200");
-                if (mod != null && mod.length() > 0) putText(zos, "module_logcat.txt", mod);
-                // LSPosed log may contain other apps/modules -> only keep lines from our module tag (BydProxMod)
-                String lsp = runSu("for f in $(ls -t /data/adb/lspd/log/* 2>/dev/null | head -3); do grep -h BydProxMod \"$f\"; done | tail -n 1500");
-                if (lsp != null && lsp.length() > 0) putText(zos, "lsposed_log_tail.txt", lsp);
-            } else {
-                putText(zos, "module_logcat.txt", "(root=false: module logcat/LSPosed log not collected)\n");
-            }
+            // Best-effort module logs (the LSPosed module logs via XposedBridge/VectorLegacyBridge).
+            // R-5 unified flow: root state is only a hint, so always just try su here; runSu times out on its own.
+            String mod = runSu("logcat -d -t 4000 | grep -E 'BydProxMod|ProxGuard' | tail -n 1200");
+            if (mod != null && mod.length() > 0) putText(zos, "module_logcat.txt", mod);
+            // LSPosed log may contain other apps/modules -> only keep lines from our module tag (BydProxMod)
+            String lsp = runSu("for f in $(ls -t /data/adb/lspd/log/* 2>/dev/null | head -3); do grep -h BydProxMod \"$f\"; done | tail -n 1500");
+            if (lsp != null && lsp.length() > 0) putText(zos, "lsposed_log_tail.txt", lsp);
         } finally {
             try { zos.close(); } catch (Throwable t) { }
         }

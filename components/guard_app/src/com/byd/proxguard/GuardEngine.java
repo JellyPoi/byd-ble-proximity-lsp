@@ -254,6 +254,15 @@ public final class GuardEngine {
         }
     };
 
+    /** R-4: dedicated grace-deadline check (tick is 1 s, but HyperOS may defer timers ~10 s when sleeping). */
+    private final Runnable mLeftGraceCheck = new Runnable() {
+        @Override
+        public void run() {
+            long now = SystemClock.elapsedRealtime();
+            if (mFk == FactRules.FK_IN_USE && mLinkLost) maybeLeftByLinkLost(now, "grace timer");
+        }
+    };
+
     private GuardEngine(Context ctx) {
         mCtx = ctx;
         mThread = new HandlerThread("guard-fsm");
@@ -573,6 +582,8 @@ public final class GuardEngine {
     private void startRootProbe(final String why) {
         if (mRootDetecting) return;
         mRootDetecting = true;
+        RootShell.resetProbe(); // R-5: re-probe from scratch (failure cache cleared on every detectRoot)
+
         post(new Runnable() {
             @Override
             public void run() {
@@ -612,6 +623,15 @@ public final class GuardEngine {
 
     public boolean rootDetecting() {
         return mRootDetecting;
+    }
+
+    /** R-5: record su unavailable (any non-zero code) as a hint only: state=NO, no lastError, persisted. */
+    private void noteRootUnavailable(int code, String where) {
+        mRootChecked = true;
+        mRootOk = false;
+        mRootDetectState = RootRules.NO;
+        mLastRootProbeAt = SystemClock.elapsedRealtime();
+        mSp.edit().putInt("rt_root_state", RootRules.NO).apply();
     }
 
     public void setLogLevel(final int level) {
@@ -840,6 +860,7 @@ public final class GuardEngine {
                 + " linkMed=" + linkMed() + " weak=" + mWeakStreak + " baseline=" + mLinkBaseline
                 + " motionAge=" + (mLastMotionAt > 0 ? ((now - mLastMotionAt) / 1000) + "s" : "-")
                 + " linkLost=" + mLinkLost + " auth=" + mAuthOk);
+        mH.removeCallbacks(mLeftGraceCheck);
         mLastLeftAt = now;
         mLockPendingAfterLeft = true;
         mLeftLockRetryPending = false;
@@ -894,10 +915,14 @@ public final class GuardEngine {
         if (mFk != FactRules.FK_IN_USE) return;
         if (!mAuthOk || mLinkLost) return;
         long quietUntil = LeftRules.quietUntil(mLastUnlockAckAt, mAuthOkAt);
+        long ackRef = mLastUnlockAckAt > 0 ? mLastUnlockAckAt : mAuthOkAt;
+        boolean stepsAfterAck = LeftRules.stepsMotionAfterAck(mLastStepsMotionAt, ackRef, now);
         if (LeftRules.weakLeftAllowed(mWeakStreak, linkMed(), mLinkBaseline, mWeakSinceAt,
-                now, mLastMotionAt, quietUntil, mTh)) {
+                now, stepsAfterAck, quietUntil, mTh)) {
             onLeftEvidence(now, "weak+drop(" + (mLinkBaseline - linkMed()) + "dB>=" + LeftRules.dropDb(mTh)
-                    + ")+motion (baseline=" + mLinkBaseline + " med=" + linkMed() + ")");
+                    + ")+steps-after-ack (baseline=" + mLinkBaseline + " med=" + linkMed()
+                    + " stepsAge=" + ((now - mLastStepsMotionAt) / 1000) + "s dwell="
+                    + ((now - mWeakSinceAt) / 1000) + "s quietUntilPassed)");
         }
     }
 
@@ -917,8 +942,10 @@ public final class GuardEngine {
         if (!mLinkLost) return;
         long grace = mLinkLostFromRestart ? LeftRules.RESTART_GRACE_MS : LeftRules.DISCONNECT_GRACE_MS;
         long lostFor = mLinkLostAt > 0 ? now - mLinkLostAt : 0L;
+        long quietUntil = LeftRules.quietUntil(mLastUnlockAckAt, mAuthOkAt);
         if (LeftRules.disconnectLeft(true, false, lostFor, grace, CdmRules.motionFresh(mLastMotionAt, now),
-                motionStepsFresh(now), mLinkLostWeakBefore, mCar.speedVeto(now, Thresholds.LOCK_FRESH_MS))) {
+                motionStepsFresh(now), mLinkLostWeakBefore, mCar.speedVeto(now, Thresholds.LOCK_FRESH_MS),
+                quietUntil, now)) {
             onLeftEvidence(now, "link lost grace " + (grace / 1000) + "s expired + "
                     + (mLinkLostWeakBefore ? "pre-loss weak" : "steps motion")
                     + (mLinkLostFromRestart ? " [restart]" : "") + " (" + why + ")");
@@ -934,6 +961,11 @@ public final class GuardEngine {
         if (mFk != FactRules.FK_IN_USE || !mLinkLost || mLinkLostAt <= 0) return;
         long grace = mLinkLostFromRestart ? LeftRules.RESTART_GRACE_MS : LeftRules.DISCONNECT_GRACE_MS;
         if (now - mLinkLostAt >= grace) maybeLeftByLinkLost(now, "tick");
+    }
+
+    /** R-4: evaluate a due IN_USE disconnect grace from event paths (HELLO/CONN_REQ/relink tick). */
+    private void evaluateLeftGraceOnEvent(long now, String src) {
+        if (mFk == FactRules.FK_IN_USE && mLinkLost) maybeLeftByLinkLost(now, src);
     }
 
     private boolean freshLockSnapshot(long now) {
@@ -1262,23 +1294,7 @@ public final class GuardEngine {
             long off = LockRules.amStartOffsetMs(nextAttempt);
             if (since >= off) doAmStart(now, "retry " + (nextAttempt - 1));
         } else if (since >= Thresholds.SESSION_WAIT_MS) {
-            if (!RootRules.useRoot(mRootDetectState)) {
-                // v0.21.0 UI R-2: auto-detected no-root -> skip su (info only, NOT an error); if not probed yet, probe now
-                if (mRootDetectState == RootRules.UNKNOWN) detectRoot("pidof");
-                GuardLog.i("root=false (auto): skip pidof/su at " + (Thresholds.SESSION_WAIT_MS / 1000)
-                        + "s -> no session (keep BYD app in background / do not swipe it away)");
-                scheduleBydUnbind(800L, "no session (no-root mode)");
-                if (mCdmNear) {
-                    cdmFailureExit(now, "no session (no-root mode)");
-                } else {
-                    enterBackoff(now, "no session (no-root mode)");
-                    resetNearFlow();
-                    mState = ST_ARMED;
-                    persistRuntime(now);
-                }
-                updateStatus(now);
-                return;
-            }
+            // R-5 (user 06:05): no pre-gate - always try the su path; RootShell caches failure (0 wait afterwards).
             mPidofChecking = true;
             RootShell.exec("pidof " + PKG_APP, new RootShell.Cb() {
                 @Override
@@ -1289,6 +1305,24 @@ public final class GuardEngine {
                             mPidofChecking = false;
                             if (mState != ST_NEAR || mConnectSent) return;
                             long t = SystemClock.elapsedRealtime();
+                            if (RootRules.pidofRootUnavailable(code)) {
+                                // R-5 unified no-root tail: info only, state=NO hint, no lastError, cached by RootShell
+                                // (code 1 with empty output is pidof's normal "not running" answer, not no-root)
+                                noteRootUnavailable(code, "pidof");
+                                GuardLog.i("root=false (auto): pidof unavailable at " + (Thresholds.SESSION_WAIT_MS / 1000)
+                                        + "s (code=" + code + ") -> no session (no-root tail; keep BYD app in background)");
+                                scheduleBydUnbind(800L, "no session (no root)");
+                                if (mCdmNear) {
+                                    cdmFailureExit(t, "no session (no root)");
+                                } else {
+                                    enterBackoff(t, "no session (no root)");
+                                    resetNearFlow();
+                                    mState = ST_ARMED;
+                                    persistRuntime(t);
+                                }
+                                updateStatus(t);
+                                return;
+                            }
                             boolean alive = out != null && out.trim().length() > 0;
                             if (alive) {
                                 mLastError = "模块未加载（App 在跑但无 HELLO）";
@@ -2015,7 +2049,8 @@ public final class GuardEngine {
         mConnectSentAt = now;
         mConnectProgressAt = now;
         mChanReady = false;
-        mConnectAttempts++;
+        if (mState == ST_WATCH_LEFT) mConnectAttempts = 1; // R-3: relink is one attempt at a time (was attempt=13 max=3)
+        else mConnectAttempts++;
         mNextConnectAt = 0;
         mGateDeadline = 0;
         mAuthOk = false;
@@ -2117,6 +2152,7 @@ public final class GuardEngine {
         mLastLinkAt = now;
         mLinkStaleLogged = false;
         boolean relinkOk = (mFk == FactRules.FK_IN_USE && (mLinkLost || mLinkLostFromRestart));
+        mH.removeCallbacks(mLeftGraceCheck);
         mLinkLostAt = 0;
         mLinkLostWeakBefore = false;
         mLinkLostFromRestart = false;
@@ -2197,21 +2233,32 @@ public final class GuardEngine {
         startPiScan();
         mLastPiRawAt = now;
         mScanStartedAt = now;
+        // R-4: schedule the grace deadline explicitly (tick is 1 s but may be deferred while sleeping)
+        mH.removeCallbacks(mLeftGraceCheck);
+        if (mFk == FactRules.FK_IN_USE) mH.postDelayed(mLeftGraceCheck, grace + 50L);
         // Do NOT judge LEFT here: wait for relink grace (relink success cancels it in onAuthOk).
     }
 
     private void relinkStep(long now) {
+        evaluateLeftGraceOnEvent(now, "relink tick");
+        boolean sent = false;
         if (!mSessAlive) {
-            if (now - mLastAmStartAt >= 10000L) doAmStart(now, "relink");
+            if (now - mLastAmStartAt >= 10000L) {
+                doAmStart(now, "relink");
+                sent = true;
+            }
         } else if (!mConnectSent || now - mConnectProgressAt > ConnectRules.waitWindowMs(mChanReady)) {
             // v0.7.5: event-driven - do not resend CONNECT while one is in flight and making progress
             sendConnect(now, "relink");
+            sent = true;
         }
-        mRelinkAttempts++;
+        // R-3: count REAL sends only (am-start throttle / in-flight CONNECT waits no longer burn the batch)
+        if (sent) mRelinkAttempts++;
         if (mRelinkAttempts >= Thresholds.RELINK_MAX_ATTEMPTS) {
             mRelinkAttempts = 0;
             mRelinkNextAt = now + Thresholds.RELINK_GIVEUP_COOLDOWN_MS;
-            GuardLog.i("relink batch done (8 x 2s) -> 20s cooldown");
+            GuardLog.i("relink batch done (" + Thresholds.RELINK_MAX_ATTEMPTS + " real sends) -> "
+                    + (Thresholds.RELINK_GIVEUP_COOLDOWN_MS / 1000) + "s cooldown");
         } else {
             mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
         }
@@ -2682,13 +2729,8 @@ public final class GuardEngine {
 
     /** Fallback when bindService fails: root am start-foreground-service on the same BYD service (no Activity). */
     private void bgForegroundServiceFallback(final long now, final String why) {
-        if (!RootRules.useRoot(mRootDetectState)) {
-            // v0.21.0 UI R-2: auto-detected no-root -> skip su (info only, NOT an error); if not probed yet, probe now
-            if (mRootDetectState == RootRules.UNKNOWN) detectRoot("fallback");
-            GuardLog.i("root=false (auto): skip root am start-foreground-service (" + why
-                    + "); keep BYD app in background / do not swipe it away");
-            return;
-        }
+        // R-5 (user 06:05): no pre-gate - flow is always bg bind first, then try su fallback; if su is
+        // unavailable (127 / -3 / any non-zero) RootShell caches the failure and we finish with an info tail.
         GuardLog.w("bg launch (" + why + "): bindService failed -> am start-foreground-service " + BG_SVC
                 + " (no Activity)");
         RootShell.exec("am start-foreground-service -n " + BG_SVC, new RootShell.Cb() {
@@ -2704,18 +2746,11 @@ public final class GuardEngine {
                             mSp.edit().putInt("rt_root_state", RootRules.YES).apply();
                             GuardLog.i("bg launch (" + why + "): am start-foreground-service ok (no Activity)");
                         } else {
-                            mRootOk = false;
-                            if (code == 127) {
-                                // R-2: su denied/unavailable -> auto no-root; not an error, next attempts skip su
-                                mRootDetectState = RootRules.NO;
-                                mLastRootProbeAt = SystemClock.elapsedRealtime();
-                                mSp.edit().putInt("rt_root_state", RootRules.NO).apply();
-                                GuardLog.i("root=false (auto): su denied/unavailable at fallback (" + why
-                                        + "); skip su from now on (grant ProxGuard in root manager, then 重新检测)");
-                            } else {
-                                mLastError = "bg launch failed code=" + code;
-                                GuardLog.w("bg launch (" + why + ") fallback failed code=" + code + " out=" + out);
-                            }
+                            // R-5: 127 / -3 / any non-zero = root unavailable -> info-only tail, state=NO hint,
+                            // no lastError, this process no longer waits on su (RootShell caches the failure).
+                            noteRootUnavailable(code, "fallback");
+                            GuardLog.i("bg launch (" + why + "): fallback failed code=" + code + " out=" + out
+                                    + " -> root unavailable (hint only; keep BYD app in background)");
                         }
                     }
                 });
@@ -3036,6 +3071,7 @@ public final class GuardEngine {
         }
         GuardLog.i("HELLO modver=" + mModVer + " vc=" + mAppVc + " autoMac=" + maskMac(mAutoMac)
                 + " hooks=" + (mHooksReady ? "ready" : "pending"));
+        evaluateLeftGraceOnEvent(now, "hello");
         if (mState == ST_NEAR && !mConnectSent && !mAuthOk) {
             if (mGateDeadline == 0) onSessionReady(now);
             else evaluateConnectGate(now);
@@ -3065,6 +3101,7 @@ public final class GuardEngine {
     private void onConnReqEvent(String src, long now) {
         boolean app = !"g".equals(src);
         GuardLog.i("CONN_REQ src=" + (app ? "app" : "g") + (mConnectSent && !mAuthOk ? " (progress)" : ""));
+        evaluateLeftGraceOnEvent(now, "conn_req");
         if (mConnectSent && !mAuthOk) mConnectProgressAt = now;
         if (app && !mAuthOk && (mState == ST_NEAR || mState == ST_LAUNCHED)) {
             // v0.21.0 D7 (user: 该发连接发连接，不让路): progress only, no defer and no cancelling our retry.
