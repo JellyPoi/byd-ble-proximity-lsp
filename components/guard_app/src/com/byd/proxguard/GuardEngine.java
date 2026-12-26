@@ -854,7 +854,7 @@ public final class GuardEngine {
         long grace = mLinkLostFromRestart ? LeftRules.RESTART_GRACE_MS : LeftRules.DISCONNECT_GRACE_MS;
         long lostFor = mLinkLostAt > 0 ? now - mLinkLostAt : 0L;
         if (LeftRules.disconnectLeft(true, false, lostFor, grace, CdmRules.motionFresh(mLastMotionAt, now),
-                motionStepsFresh(now), mLinkLostWeakBefore, mCar.speedBlocks())) {
+                motionStepsFresh(now), mLinkLostWeakBefore, mCar.speedVeto(now, Thresholds.LOCK_FRESH_MS))) {
             onLeftEvidence(now, "link lost grace " + (grace / 1000) + "s expired + "
                     + (mLinkLostWeakBefore ? "pre-loss weak" : "steps motion")
                     + (mLinkLostFromRestart ? " [restart]" : "") + " (" + why + ")");
@@ -1162,8 +1162,8 @@ public final class GuardEngine {
                 GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000)
                         + "s: clear window only (not LEFT by itself, no re-arm)");
                 if (LeftRules.absenceLeft(mFk == FactRules.FK_IN_USE, mAuthOk && !mLinkLost,
-                        gap, mLastMotionAt, now, mFk == FactRules.FK_IN_USE, mLinkLostFromRestart)) {
-                    onLeftEvidence(now, "absence " + (gap / 1000) + "s + motion (presence memory, no link, >=5min)");
+                        gap, motionStepsFresh(now), mFk == FactRules.FK_IN_USE, mLinkLostFromRestart)) {
+                    onLeftEvidence(now, "absence " + (gap / 1000) + "s + steps motion (presence memory, no link, >=5min)");
                 }
             }
             // v0.21.0 03:22 A: ARMED + no link/session + 60-120 s zero PI samples -> IDLE (power saving only;
@@ -1848,7 +1848,7 @@ public final class GuardEngine {
         boolean fresh = freshLockSnapshot(now);
         boolean cooldown = now - mLastIssueAt < Thresholds.NEAR_COOLDOWN_MS;
         int act = UnlockRules.decide(canApproach(), mApproach.isFarSeen(), fresh, mLastKnownLock,
-                mCar.speedBlocks(), cooldown, mNearIssuedUnlock);
+                mCar.speedVeto(now, Thresholds.LOCK_FRESH_MS), cooldown, mNearIssuedUnlock);
         if (act == UnlockRules.ACT_UNLOCK) {
             GuardLog.i("UNLOCK guard ok (" + kind + "): fk=" + FactRules.name(mFk) + " far=1 lock=2 snapshotAge="
                     + (now - mLastLockAt) + "ms speed=unknown/ok");

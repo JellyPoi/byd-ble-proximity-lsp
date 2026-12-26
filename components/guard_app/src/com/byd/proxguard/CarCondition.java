@@ -49,6 +49,11 @@ public final class CarCondition {
         return speedBlocks(speedKmh);
     }
 
+    /** v0.21.0 review 03:59: a speed veto must only use a fresh snapshot (<=10 s old). */
+    public boolean speedVeto(long now, long maxAgeMs) {
+        return fresh(now, maxAgeMs) && speedBlocks();
+    }
+
     public static boolean speedBlocks(float kmh) {
         return kmh >= 0f && kmh > SPEED_LIMIT_KMH;
     }

@@ -661,11 +661,17 @@ public final class GuardLogicTest {
         check("disconnect speedBlocks -> NOT LEFT", !LeftRules.disconnectLeft(true, false, 15000, 15000, true, true, true, true));
         check("restart grace 30s: 20s not LEFT", !LeftRules.disconnectLeft(true, false, 20000, LeftRules.RESTART_GRACE_MS, true, true, false, false));
         check("restart grace 30s: 30s steps motion -> LEFT", LeftRules.disconnectLeft(true, false, 30000, LeftRules.RESTART_GRACE_MS, true, true, false, false));
-        check("absence 60s -> NOT LEFT", !LeftRules.absenceLeft(true, false, 61000, now0 - 10000, now0, true, false));
-        check("absence 300s + motion + presence -> LEFT", LeftRules.absenceLeft(true, false, 300000, now0 - 10000, now0, true, false));
-        check("absence 300s restart -> NOT LEFT", !LeftRules.absenceLeft(true, false, 300000, now0 - 10000, now0, true, true));
-        check("absence without presence -> not left", !LeftRules.absenceLeft(true, false, 300000, now0 - 10000, now0, false, false));
-        check("absence connected -> not left", !LeftRules.absenceLeft(true, true, 300000, now0 - 10000, now0, true, false));
+        check("absence 60s -> NOT LEFT", !LeftRules.absenceLeft(true, false, 61000, true, true, false));
+        check("absence 300s + steps motion + presence -> LEFT", LeftRules.absenceLeft(true, false, 300000, true, true, false));
+        check("absence 300s + sig-motion only -> NOT LEFT (review 03:59)", !LeftRules.absenceLeft(true, false, 300000, false, true, false));
+        check("absence 300s restart -> NOT LEFT", !LeftRules.absenceLeft(true, false, 300000, true, true, true));
+        check("absence without presence -> not left", !LeftRules.absenceLeft(true, false, 300000, true, false, false));
+        check("absence connected -> not left", !LeftRules.absenceLeft(true, true, 300000, true, true, false));
+        // review 03:59: speed veto requires a fresh snapshot (<=10s)
+        CarCondition sc = new CarCondition();
+        sc.speedKmh = 5f; sc.at = now0;
+        check("speed veto fresh snapshot true", sc.speedVeto(now0 + 5000, 10000L));
+        check("speed veto stale snapshot false", !sc.speedVeto(now0 + 11000, 10000L));
         // CDM failure backoff schedule & paused probe (home white-launch mitigation)
         eq("CDM backoff f1", CdmRules.backoffMs(1), 30000);
         eq("CDM backoff f2", CdmRules.backoffMs(2), 60000);

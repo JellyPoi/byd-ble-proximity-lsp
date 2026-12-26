@@ -93,14 +93,15 @@ public final class LeftRules {
     }
 
     /**
-     * (c) long absence + motion, only with presence memory (FK IN_USE), non-restart only and >= 5 min.
+     * (c) long absence + STEPS motion (review 03:59: sig-motion must not count, otherwise a non-restart
+     * IN_USE disconnect with a killed BYD process + 5 min no samples in a moving car would judge LEFT),
+     * only with presence memory (FK IN_USE), non-restart only and >= 5 min.
      * Restart link loss is G-side (process restart) and must not be judged by (c) at all.
      */
     public static boolean absenceLeft(boolean inUse, boolean connected, long gapMs,
-                                      long lastMotionAt, long now, boolean hadPresence, boolean restart) {
+                                      boolean motionStepsFresh, boolean hadPresence, boolean restart) {
         if (restart) return false;
-        return inUse && !connected && hadPresence && gapMs >= ABSENCE_MIN_MS
-                && CdmRules.motionFresh(lastMotionAt, now);
+        return inUse && !connected && hadPresence && gapMs >= ABSENCE_MIN_MS && motionStepsFresh;
     }
 
     /** (a) bounded supplemental lock: after a failed LEFT lock flow, when link recovers and LOCKSTATE=1. */
