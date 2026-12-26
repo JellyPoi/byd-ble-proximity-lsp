@@ -16,8 +16,8 @@ MOD="$(cd "$ROOT/../lsp_module" && pwd)"
 # Version scheme (v0.17.0+): versionName major.minor.patch; versionCode = major*10000 + minor*100 + patch
 # (0.21.1 -> 2101). Since 2026-12-27 06:55 every behavior/code change bumps patch (0.21.0 -> 0.21.1 -> 0.21.2 ...);
 # only builds that passed unit tests + real-world drive tests are released.
-VER="${1:-0.21.2}"
-VERCODE="${VERCODE:-2102}"
+VER="${1:-0.21.3}"
+VERCODE="${VERCODE:-2103}"
 DEBUG_BUILD="${GUARD_DEBUG:-0}"
 SDK="$ANDROID_SDK"
 BT="$SDK/build-tools/34.0.0"

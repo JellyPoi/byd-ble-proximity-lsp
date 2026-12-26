@@ -5,31 +5,32 @@ package com.byd.proxguard;
  *
  * Evidence accepted (direct observation only):
  *   (a) non-G link disconnect + motion fresh (<= 120 s)          -> disconnectLeft
- *   (b) weak link (3 frames <= LOCK_FIRE & med <= LOCK_FIRE) + drop from the SAME link
- *       dropRef >= dropDb(U,L) + dwell >= 5 s + quiet 20 s (from max(unlock ack, last auth))
- *       + STEP-type motion that happened AFTER the unlock ack and is fresh (<= 120 s)
- *                                                                  -> weakLeftAllowed
- *       v0.21.2 (07:03 drive): dropRef = max(session baseline, IN_USE peak linkMed), NOT the first
- *       sample alone. CDM can wake early so AUTH lands mid-approach at a weak RSSI (07:03: AUTH at
- *       -87, in-car median peaked -55); with dropDb 9 the old rule needed med <= -96 but the link
- *       died at -92 -> leave was never judged while the link was alive (relink 302 -> unlocked).
+ *   (b) weak link ABSOLUTE line: 3 frames <= LOCK_FIRE & med <= LOCK_FIRE + dwell >= 5 s
+ *       + quiet 20 s (from max(unlock ack, last auth)) + STEP-type motion that happened AFTER
+ *       the unlock ack and is fresh (<= 120 s)                  -> weakLeftAllowed
  *       Why: the lock command can only be sent while the link is alive (05:50: weak from 05:50:42,
  *       link lost 05:51:23; a 60 s quiet window expired only at 05:51:28 -> too late, lock pending ->
  *       far GATT relink 302). 20 s quiet + 5 s dwell + steps-after-ack judges at ~05:50:49 while the
- *       link still has ~34 s left, and still rejects in-car pocket occlusion (no steps after unlock).
+ *       link still has ~34 s left.
+ *       v0.21.3 (B, DEBT-1 closed): the relative "drop from baseline" line (dropDb / mLinkBaseline /
+ *       mInUsePeakMed / dropRef) was REMOVED. MOD (BleHitDetector/LeaveTrend) has no baseline/drop
+ *       either: absolute exit line (exit = enter - 10) + short trend + quiet 30 s + speed/power gate.
+ *       Our relative line had been added for a single 23:22 scene that a later log re-read showed was
+ *       NOT in-car (user outside the car, phone in hand, never unlocked -> FK never IN_USE); it then
+ *       caused the 07:03 failure (baseline pinned at AUTH first sample -87, 9 dB drop unreachable).
+ *       P1 accepted by user 06:22: in-car pocket occlusion can now judge LEFT (inner handle opens).
  *   (c) absence (>= PI_NO_SAMPLE_GAP without PI samples, no link) + motion fresh,
  *       only with presence memory (FK IN_USE persisted)          -> absenceLeft
  *
- * Not leave: continuous in-car presence (strong link), lock 1->2 callback, driving auto-lock,
- * old 3-min timeout, silence, no-sample alone.
+ * Not leave: strong in-car link, lock 1->2 callback, driving auto-lock, old 3-min timeout, silence,
+ * no-sample alone; FK != IN_USE (e.g. a far weak link that never unlocked) never enters this rule.
  *
  * Why (observation basis):
- *   - 23:22 in car (powered, AUTH, LINK -85..-90, motion, weak 55+): the link just re-authed at -85,
- *     same-link baseline -85 -> drop only ~2-5 dB < dropDb (10 for U=-70/L=-78) -> NOT LEFT;
- *   - 21:58/22:03: LINK -62..-70 for 3 min inside the car; real walk-away later drops >= 20 dB;
- *   - MOD reference: exit=enter-10, quiet 60 s after unlock, gap 30 s.
- * Threshold note (red line: derive from UNLOCK_FIRE/LOCK_FIRE):
- *   dropDb = max(8, |U - L| + 2). Anchors allow L in [U-17, U-7], so dropDb is 10..19 dB.
+ *   - 21:58/22:03: LINK -62..-70 for 3 min inside the car (above LOCK_FIRE -78 -> no weak streak);
+ *     real walk-away later drops to <= LOCK_FIRE and stays there;
+ *   - 05:33 / 05:50 / 07:06 drives: weak range -78..-92 for 20+ s while the link is still alive;
+ *   - MOD reference: exit = enter - 10, short trend (3 of last 10 frames non-rising, span >= 2 s),
+ *     quiet 30 s after unlock, speed > 2 km/h / power gear gate, gap 30 s.
  */
 public final class LeftRules {
     /**
@@ -65,31 +66,6 @@ public final class LeftRules {
 
     private LeftRules() { }
 
-    /** Minimum drop from the same-link drop reference (derived from the U/L span). */
-    public static int dropDb(Thresholds th) {
-        int span = Math.abs(th.unlockFire - th.lockFire);
-        return Math.max(8, span + 2);
-    }
-
-    /**
-     * v0.21.2 (07:03 drive): running peak of linkMed while IN_USE in the current auth session.
-     * Callers feed only samples that arrived while FK == IN_USE; -127 (no sample) is ignored.
-     */
-    public static int nextPeakMed(int peakMed, int med) {
-        if (med <= -127) return peakMed;
-        return Math.max(peakMed, med);
-    }
-
-    /**
-     * v0.21.2: drop reference for weak-based leave = max(session baseline (first LINK sample after
-     * AUTH), IN_USE peak linkMed). Why: CDM can wake early so AUTH lands mid-approach at a weak RSSI
-     * (07:03: baseline -87, in-car median peaked -55); dropping dropDb from -87 requires med <= -96,
-     * which never happens (link died at -92) -> leave was never judged while the link was alive.
-     */
-    public static int dropRef(int baseline, int peakMed) {
-        return Math.max(baseline, peakMed);
-    }
-
     public static long quietUntil(long lastUnlockAckAt, long lastAuthAt) {
         long ref = Math.max(lastUnlockAckAt, lastAuthAt);
         return ref > 0 ? ref + QUIET_AFTER_USE_MS : 0L;
@@ -98,7 +74,9 @@ public final class LeftRules {
     /**
      * Step-type motion that happened AFTER the unlock reference time and is still fresh.
      * Prevents false leave right after unlock when approach steps are still within 120 s but the
-     * user is sitting in the car with the phone occluded (weak pocket signal, drop from baseline).
+     * user is sitting in the car with the phone occluded (pocket weak signal).
+     * v0.21.3 (B): kept — it blocks the most common "unlock at the door then sit down, no new steps"
+     * pocket-occlusion case and does not affect the 05:33/05:50/07:06 drives (all have steps after ack).
      */
     public static boolean stepsMotionAfterAck(long lastStepsAt, long ackRef, long now) {
         if (lastStepsAt <= 0 || ackRef <= 0) return false;
@@ -106,18 +84,28 @@ public final class LeftRules {
     }
 
     /**
-     * (b) weak + same-link drop + dwell + quiet + steps-after-ack (R-1: sig-motion no longer counts;
+     * (b) weak absolute line + dwell + quiet + steps-after-ack (R-1: sig-motion no longer counts;
      * generic motionFresh is not enough for the weak path because approach steps stay fresh 120 s).
+     * v0.21.3 (B): no baseline/drop parameter — only 3 frames <= LOCK_FIRE & med <= LOCK_FIRE.
      */
-    public static boolean weakLeftAllowed(int weakStreak, int linkMed, int dropRef,
+    public static boolean weakLeftAllowed(int weakStreak, int linkMed,
                                           long weakSinceAt, long now, boolean stepsMotionAfterAck,
                                           long quietUntil, Thresholds th) {
         if (weakStreak < 3 || linkMed > th.lockFire) return false;
-        if (dropRef <= -127 || linkMed <= -127) return false;
-        if (dropRef - linkMed < dropDb(th)) return false;
+        if (linkMed <= -127) return false;
         if (weakSinceAt <= 0 || now - weakSinceAt < WEAK_MIN_DWELL_MS) return false;
         if (now < quietUntil) return false;
         return stepsMotionAfterAck;
+    }
+
+    /**
+     * v0.21.3 (B): speed gate for the LEFT-initiated lock flow (MOD parity: speed > 2 km/h does not
+     * lock). Only blocks the G-side 9002 send of the LEFT flow; the manual lock button is never
+     * blocked; unknown speed (speedVeto=false) always passes. When blocked: FK stays LEFT_OBSERVED,
+     * the pending alert is retained, no 9002 is sent.
+     */
+    public static boolean leftLockSpeedAllowed(boolean leftFlow, boolean speedVeto) {
+        return !(leftFlow && speedVeto);
     }
 
     /**
