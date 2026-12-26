@@ -2,6 +2,33 @@
 
 版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。自 2026-12-27 06:55 起：**每次行为/代码改动的构建都升 patch 版本**（0.21.0 → 0.21.1 → 0.21.2 …），versionCode 与模块版本同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**。
 
+## v0.21.2 — 2026-12-27
+
+> **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。修 0.21.1 在 07:03–07:07 实车暴露的阻塞级 #2：离开上锁的 drop 参考钉在 AUTH 后第一帧（-87），走远时永远够不到 `-96`，链路存活时判不出 LEFT，断链后只能 relink（302）→ 未上锁。
+
+### 修复
+
+- **drop 参考改为本次会话 IN_USE 期间的最高 linkMed**：`dropRef = max(会话基线, IN_USE 峰值 linkMed)`。新增 `LeftRules.nextPeakMed(peakMed, med)` / `LeftRules.dropRef(baseline, peakMed)`；`GuardEngine` 新增字段 `mInUsePeakMed`（AUTH_OK 与总开关时重置为 -127；只在 `FK == IN_USE` 的 LINK 样本上用 `med` 更新；`weakLeftAllowed` 的参数语义由 baseline 改为 dropRef）。其余离开条件一律不动：weakStreak ≥3、med ≤ `LOCK_FIRE`、`dropRef - med ≥ dropDb(U,L)`、弱持续 ≥5 s、quiet 20 s（max(解锁 ack, 鉴权) 之后）、解锁 ack 之后且新鲜的步数型运动（≤120 s）、断链宽限与 (c) 规则均不变。
+- **根因**：07:03:39.698 AUTH（CDM 提前触发，AUTH 落在半路，首帧 RSSI -87）→ 07:03:49.575 解锁成功进 IN_USE，车内 med 峰值 -55；`weakLeftAllowed` 要求 `baseline - med ≥ dropDb(9)`（07:03 实车锚点 U=-70 / L=-77），baseline=-87 需 med ≤ -96，实际最低只到 -92 → 07:06:17 起的弱段永不成立；07:06:45.302 断链 → 07:07:01.220 15 s 宽限到期按 `pre-loss weak` 判 LEFT，但已无链路 → relink 302 → 07:07:16 告警，未锁（`rt_fk=2`、`rt_last_lock=1`、`rt_last_lock_cmd_wall=0`）。与 06:25「AUTH 太早→快照过期」对称（「AUTH 太早→baseline 太弱」）。
+- **回放（host 单测）**：① 07:06 现场：dropRef = max(-87, -55) = -55，弱自 07:06:17.359 起，步数 07:06:14.651 → **07:06:22.516**（med -85，dwell 5.16 s，drop 30 ≥ 9，quiet 已过，stepsAge 7.9 s）判 LEFT 并发 9002，距断链（07:06:45.302）余 22.8 s；旧规则（baseline -87）即使到最低 med -92（drop 5 < 9）也永不成立；② 05:50 仍 05:50:49（dropRef -54，quiet 门槛不变）；③ 05:33 仍 05:33:27（dropRef -60）；④ 23:22 车内（全程弱 -85，峰值 = 基线 -85，drop 2 < 10）不判；⑤ 21:58 车内（-62~-70，peak -62，drop 6 < 10 且 med > LOCK_FIRE 不形成弱段）不判。
+- **已知行为（P1 影响面扩大，06:22 已接受为不阻塞）**：drop 参考变高后，车内「强信号峰值 → 口袋遮挡弱信号（≤ LOCK_FIRE 且相对峰值下降 ≥ dropDb）+ 解锁后步数」更易满足弱段条件；锁车后车内拉内把手可机械解锁，非安全事故（连续弱段需 ≥5 s、quiet 20 s，且 5 分钟内不开启新 LEFT 周期）。是否收紧（例如要求弱段在峰值后 N 秒才开始、或峰值回落后再计入）留给后续版本；本轮按最小改动执行。
+- **日志**：`LEFT evidence (...): ... baseline=... peak=... dropRef=...`；weak 证据串带 `dropRef=... baseline=... peak=... med=...`；调试信息加 `base=... peak=...`。
+
+### 0.21.1 实测记录（2026-12-27 07:03–07:07，小米 13，`<LOCAL>/mi13_guard_0706.log`）
+
+- 解锁：07:03:24 `bindService` false → 07:03:25 `am start-foreground-service ok`（root 兜底 OK）；07:03:39.698 AUTH；07:03:48.910 `UNLOCK guard ok (fast) snapshotAge=8590ms` → 9001 result=1 → 07:03:49.575 IN_USE。**`UNLOCK wait snapshot` 0 条：主修（WAIT_SNAPSHOT→LOCKSTATE 刷新）本次未被触发，仍需实车（远处多等 15–20 s 再到门口，确保 snapshotAge > 10 s）。**
+- 车内 1–2 分钟（07:04:04–07:06:04 `powerGear=3` 上电、172 样本、med 峰值 -55）、车内 -44~-70 始终未误判 LEFT。
+- 离开：07:06:14.651 steps+10 → 07:06:17.359 起弱信号（-78 → -92）→ 07:06:45.302 断链 → 07:07:01.220 LEFT（无链路）→ relink 302 → 07:07:16.321 告警，未上锁（根因见上）。
+- 模块：07:06:54/59 `HELLO modver=0.21.1`（BYD 进程已自然重启换新模块）；07:03:24–25 的 root 兜底成功。
+
+### 版本与验证
+
+- 版本：`0.21.2` / `versionCode 2102` / 模块 `0.21.2`（`MODVER="0.21.2"`，模块代码相对 0.21.1 无变化）。
+- 单测：host **662 PASS / 0 FAIL**（639 → +23：`nextPeakMed`/`dropRef` 规则 + 07:06 现场回放 ①–⑤ + 05:50/05:33 新 dropRef 回放）；hygiene 0。
+- APK：debug `<LOCAL>/ProxGuard-v0.21.2-dbg.apk` 127,441 B `sha256 a2082a9a19bf176013f6c8d886b12aedcb55b79426f26e38992027a78c3b2aaa`；release `<LOCAL>/ProxGuard-v0.21.2-release.apk` 123,345 B `sha256 c63e82ca480d238919afed39f1f3d08636045e5cb3690eb587353508dc34d4a4`（`<LOCAL>/ProxGuard-v0.21.2.apk`、`<WORKSPACE>/ProxGuard-v0.21.2.apk` 同文件）。release dex 无 `dbg_send_probe`/`CTL(debug)`/`force-stop`/`am start -n`/`SeaLaunchActivity`/`no_root_fallback`/`anchor_preheat`/`fgs_window_on_pull`/`GuardFgsService`/`useRoot` 与 debug 探针串，含 `UNLOCK wait snapshot`、`engine init v=`、`dropRef=`、`peak=`、`0.21.2`。
+- 安装：小米 13 0.21.2-release（`versionCode=2102 versionName=0.21.2`，`engine init v=0.21.2 enabled=true fk=LEFT_OBSERVED armed=false state=IDLE lastLock=1`）；一加 3T 0.21.2-dbg（`versionCode=2102 versionName=0.21.2`，`engine init v=0.21.2 ... fk=LEFT_OBSERVED ... lastLock=1`）。
+- 待实车（发版前必须）：a) 离开上锁全链：解锁→车内→走远 5–10 s 后应见 `LEFT evidence (weak+drop(XXdB>=9)+steps-after-ack (dropRef=... baseline=... peak=... med=...))` → 9002 result=1 → `rt_last_lock=2`，且无新 DISCONNECT（link 仍活时发出）；b) 解锁快照主修：远处多等 15–20 s 再到门口 → `UNLOCK wait snapshot -> LOCKSTATE (1/4)` → `LOCK` 回执 → `UNLOCK snapshot refreshed (lock=2 ...) -> re-evaluate` → `UNLOCK guard ok (snapshot)`；c) 车内坐 1–2 分钟不判 LEFT；d) 可选关 root 看 no-root tail；实机 UI 走查 8 条；车边/耗电/CarCondition/官方锁来源；全过后发 v0.21.2 Release。
+
 ## v0.21.1 — 2026-12-27
 
 > **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。本版 = 原 v0.21.0 的未发布内容（v0.21.0 从未发布，被本版取代）+ 06:25 解锁快照修复 + P2–P4，即 `07340fc` 的完整状态；版本号补齐轮只改版本显示/校验与 `engine init` 日志的 `v=` 字段，**代码逻辑不变**。
