@@ -1,8 +1,58 @@
 # Changelog
 
-版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。
+版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。自 2026-12-27 06:55 起：**每次行为/代码改动的构建都升 patch 版本**（0.21.0 → 0.21.1 → 0.21.2 …），versionCode 与模块版本同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**。
 
-## v0.21.0 — 2026-12-27
+## v0.21.1 — 2026-12-27
+
+> **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。本版 = 原 v0.21.0 的未发布内容（v0.21.0 从未发布，被本版取代）+ 06:25 解锁快照修复 + P2–P4，即 `07340fc` 的完整状态；版本号补齐轮只改版本显示/校验与 `engine init` 日志的 `v=` 字段，**代码逻辑不变**。
+
+### 行为变化（请先读）
+
+- **事实态 FK**：`UNKNOWN / IN_USE / LEFT_OBSERVED`，持久化到 `rt_fk`（旧版升级/新装默认 `UNKNOWN`）。解锁成功或连接后见 `lock=1` → `IN_USE`；真实离开证据 → `LEFT_OBSERVED`；**3 分钟超时、100 秒静默、无样本、自动回锁/行驶落锁都不会改变事实态或重新武装**（删除 silence re-arm 与 `LEFT_PI` 重武装）。
+- **解锁守卫**：必须满足事实态可接近 + 先有「远→近」轨迹（弱样本/链路丢失后，连续 ≥2 条 PI 样本达到 `CONNECT_GATE`，或 LINK 快/普通档多帧）+ 当前会话的新鲜车况/锁态快照 + `lock==2`；`lock==1` 直接进入 `IN_USE` 不再发 9001。单条强样本（含 `BREAK_STRONG`）不再直接触发解锁/拉起。**不把「未上电」作为解锁条件**。
+- **解锁快照刷新（06:25 阻塞修复）**：AUTH 后 `LOCK(auto)` 只在 ~40 ms 来一次，若到门口晚于 AUTH+10 s 旧逻辑 `ACT_WAIT_SNAPSHOT` 静默死等。现在 `WAIT_SNAPSHOT`/`LOCK_UNKNOWN` 时限频（1.8 s 间隔、每次接近最多 4 次）主动发 `LOCKSTATE`，回执刷新快照后立即复判（lock=2 → 9001；lock=1 → 直接进 IN_USE 不发 9001）；已发 9001 后不再查询；日志 `UNLOCK wait snapshot -> LOCKSTATE (n/4) ...` / `UNLOCK snapshot refreshed ...`。LAUNCHED 120 s hold 若近 15 s 因快照阻塞则续期（最多 2×60 s）。CDM 仍 present 但 appeared 超 120 s 时，motion 可重触发一次（冷却 90 s）。
+- **离开判定（不依赖上电；06:05 收尾修正）**：① IN_USE 链路断开给 15 s 重连宽限（引擎重启恢复 30 s；重连成功取消 LEFT 保持 IN_USE）；宽限后无断链前弱趋势时要求**步数型运动**（行驶中 sig-motion 不算离开）；② 链路连续 3 帧 ≤ `LOCK_FIRE` + 相对同一链路基线下降 ≥ `max(8, |U-L|+2)` dB + 弱持续 ≥5 s + **解锁/鉴权后静默 20 秒**（原 60 秒会等到断链之后才判定，锁指令发不出去）+ **解锁 ack 之后出现且仍新鲜（≤120 秒）的步数型运动**；满足即**在链路存活时当场判定并发送 9002**；断链路径与弱信号路径共用同一静默期；③ 无样本 ≥5 分钟 + 步数型运动 + 存在在场记忆（`IN_USE`），仅非重启场景；车内弱信号或仅接近时步数不算离开。`LEFT_OBSERVED` 后在任何状态都可发起上锁（含引擎重启恢复的 `IN_USE`）。
+- **连接与链路**：解锁后保持链路；**除用户手动「断开」/总开关外，不再自动发送 DISCONNECT**（上锁成功/释放只发 `RSSI_STOP` 并解绑）；删除 G 的 10 秒让路与模块的 10 秒 `requestConnect` 串行化跳过；连接失败不再进入 30 秒 COOLDOWN，退避只节流重试、不阻塞解锁/上锁。
+- **上锁与车况**：手动「上锁」按钮在非 IN_USE 时**不改变事实态**（并清空接近轨迹）；自动回锁/行驶落锁/实体钥匙锁车只记录，不再触发 `manual_lock`；官方 App 发送的 9002 回执只记录不改事实态；手动「上锁」按钮走完整锁流程并处理回执。成功上锁后若车况显示仍在上电/未熄火（`powerGear=3` 或 `readyLight>0` 且 `powerGear` 未知），通过 `proxguard_alert` 通知提醒手动下电；**不自动下电**。`gear_not_off(44)`/`conflict(66)`/`doorStates` 提醒沿用 v0.20.0。
+- **CDM**：`onDeviceAppeared` 只作唤醒提示；未武装（非 `LEFT_OBSERVED` / 无轨迹 / `IN_USE`）时仅记日志，不进入 NEAR、不拉起官方 App。CDM 失败计数/退避不因 motion/IDLE 清零（仅解锁成功或真实离开清零）：退避 30/60/120/240/300/600 s（上限 10 分钟），连续失败后暂停、仅允许距上次尝试 ≥3 分钟的单次运动探测，抑制居家白拉起。
+- **省电空闲**：`ARMED` 且无 link/session 时连续 90 秒（60–120 s 窗口）无 PI 样本 → 停扫回 `IDLE`（仅省电，不改事实态、不判离开；下次 motion 再唤醒）；`IDLE` 时 `armed` 恒为 false，空闲时清除 backoff/lock/unlock/pending 等运行时残留。
+- **版本号规则（2026-12-27 06:55 起）**：每次行为/代码改动的构建都升 patch 版本（0.21.0 → 0.21.1 → 0.21.2 …），`versionCode = major*10000 + minor*100 + patch` 同步（2101、2102…），模块 `MODVER` 同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**，未通过不发布。
+
+### UI / 交互（R-1~R-8）
+
+- **首屏结构**：中文状态摘要（未启用 / 已启用 · 待命中 / 用车中 / 用车中（正在重连）/ 连接中 / 已离开 / 稍后重试）+ 唯一主开关「启用守候」（两行式）+ 运行环境行（root 自动检测结果 +「重新检测」）；内部词（armed / FK / derived / raw 键）撤出主界面，原始状态只在「调试信息（原始状态）」折叠和日志里。
+- **开始使用前清单（3 步）**：① 系统权限（5 项，已授权 n/5 或已完成 ✓ +「去授权」）；② 关联车辆（必须，未完成时点「启用守候」会弹「需要先关联车辆」并保持关闭；已启用后若系统关联丢失，顶部黄色横幅提示 +「重新关联」）；③ 后台保活（可检测项状态 +「应用设置」按钮；自启动/后台弹出界面无法自动检测）。权限自动申请只在首次启动弹一次，「去授权」只申请缺失项，永久拒绝时引导到应用设置；CDM 状态文案全中文且不显示完整 MAC；系统不支持 CDM 时注明。
+- **诊断与日志单独一区**：日志级别设置行点开 radio 单选对话框（标准（推荐）/详细/精简 + 脚注 usage 7 天全量）；导出诊断包 / 复制日志 / 清空日志（带确认）；调试信息折叠。
+- **高级（实验性）折叠**（默认收起）：只保留 PI 兜底；旧的预热与提速窗开关及其引擎/服务/扫描代码整链删除（移除 `GuardFgsService`、`FGS_WINDOW_MS` 等）；手动控制按钮改名「连接 / 解锁 / 上锁 / 断开连接 / 查询锁态」。
+- **阈值区**：主界面只保留「靠近解锁（dBm）」「离开上锁（dBm）」两个输入 + 两行方向说明（靠近解锁：越负越灵敏；离开上锁：越接近 0 越早锁）+ 差值 7～17（常用 8～10；差 15 也可以）+ 内联短错误（如「上锁阈值应比解锁阈值低 7～17：当前解锁 -70，上锁应在 -87 到 -77 之间（未应用）」）+「应用」「恢复推荐值」按钮；不显示派生值/公式/内部键。
+- **root 自动探测节流与只提示流程**：自动探测（init/回到前台）30 秒冷却；上次结果为无 root/拒绝/超时后不再自动重试，只在「重新检测」或启用守候时再探测。**检测结果不决定是否使用 root 方式**：先后台绑定官方服务（无需 root），失败再尝试 root 执行 `am start-foreground-service` 或 `pidof` 诊断；`su` 超时 2 秒、单候选 `su -c id`、失败结果本进程缓存、「重新检测」清缓存；root 不可用统一按「无 root」收尾（只记 info、不写 lastError、`state=NO` 仅作提示）；`pidof` 退出码 1 仍按「进程未运行」正常处理。旧手动 root 开关与 `no_root_fallback` 不再读取也不迁移。
+
+### 新增与改进
+
+- **车况读取**：读取模块 `LOCK` 事件 extras（`powerGear/readyLight/carStatus/desc`，可选 `speedKmh` 预留接口）并写入日志/状态；车速 >2 km/h 时禁止解锁（取不到速度时未知放行）。
+- **日志**：三级切换（标准（默认/推荐）/ 详细 / 精简，Radio 单选对话框；`usage-yyyyMMdd.log` 始终保留 7 天全量事件+5 秒快照）；`guard.log` 改为 512 KB 分片滚动（保留最近 7 片）；解锁否决原因、FK 转换证据、离开证据快照、上锁提醒原因均写入日志；`engine init` 行加应用版本（`engine init v=0.21.1 enabled=...`）。
+- **诊断包导出**：App 内一键生成 zip（版本/锚点/派生值/开关/状态、`guard*.log`、usage、尽力读取的模块 logcat/LSPosed 日志尾部），MAC 仅保留尾 4 位、IPv4 打码，通过系统分享面板导出；默认只打包最近 3 天 usage（设备内保留 7 天全量）。
+- **有界补锁**：离开后上锁未确认（非电源挡位/冲突原因）且链路恢复、锁态仍为未锁时，允许 1 次补锁（≥60 秒冷却）；距上次离开 ≥5 分钟的新离开证据可开启新一轮离开+上锁。
+- **模块**：版本 `0.21.1`（`MODVER="0.21.1"`）；移除官方 App `requestConnect` 串行化跳过；debug 构建独有只读出站帧探针（`BleMgr.send/sendV2`，默认关，`CMD dbg_send_probe` 开关；release 构建不含 `dbg_send_probe`/探针日志字符串与钩子，仅保留空 no-op stub 类型）。BYD App 进程未重启前 `HELLO` 仍可能显示旧 `modver`（不 force-stop 官方 App）。
+
+### 06:20 复核小项（P1–P4）
+
+- **P1（已知行为，不阻塞发版，维持现状）**：`stepsMotionAfterAck` 认「解锁 ack 之后且 ≤120 s」的步数运动，因此解锁后在车内挪动（拉内把手等）可能先留下步数、再被弱信号判为 LEFT；锁车后车内拉内把手可机械解锁，非安全事故（5 分钟内 `newLeftCycleAllowed` 不成立，可能漏锁一次）。评审 06:22 明确**不改** `stepsMotionAfterAck`（改成「弱段开始之后的步数」会使 05:33 判出推迟到 05:33:40、距断链仅 6.8 s，更脆）；可选优化仅在用户明确要求时做。docs/14 X1 的护栏表述已按事实改写。
+- **P2**：`SESSION LOST` 与 `onScanFail` 在 `state==IDLE && fk!=IN_USE` 时降为 info（`(idle, info only)`），消除重装后 ~30 s 一次的 W 噪声。
+- **P3**：仅显式 `detectRoot`（manual/enable）清 `RootShell` 失败缓存；`detectRootAuto`（init/前台 30 s 冷却重探）不清。
+- **P4**：`doAmStart` 返回 boolean（早退=false），`relinkStep` 用返回值计真实发送次数。
+
+### 版本与验证
+
+- 版本：`0.21.1` / `versionCode 2101` / 模块 `0.21.1`（`AndroidManifest`、`build.sh` 默认、`<LOCAL>/build_v021.py`、`BydProxModule.MODVER` 同步）。
+- 单测：host **639 PASS / 0 FAIL**（含五场日志回放、03:22 追加回归、03:45/03:59 复核、UI 文案、root 检测、R-8、06:05 收尾与 06:25 解锁快照回放）；`hygiene_check.sh` 0 hits。
+- APK：debug `<LOCAL>/ProxGuard-v0.21.1-dbg.apk` 127,441 B `sha256 1bbba0d8920f342ead05ca55fef6e197e532ed0ba92ae0e2de4f178c9f731f7d`；release `<LOCAL>/ProxGuard-v0.21.1-release.apk` 123,345 B `sha256 db20853981210fb5e8501c65cf4d8f9cfbe11f5e8d64e464c87030c6dc96582f`（`<LOCAL>/ProxGuard-v0.21.1.apk`、`<WORKSPACE>/ProxGuard-v0.21.1.apk` 同文件）。release dex 无 `dbg_send_probe`/`CTL(debug)`/`force-stop`/`am start -n`/`SeaLaunchActivity`/`no_root_fallback`/`anchor_preheat`/`fgs_window_on_pull`/`GuardFgsService`/`useRoot` 与 debug 探针串，含 `UNLOCK wait snapshot`、`engine init v=`、`0.21.1`。
+- 安装：小米 13 已装 0.21.1-release（versionCode 2101 / versionName 0.21.1，`engine init v=0.21.1 enabled=true fk=LEFT_OBSERVED armed=false state=IDLE lastLock=2`）；一加 3T 已装 0.21.1-dbg（versionCode 2101 / versionName 0.21.1，`engine init v=0.21.1 ... fk=LEFT_OBSERVED ... lastLock=1`）。
+- 待实车复测（发版前必须）：a) 走动中触发连接、过 10 s 到门口 → `UNLOCK wait snapshot -> LOCKSTATE (1/4)` → `LOCK` 回执 → `UNLOCK snapshot refreshed` → `UNLOCK guard ok (snapshot)` → 9001；b) 到门口正好 AUTH → 直接 `UNLOCK guard ok (fast)` 不查询；c) 离开上锁 quiet 20 s；d) 车内坐 1–2 分钟不判 LEFT；e) 可选关 root 看 no-root tail。另：实机 UI 走查 8 条、车边/耗电/CarCondition/官方锁来源。
+
+## v0.21.0 — 2026-12-27（未发布，被 v0.21.1 取代）
+
+> 本版从未发布 GitHub Release；其全部改动已并入 v0.21.1（见上节），以下为当时的逐条记录，保留作过程档案。
 
 以「事实账本」替换旧的 armed/超时模型，修复 2026-12-26 晚车边/房间内日志暴露的误解锁、离开不上锁、白拉起与主动断链问题；同版补齐日志/诊断/锚点校验等交付项。
 
