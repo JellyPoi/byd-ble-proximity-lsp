@@ -78,7 +78,8 @@ public final class DiagExport {
             // Best-effort module logs (require root; the LSPosed module logs via XposedBridge/VectorLegacyBridge)
             String mod = runSu("logcat -d -t 4000 | grep -E 'BydProxMod|ProxGuard' | tail -n 1200");
             if (mod != null && mod.length() > 0) putText(zos, "module_logcat.txt", mod);
-            String lsp = runSu("f=$(ls -t /data/adb/lspd/log/* 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 1500 \"$f\"");
+            // LSPosed log may contain other apps/modules -> only keep lines from our module tag (BydProxMod)
+            String lsp = runSu("for f in $(ls -t /data/adb/lspd/log/* 2>/dev/null | head -3); do grep -h BydProxMod \"$f\"; done | tail -n 1500");
             if (lsp != null && lsp.length() > 0) putText(zos, "lsposed_log_tail.txt", lsp);
         } finally {
             try { zos.close(); } catch (Throwable t) { }
