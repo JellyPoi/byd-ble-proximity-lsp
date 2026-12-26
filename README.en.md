@@ -20,6 +20,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - **Background operation**: a persistent foreground service keeps the companion app alive across screen-off/background; the official app is never force-stopped or brought to the foreground.
 - **HyperOS (Xiaomi) adaptation**: because HyperOS suspends third-party BLE scans while the screen is off, discovery uses CompanionDeviceManager presence events gated by recent motion (within 120 s). If the system blocks starting the official app's service via `bindService`, it falls back to starting the service as root, and the module injects into the restarted process.
 - **Tunable thresholds**: unlock/lock RSSI anchors are adjustable in the companion app's settings to fit your car and occlusion conditions.
+- **Manual control & usage log**: Connect / Unlock / Lock / Disconnect / Query lock state buttons in the app (requires the module injected and session alive); local usage log for observation and troubleshooting.
 
 ## How It Works
 
@@ -51,13 +52,32 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 
 1. **Download** `ProxGuard-v0.20.0.apk` (release build; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
 2. **Install & enable the module**: install the APK → open the LSPosed manager → enable the **ProxGuard** module → check the official app (`com.byd.aeri.caranywhere`) in its scope → restart the official app (or reboot).
-3. **Configure the companion app**: open ProxGuard:
-   - Grant Bluetooth (Nearby devices / scan / connect), notifications, and activity-recognition/step permissions;
-   - Follow the battery guidance: ignore battery optimization, unrestricted background, **Autostart** (menu varies by vendor ROM);
-   - Tap "Associate vehicle" (CompanionDeviceManager system dialog), pick the car's Bluetooth device and confirm;
+3. **Configure the companion app (first-time setup)**: open ProxGuard:
+   - Allow the **5 runtime permission popups**: Bluetooth scan (Nearby devices), Bluetooth connect, location, activity recognition/steps, and notifications (some ROMs split them into two dialogs);
+   - Tap "Associate vehicle" → pick the car's Bluetooth device in the CompanionDeviceManager system dialog and confirm;
+   - **Configure these manually in system settings** (current version shows **no battery-optimization popup and no setup guide**):
+     - Battery policy "Unrestricted" / ignore battery optimization: Xiaomi: Settings → Apps → Manage apps → ProxGuard → Battery saver → "Unrestricted"; AOSP-like: Settings → Apps → ProxGuard → Battery → Unrestricted;
+     - Enable "Autostart" (Xiaomi: Manage apps → ProxGuard → Autostart; other ROMs under Autostart / background management);
+     - If your ROM has "Background pop-up / overlay" switches, allow as needed;
    - Turn on the master switch "Enable guard"; a persistent notification appears when it is running.
 4. **Use**: keep the official app logged in and use it normally; approach the car to unlock, walk away to lock. If you get a "lock unconfirmed" or "locked, door open" alert, check the car manually.
 5. **Uninstall / rollback**: turn off the master switch → uninstall ProxGuard → disable the module in LSPosed → the official app returns to stock behavior. No system files or official app files are modified; uninstalling the app is sufficient to revert (any companion association can be removed in system settings or the app).
+
+## Permissions & System Settings
+
+| Item | How | If denied |
+|---|---|---|
+| Bluetooth scan (Nearby devices) | System popup on first launch | Cannot discover the car's advertisement / scan; approach unlock fails |
+| Bluetooth connect | System popup on first launch | Cannot bind/connect the official service and car; feature unusable |
+| Location (precise) | System popup on first launch (also required by Android 12+ BLE scanning) | System may withhold scan results; car not discovered |
+| Activity recognition / steps | System popup on first launch | Motion gate ineffective: no step-based re-arm; HyperOS screen-off CDM triggering affected |
+| Notifications | System popup on first launch (Android 13+) | Persistent guard notification and "lock unconfirmed / door open" alerts not visible (background may still work, but no alerts) |
+| Associate vehicle (CDM) | Tap "Associate vehicle" in the app → pick the car's Bluetooth device in the system dialog and confirm | No system device-presence events while screen is off; HyperOS screen-off approach unlock cannot trigger (screen-on scanning may still work) |
+| Battery policy "Unrestricted" / ignore battery optimization | **Manual system settings** (no popup / no guide in current version) | Background may be restricted or killed; screen-off guard / background bring-up of official service unstable |
+| Autostart | **Manual system settings** (Xiaomi and similar ROMs) | Background may be blocked; cold-starting the official service may fail (even when enabled on HyperOS it may still be rejected; root fallback applies) |
+| Background pop-up / overlay (if ROM has it) | **Manual system settings** (ROM-dependent) | May affect background wake-up or notification display (possible) |
+
+> Note: v0.20.0 only shows the 5 runtime permission popups above plus the "Associate vehicle" system dialog when opening the app. **Battery policy "Unrestricted", Autostart and background pop-up are NOT prompted by the app and must be set manually in system settings.** A battery-optimization popup and a manual setup guide are planned for a future version.
 
 ## Risks & Disclaimer
 
