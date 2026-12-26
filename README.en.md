@@ -3,6 +3,8 @@
 # BYD BLE Key "Auto Unlock / Auto Lock" — LSPosed Module + Companion App (Unofficial Research)
 
 > **Version v0.21.0** · Unofficial project, not affiliated with BYD. For research and personal use only on your own vehicle and devices.
+>
+> **Release status**: v0.21.0 is still under real-world verification and has **not been published as a GitHub Release yet**; the current Release is v0.20.0 (`ProxGuard-v0.20.0.apk`). v0.21.0 will be published after verification and this note updated.
 
 ## Read Before Installing
 
@@ -31,7 +33,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - **Tunable thresholds**: unlock/lock RSSI anchors are adjustable in the companion app's settings to fit your car and occlusion conditions.
 - **Manual control & usage log**: Connect / Unlock / Lock / Disconnect / Query lock state buttons in the app (requires the module injected and session alive); local usage log for observation and troubleshooting.
 - **v0.21.0 fact state & false-trigger guards**: a persisted fact state (UNKNOWN / IN_USE / LEFT_OBSERVED) replaces timeout-based arming — the link is kept after unlock, and the 3-minute timeout / silence / no-sample events no longer end observation; approach unlock needs a far→near trajectory (a single strong sample never triggers); after a successful leave-lock the app only stops monitoring and unbinds (it no longer sends DISCONNECT to the official app); automatic/driving relock is not treated as leaving; if the car is still powered after locking, a notification asks you to power off manually (**no automatic power-off**).
-- **Logging & diagnostics**: three log levels (detail / daily / compact, full usage kept 7 days); segmented `guard.log` rotation (no full delete); one-tap redacted diagnostic zip (logs, best-effort module logcat/LSPosed log, config and version).
+- **Logging & diagnostics**: three log levels (detail / daily / compact, full usage kept 7 days); segmented `guard.log` rotation (no full delete); one-tap redacted diagnostic zip (logs, best-effort module logcat/LSPosed log, config and version; includes the latest 3 days of usage while the device keeps 7 days).
 
 ## How It Works
 
@@ -64,7 +66,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 
 > Prerequisites: rooted device, working LSPosed (Zygisk / Vector or similar), **ProxGuard's root request allowed in your root manager** (needed for cold start on HyperOS; may need re-granting after reinstall/update), official BYD app 9.19.0 installed and logged in to your vehicle, and an environment where the official app process can be injected (hide root and injection from it as appropriate for your setup).
 
-1. **Download** `ProxGuard-v0.21.0.apk` (release build; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
+1. **Download** the latest published release (currently `ProxGuard-v0.20.0.apk`; v0.21.0 will be published after verification; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
 2. **Install & enable the module**: install the APK → open the LSPosed manager → enable the **ProxGuard** module → check the official app (`com.byd.aeri.caranywhere`) in its scope → restart the official app (or reboot). Then allow ProxGuard's root request in your root manager (Magisk / KernelSU / APatch).
 3. **Configure the companion app (first-time setup)**: open ProxGuard:
    - Allow the **5 runtime permission popups**: Bluetooth scan (Nearby devices), Bluetooth connect, location, activity recognition/steps, and notifications (some ROMs split them into two dialogs);
