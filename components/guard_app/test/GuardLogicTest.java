@@ -1029,6 +1029,89 @@ public final class GuardLogicTest {
         check("R-5 pidof exit 1 = process not running (root fine), NOT no-root",
                 !RootRules.pidofRootUnavailable(1) && !RootRules.pidofRootUnavailable(0));
 
+        // ---- v0.21.0 blocking fix (06:25 drive): unlock snapshot refresh + stale CDM retrigger + hold extend ----
+        // ① 06:25 replay: AUTH 06:25:51.805, LOCK(auto) 06:25:51.845, user arrives 06:26:17 (-61) / 06:26:19 (-59):
+        //    snapshot is 27+ s stale -> WAIT_SNAPSHOT (was silent dead-wait) -> LOCKSTATE query #1 -> lock=2 reply
+        //    refreshes snapshot -> next decide ACT_UNLOCK (9001); lock=1 reply -> ALREADY_UNLOCKED (IN_USE, no 9001).
+        long auth0625 = 0L;
+        long lockAuto0625 = 45L; // +45 ms
+        long arrive0625 = 27500L; // 06:26:19.3 - 06:25:51.8
+        boolean freshAtArrive = (arrive0625 - lockAuto0625) <= Thresholds.LOCK_FRESH_MS;
+        check("06:25 snapshot at arrival is stale", !freshAtArrive);
+        eq("06:25 stale snapshot -> WAIT_SNAPSHOT",
+                UnlockRules.decide(true, true, freshAtArrive, 2, false, false, false), UnlockRules.ACT_WAIT_SNAPSHOT);
+        check("06:25 snapshot action triggers query", UnlockRules.isSnapshotAction(UnlockRules.ACT_WAIT_SNAPSHOT));
+        check("06:25 first LOCKSTATE query allowed", UnlockRules.snapshotQueryAllowed(arrive0625, 0L, 0));
+        long snapReplyAt = arrive0625 + 150L; // +150 ms reply
+        boolean freshAfterReply = (snapReplyAt - snapReplyAt) <= Thresholds.LOCK_FRESH_MS; // mLastLockAt = reply time
+        eq("06:25 reply lock=2 + fresh -> UNLOCK (9001)",
+                UnlockRules.decide(true, true, freshAfterReply, 2, false, false, false), UnlockRules.ACT_UNLOCK);
+        eq("06:25 reply lock=1 + fresh -> ALREADY_UNLOCKED (IN_USE, no 9001)",
+                UnlockRules.decide(true, true, freshAfterReply, 1, false, false, false), UnlockRules.ACT_ALREADY_UNLOCKED);
+        // ② 05:33 / 05:50 fast paths: AUTH->near within 10 s (snapshotAge 4475 ms / 2052 ms) -> direct UNLOCK, no query
+        eq("05:33 fast path snapshot fresh -> UNLOCK", UnlockRules.decide(true, true, 4475L <= Thresholds.LOCK_FRESH_MS, 2,
+                false, false, false), UnlockRules.ACT_UNLOCK);
+        eq("05:50 fast path snapshot fresh -> UNLOCK", UnlockRules.decide(true, true, 2052L <= Thresholds.LOCK_FRESH_MS, 2,
+                false, false, false), UnlockRules.ACT_UNLOCK);
+        check("fast path action is not a snapshot query", !UnlockRules.isSnapshotAction(UnlockRules.ACT_UNLOCK));
+        // ③ query rate limit + cap (no infinite retry): 1.8 s interval, max 4 per approach/session
+        long q0 = 100000L;
+        check("query #1 allowed", UnlockRules.snapshotQueryAllowed(q0, 0L, 0));
+        check("query within 1.8s blocked", !UnlockRules.snapshotQueryAllowed(q0 + 1799L, q0, 1));
+        check("query at 1.8s allowed", UnlockRules.snapshotQueryAllowed(q0 + 1800L, q0, 1));
+        eq("interval is 1800ms", UnlockRules.SNAP_QUERY_INTERVAL_MS, 1800L);
+        eq("max queries 4", UnlockRules.SNAP_QUERY_MAX, 4);
+        check("query cap reached -> blocked even after long wait", !UnlockRules.snapshotQueryAllowed(q0 + 999999L, q0, 4));
+        check("query allowed at count 3", UnlockRules.snapshotQueryAllowed(q0 + 2000L, q0, 3));
+        // already-issued wins over stale snapshot (no snapshot query loop after 9001 was sent)
+        eq("already issued + stale snapshot -> ALREADY_ISSUED",
+                UnlockRules.decide(true, true, false, 2, false, false, true), UnlockRules.ACT_ALREADY_ISSUED);
+        // lock unknown with fresh snapshot -> ACT_VETO_LOCK_UNKNOWN also queries a snapshot
+        eq("lock unknown -> snapshot action",
+                UnlockRules.decide(true, true, true, 0, false, false, false), UnlockRules.ACT_VETO_LOCK_UNKNOWN);
+        check("VETO_LOCK_UNKNOWN is snapshot action", UnlockRules.isSnapshotAction(UnlockRules.ACT_VETO_LOCK_UNKNOWN));
+        // ④ hold extension rules (LAUNCHED 120 s not released while snapshot-blocked; max 2 x 60 s)
+        check("hold extend allowed when blocked 5s ago", UnlockRules.holdExtendAllowed(1000000L, 995000L, 0));
+        check("hold extend blocked when last block 20s ago", !UnlockRules.holdExtendAllowed(1000000L, 980000L, 0));
+        check("hold extend blocked when no block recorded", !UnlockRules.holdExtendAllowed(1000000L, 0L, 0));
+        check("hold extend blocked after 2 extends", !UnlockRules.holdExtendAllowed(1000000L, 999000L, 2));
+        eq("hold extend 60s", UnlockRules.HOLD_EXTEND_MS, 60000L);
+        // ⑤ stale CDM still present + motion after release/backoff -> one cooldown-gated retrigger
+        long appearedAt = 100000L;
+        long tStale = appearedAt + 157000L; // 06:28:23 vs appeared 06:25:46 = 157 s (> 120 s TTL)
+        long motionAt = tStale - 5000L;
+        check("stale CDM present + motion after release -> retrigger allowed",
+                CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale));
+        check("fresh appeared (<=120s) not stale path",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, appearedAt + 100000L));
+        check("stale CDM not present -> no retrigger",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, false, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale));
+        check("stale CDM no motion -> no retrigger",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, tStale - 200000L, appearedAt, tStale - 1000L, 0L, 0L, tStale));
+        check("stale CDM backoff active -> no retrigger",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale + 5000L, 0L, 0L, tStale));
+        check("stale CDM in cooldown (<90s) -> no retrigger",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, tStale - 89000L, tStale));
+        check("stale CDM cooldown elapsed (>=90s) -> retrigger",
+                CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, tStale - 90000L, tStale));
+        check("stale CDM appeared before suppress window -> no retrigger",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, appearedAt + 10000L, 0L, tStale));
+        check("stale CDM not armed / paused / interactive -> no retrigger",
+                !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, false, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale)
+                        && !CdmRules.staleMotionTriggerDue(true, true, true, true, false, false, true, true, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale)
+                        && !CdmRules.staleMotionTriggerDue(true, true, true, true, true, false, true, false, true, true,
+                        appearedAt, motionAt, appearedAt, tStale - 1000L, 0L, 0L, tStale));
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }

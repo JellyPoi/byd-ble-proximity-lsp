@@ -176,6 +176,8 @@ public final class GuardEngine {
     private long mCdmLastTriggerAt = 0;       // dedup anchor for trigger
     private long mCdmSuppressUntil = 0;       // after LEFT done / manual_lock: ignore CDM triggers
     private long mCdmPendingAt = 0;           // appeared arrived while backoff/cooldown -> one catch-up retry
+    private boolean mCdmPresent = false;      // v0.21.0 06:25: CDM appeared without disappear (stale presence retrigger)
+    private long mCdmStaleRetrigAt = 0;       // cooldown anchor for stale-present + motion retrigger
     // v0.17.0 (option C): motion gate + CDM failure backoff/pause + scan recovery
     private long mLastMotionAt = 0;           // last ArmGate motion (steps/sig-motion), elapsedRealtime
     private boolean mCdmPaused = false;       // MAX_CONSECUTIVE_FAIL consecutive CDM failures -> wait for motion
@@ -189,6 +191,12 @@ public final class GuardEngine {
     private long mUnlockRetryAt = 0;
     private boolean mUnlockWaitLockstate = false;
     private long mUnlockLockstateAt = 0;
+    // v0.21.0 06:25 blocking fix: explicit unlock LOCKSTATE snapshot refresh (independent of lock-flow purposes)
+    private long mUnlockSnapQueryAt = 0;
+    private int mUnlockSnapQueryCount = 0;
+    private long mLastUnlockBlockedAt = 0;    // last time onLinkNear saw WAIT_SNAPSHOT / LOCK_UNKNOWN
+    private long mHoldDeadlineAt = 0;         // LAUNCHED/NEAR authed hold deadline (extendable when snapshot-blocked)
+    private int mHoldExtendCount = 0;
     private int mState7Phase = 0;             // 0 none, 1 waiting PING status
     private long mState7At = 0;
 
@@ -564,7 +572,7 @@ public final class GuardEngine {
      * always probes; detectRootAuto() is for onResume/init and obeys RootRules.autoProbeAllowed().
      */
     public void detectRoot(final String why) {
-        startRootProbe(why);
+        startRootProbe(why, true);
     }
 
     /** R-8: automatic probe (foreground resume / init) with 30 s cooldown and no retry after NO. */
@@ -576,13 +584,14 @@ public final class GuardEngine {
             }
             return;
         }
-        startRootProbe(why);
+        startRootProbe(why, false);
     }
 
-    private void startRootProbe(final String why) {
+    /** P3: only explicit probes (manual / enable) clear RootShell's failure cache; auto re-probes keep it. */
+    private void startRootProbe(final String why, boolean resetShellCache) {
         if (mRootDetecting) return;
         mRootDetecting = true;
-        RootShell.resetProbe(); // R-5: re-probe from scratch (failure cache cleared on every detectRoot)
+        if (resetShellCache) RootShell.resetProbe();
 
         post(new Runnable() {
             @Override
@@ -1055,6 +1064,7 @@ public final class GuardEngine {
         }
         maybeScanRecovery(now);
         maybeCdmMotionCatchUp(now);
+        maybeCdmStaleMotionTrigger(now);
         updateStatus(now);
     }
 
@@ -1074,6 +1084,26 @@ public final class GuardEngine {
                 + "s ago + motion fresh -> trigger now (no wait for next appeared)"
                 + (mCdmPaused ? " [paused single probe >=3min]" : ""));
         cdmTriggerNear(now, mCdmPaused ? "paused motion probe" : "motion catch-up");
+    }
+
+    /**
+     * v0.21.0 06:25 fix (secondary): CDM still "present" but last appeared older than PRESENT_TTL_MS
+     * (06:25:46 appeared -> 06:28:56 disappeared, no re-appeared for >3 min). After release + backoff,
+     * a fresh motion at the door retriggers once (cooldown 90 s).
+     */
+    private void maybeCdmStaleMotionTrigger(long now) {
+        if (!canApproach()) return;
+        boolean probeDue = CdmRules.pausedProbeDue(mCdmPaused, mCdmLastAttemptAt, mCdmNextTryAt, now);
+        boolean pausedEff = mCdmPaused && !probeDue;
+        if (!CdmRules.staleMotionTriggerDue(mEnabled, bootReady(), btOn(), CdmRules.macUsable(mAutoMac),
+                screenInteractive(), mAuthOk, mState == ST_ARMED, pausedEff, mCdmPresent, canApproach(),
+                mCdmLastAppearedAt, mLastMotionAt, mCdmLastTriggerAt, mCdmNextTryAt, mCdmSuppressUntil,
+                mCdmStaleRetrigAt, now)) return;
+        mCdmStaleRetrigAt = now;
+        GuardLog.i("CDM stale presence (appeared " + ((now - mCdmLastAppearedAt) / 1000)
+                + "s ago, still present) + motion fresh -> retrigger once (cooldown "
+                + (CdmRules.STALE_PRESENT_RETRIG_COOLDOWN_MS / 1000) + "s)");
+        cdmTriggerNear(now, "stale present + motion");
     }
 
     /** v0.17.0 optional (MOD ScanRecoveryPolicy): motion + stale scan registration (>=5 min) + ARMED + not connected. */
@@ -1126,8 +1156,11 @@ public final class GuardEngine {
             mSessAlive = false;
             boolean hadAuth = mAuthOk;
             mAuthOk = false; // v0.7.4: stale auth must not drive PI_NEAR / onLinkNear without a session
-            GuardLog.w("SESSION LOST (no HELLO/HB for " + (now - mLastSessAt) + "ms)"
-                    + (hadAuth ? " -> mAuthOk=false" : ""));
+            // P2 (reviewer 06:20): IDLE + not IN_USE (no session wanted) -> info only (residual HB churn)
+            boolean idleNoise = (mState == ST_IDLE && mFk != FactRules.FK_IN_USE);
+            String msg = "SESSION LOST (no HELLO/HB for " + (now - mLastSessAt) + "ms)"
+                    + (hadAuth ? " -> mAuthOk=false" : "") + (idleNoise ? " (idle, info only)" : "");
+            if (idleNoise) GuardLog.i(msg); else GuardLog.w(msg);
         }
         // 1b. frozen/unresponsive App wake (v0.7.5): never force-stop; if an active session goes silent
         // (HB is 1 Hz), resume the existing process with am start (warm resume 39-62 ms; throttled).
@@ -1404,8 +1437,23 @@ public final class GuardEngine {
         if (rel == ConnectRules.REL_LINK_STALE) {
             long ref = Math.max(mLastLinkAt, mAuthOkAt);
             releaseAuthed(now, "link stale " + ((now - ref) / 1000) + "s");
-        } else if (rel == ConnectRules.REL_HOLD) {
-            releaseAuthed(now, "hold " + (ConnectRules.LAUNCHED_HOLD_MS / 1000) + "s without unlock");
+            return;
+        }
+        if (mHoldDeadlineAt == 0) mHoldDeadlineAt = mAuthOkAt + ConnectRules.LAUNCHED_HOLD_MS;
+        if (now >= mHoldDeadlineAt) {
+            // v0.21.0 06:25 fix: if near samples were seen and only blocked by a stale/unknown snapshot
+            // (or an unlock was just sent), do NOT release at 120 s — extend up to 2 x 60 s first.
+            if (UnlockRules.holdExtendAllowed(now, mLastUnlockBlockedAt, mHoldExtendCount)) {
+                mHoldExtendCount++;
+                mHoldDeadlineAt = now + UnlockRules.HOLD_EXTEND_MS;
+                GuardLog.i("LAUNCHED hold extended +" + (UnlockRules.HOLD_EXTEND_MS / 1000) + "s ("
+                        + mHoldExtendCount + "/" + UnlockRules.HOLD_MAX_EXTENDS
+                        + ") - near samples blocked by snapshot wait/unlock (snapshotAge="
+                        + (mLastLockAt > 0 ? ((now - mLastLockAt) / 1000) + "s" : "-")
+                        + ", lock=" + mLastKnownLock + ")");
+            } else {
+                releaseAuthed(now, "hold " + (ConnectRules.LAUNCHED_HOLD_MS / 1000) + "s without unlock");
+            }
         }
     }
 
@@ -1871,14 +1919,54 @@ public final class GuardEngine {
             logNearIgnored(now, mLastLinkRssi);
             return;
         }
-        if (act == UnlockRules.ACT_WAIT_SNAPSHOT || act == UnlockRules.ACT_ALREADY_ISSUED) {
-            return; // waiting for LOCK(auto)/LOCKSTATE or unlock already issued in this approach
+        if (act == UnlockRules.ACT_ALREADY_ISSUED) {
+            return; // unlock already issued in this approach
+        }
+        if (UnlockRules.isSnapshotAction(act)) {
+            // 06:25 blocking fix: snapshot stale (>10 s after AUTH) or lock unknown -> actively refresh via LOCKSTATE
+            mLastUnlockBlockedAt = now;
+            maybeQueryUnlockSnapshot(now, kind, act);
+            if (now - mLastNearIgnoredLogAt >= 5000L) {
+                mLastNearIgnoredLogAt = now;
+                GuardLog.i("UNLOCK veto (" + kind + "): " + UnlockRules.reason(act) + " rssi=" + mLastLinkRssi
+                        + " lock=" + mLastKnownLock + " snapshotAge="
+                        + (mLastLockAt > 0 ? ((now - mLastLockAt) / 1000) + "s" : "-")
+                        + " queries=" + mUnlockSnapQueryCount + "/" + UnlockRules.SNAP_QUERY_MAX
+                        + " fk=" + FactRules.name(mFk));
+            }
+            return;
         }
         if (now - mLastNearIgnoredLogAt >= 5000L) {
             mLastNearIgnoredLogAt = now;
             GuardLog.i("UNLOCK veto (" + kind + "): " + UnlockRules.reason(act) + " rssi=" + mLastLinkRssi
                     + " lock=" + mLastKnownLock + " snapshotFresh=" + fresh + " fk=" + FactRules.name(mFk));
         }
+    }
+
+    /**
+     * v0.21.0 06:25 blocking fix: rate-limited explicit LOCKSTATE refresh for unlock snapshot.
+     * Independent of mLockQueryPurpose (lock-flow semantics untouched). Response arrives as LOCK event
+     * -> onLockEvent updates mLastLockAt/mLastKnownLock -> onLinkNear re-evaluates (lock=2 unlock /
+     * lock=1 IN_USE, no 9001). Capped at SNAP_QUERY_MAX per approach/session, 1.8 s interval.
+     */
+    private void maybeQueryUnlockSnapshot(long now, String kind, int act) {
+        if (!UnlockRules.snapshotQueryAllowed(now, mUnlockSnapQueryAt, mUnlockSnapQueryCount)) {
+            if (mUnlockSnapQueryCount >= UnlockRules.SNAP_QUERY_MAX
+                    && now - mLastNearIgnoredLogAt >= 5000L) {
+                mLastNearIgnoredLogAt = now;
+                GuardLog.w("UNLOCK snapshot query cap reached (" + mUnlockSnapQueryCount + "/"
+                        + UnlockRules.SNAP_QUERY_MAX + ") -> stop querying, wait for release ("
+                        + UnlockRules.reason(act) + ")");
+            }
+            return;
+        }
+        mUnlockSnapQueryAt = now;
+        mUnlockSnapQueryCount++;
+        GuardLog.i("UNLOCK wait snapshot -> LOCKSTATE (" + mUnlockSnapQueryCount + "/"
+                + UnlockRules.SNAP_QUERY_MAX + ") kind=" + kind + " reason=" + UnlockRules.reason(act)
+                + " lock=" + mLastKnownLock + " snapshotAge="
+                + (mLastLockAt > 0 ? ((now - mLastLockAt) / 1000) + "s" : "-"));
+        sendCmd("LOCKSTATE");
     }
 
     private void sendUnlock(long now, String why) {
@@ -1943,6 +2031,11 @@ public final class GuardEngine {
         mUnlockPhase = 0;
         mUnlockRetryAt = 0;
         mUnlockWaitLockstate = false;
+        mUnlockSnapQueryAt = 0;
+        mUnlockSnapQueryCount = 0;
+        mLastUnlockBlockedAt = 0;
+        mHoldDeadlineAt = 0;
+        mHoldExtendCount = 0;
         mState7Phase = 0;
         mCdmNear = false; // v0.16: cleared on every flow reset (enterNear/recoverLaunched re-set it when CDM)
     }
@@ -2144,6 +2237,12 @@ public final class GuardEngine {
         mConnectSent = false;
         mConnectProgressAt = 0;
         mChanReady = false;
+        // v0.21.0 06:25: new session -> fresh snapshot-query budget + hold deadline (extendable if snapshot-blocked)
+        mUnlockSnapQueryAt = 0;
+        mUnlockSnapQueryCount = 0;
+        mLastUnlockBlockedAt = 0;
+        mHoldDeadlineAt = now + ConnectRules.LAUNCHED_HOLD_MS;
+        mHoldExtendCount = 0;
         mLinkBaseline = -127; // v0.21.0 D3: same-link baseline resets on every auth
         mWeakSinceAt = 0;
         GuardLog.i("AUTH_OK -> RSSI_START (baseline reset; fk=" + FactRules.name(mFk) + ")");
@@ -2244,8 +2343,8 @@ public final class GuardEngine {
         boolean sent = false;
         if (!mSessAlive) {
             if (now - mLastAmStartAt >= 10000L) {
-                doAmStart(now, "relink");
-                sent = true;
+                // P4: count only when doAmStart actually issued a bind/fallback (not boot-gate/already-bound early return)
+                sent = doAmStart(now, "relink");
             }
         } else if (!mConnectSent || now - mConnectProgressAt > ConnectRules.waitWindowMs(mChanReady)) {
             // v0.7.5: event-driven - do not resend CONNECT while one is in flight and making progress
@@ -2599,6 +2698,15 @@ public final class GuardEngine {
             startLockFlow(now, "bounded retry after link recovery");
             return;
         }
+        // v0.21.0 06:25 fix: snapshot query response (or any LOCK callback while snapshot-blocked) -> re-evaluate
+        // at once instead of waiting for the next RSSI tick (lock=2 -> unlock, lock=1 -> IN_USE no 9001).
+        if (mLastUnlockBlockedAt > 0 && now - mLastUnlockBlockedAt <= 10000L
+                && mAuthOk && !mLinkLost && canApproach()
+                && (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_ARMED)) {
+            GuardLog.i("UNLOCK snapshot refreshed (lock=" + lock + " from " + src + ") -> re-evaluate");
+            onLinkNear(now, "snapshot");
+            return;
+        }
         // D2: official App / user manual unlock (lock=1) during a connected approach -> IN_USE without 9001.
         if (lock == 1 && prev != 1 && mAuthOk && !mLinkLost && canApproach()
                 && (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_ARMED)
@@ -2781,10 +2889,11 @@ public final class GuardEngine {
         }, delayMs);
     }
 
-    private void doAmStart(long now, String why) {
+    /** P4: returns true only when a real bind/fallback launch was issued (early returns = false). */
+    private boolean doAmStart(long now, String why) {
         if (!bootReady()) {
             GuardLog.w("bg launch blocked: boot gate");
-            return;
+            return false;
         }
         mAmStartAttempts++;
         if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
@@ -2793,13 +2902,14 @@ public final class GuardEngine {
             GuardLog.i("bg launch (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
                     + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000)
                     + "s: already bound (" + (mBydBound ? "connected" : "waiting") + "), wait HELLO");
-            return;
+            return false;
         }
         GuardLog.i("bg launch (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
                 + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000) + "s -> bindService (no Activity)");
         if (!bgBind(now, why)) {
             bgForegroundServiceFallback(now, why);
         }
+        return true;
     }
 
     /**
@@ -2871,7 +2981,10 @@ public final class GuardEngine {
     private void handleCdmEvent(boolean appeared, String mac, long now) {
         if (appeared) {
             boolean macOk = CdmRules.macMatches(mAutoMac, mac);
-            if (macOk) mCdmLastAppearedAt = now; // v0.18.0: only matching-car appeared feeds motion catch-up/pending TTL
+            if (macOk) {
+                mCdmLastAppearedAt = now; // v0.18.0: only matching-car appeared feeds motion catch-up/pending TTL
+                mCdmPresent = true;       // v0.21.0 06:25: may stay present for minutes without disappear
+            }
             // v0.21.0 03:22 B: CDM appeared is only a wake hint; no NEAR/launch unless the unlock eligibility gate is open.
             if (macOk && !armedNow()) {
                 GuardLog.i("CDM appeared ignored (wake hint only; not armed: fk=" + FactRules.name(mFk)
@@ -2909,6 +3022,7 @@ public final class GuardEngine {
         } else {
             // v0.16: jitter is expected (10-40 s appeared/disappeared cycles) -> never leave/disconnect here.
             mCdmLastGoneAt = now;
+            if (mac == null || CdmRules.macMatches(mAutoMac, mac)) mCdmPresent = false;
             GuardLog.i("CDM disappeared -> ignored for FSM (presence hint only; state=" + ST_NAMES[mState]
                     + (mCdmNear ? ", cdm flow active" : "") + ")");
         }
@@ -3186,6 +3300,11 @@ public final class GuardEngine {
     }
 
     private void onScanFail(int code, long now) {
+        // P2 (reviewer 06:20): residual module/app scan failures while IDLE and not IN_USE -> info only
+        if (mState == ST_IDLE && mFk != FactRules.FK_IN_USE) {
+            GuardLog.i("SCAN_FAIL code=" + code + " (idle, info only)");
+            return;
+        }
         GuardLog.w("SCAN_FAIL code=" + code);
         if (mState == ST_LAUNCHED && !mAuthOk && mConnectSent) {
             // v0.7.5: SCAN_FAIL is a progress event (resets the no-progress timer); only an explicit
@@ -3238,6 +3357,9 @@ public final class GuardEngine {
     }
 
     private void onUnlockAck(long now) {
+        mUnlockSnapQueryAt = 0;
+        mUnlockSnapQueryCount = 0;
+        mLastUnlockBlockedAt = 0;
         mUnlockPhase = 0;
         mUnlockRetryAt = 0;
         mUnlockWaitLockstate = false;

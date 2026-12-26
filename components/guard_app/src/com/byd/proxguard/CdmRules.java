@@ -41,6 +41,31 @@ public final class CdmRules {
     /** CDM failure backoff cap 10 min (30/60/120/240/300/600 s). Never cleared by motion or IDLE. */
     public static final long BACKOFF_MAX_MS = 600000L;
 
+    /**
+     * v0.21.0 06:25 drive: CDM can stay "appeared" for minutes without a disappear event (06:25:46 appeared,
+     * 06:28:56 disappeared). After an unlock attempt is released + 30 s launch backoff expires, motion at the
+     * door could not trigger because lastAppeared was older than PRESENT_TTL_MS (120 s). Allow ONE retrigger
+     * from ARMED with CDM still present + fresh motion, gated by this cooldown.
+     */
+    public static final long STALE_PRESENT_RETRIG_COOLDOWN_MS = 90000L;
+
+    public static boolean staleMotionTriggerDue(boolean enabled, boolean bootReady, boolean btOn, boolean macUsable,
+                                                boolean interactive, boolean authed, boolean stateArmed, boolean paused,
+                                                boolean cdmPresent, boolean approachAllowed, long lastAppearedAt,
+                                                long lastMotionAt, long lastTriggerAt, long backoffUntil,
+                                                long suppressUntil, long lastStaleRetrigAt, long now) {
+        if (!enabled || !bootReady || !btOn || !macUsable || interactive || authed || !stateArmed || paused) return false;
+        if (!cdmPresent || !approachAllowed) return false;
+        if (lastAppearedAt <= 0) return false;
+        if (now - lastAppearedAt <= PRESENT_TTL_MS) return false; // fresh appeared -> normal appeared/catch-up paths
+        if (now < backoffUntil || now < suppressUntil) return false;
+        if (suppressUntil > 0 && lastAppearedAt <= suppressUntil) return false;
+        if (!motionFresh(lastMotionAt, now)) return false;
+        if (lastTriggerAt > 0 && now - lastTriggerAt < DEDUP_MS) return false;
+        if (lastStaleRetrigAt > 0 && now - lastStaleRetrigAt < STALE_PRESENT_RETRIG_COOLDOWN_MS) return false;
+        return true;
+    }
+
     /** CDM failure backoff by failure count: 30/60/120/240/300/600 s (cap 10 min). */
     public static long backoffMs(int failCount) {
         if (failCount <= 1) return 30000L;

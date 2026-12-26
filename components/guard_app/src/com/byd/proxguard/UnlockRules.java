@@ -20,6 +20,37 @@ public final class UnlockRules {
     public static final int ACT_WAIT_COOLDOWN = 7;
     public static final int ACT_ALREADY_ISSUED = 8;
 
+    // v0.21.0 blocking fix (06:25 drive): AUTH + LOCK(auto) happen ~40 ms apart; if the user reaches the door
+    // LATER than 10 s after AUTH, the lock snapshot is stale forever and WAIT_SNAPSHOT returned silently.
+    // Refresh by an explicit LOCKSTATE query (rate-limited, capped per approach) until the response updates
+    // the snapshot (onLockEvent -> next decide: lock==2 -> unlock, lock==1 -> IN_USE).
+    public static final long SNAP_QUERY_INTERVAL_MS = 1800L;
+    public static final int SNAP_QUERY_MAX = 4;
+
+    /** ACT_WAIT_SNAPSHOT / ACT_VETO_LOCK_UNKNOWN are the actions that need a LOCKSTATE refresh query. */
+    public static boolean isSnapshotAction(int act) {
+        return act == ACT_WAIT_SNAPSHOT || act == ACT_VETO_LOCK_UNKNOWN;
+    }
+
+    /** Rate limit: at most one query per 1.8 s and SNAP_QUERY_MAX queries per approach/session. */
+    public static boolean snapshotQueryAllowed(long now, long lastQueryAt, int queriesSent) {
+        if (queriesSent >= SNAP_QUERY_MAX) return false;
+        if (lastQueryAt <= 0) return true;
+        return now - lastQueryAt >= SNAP_QUERY_INTERVAL_MS;
+    }
+
+    // v0.21.0 06:25 fix secondary: LAUNCHED 120 s hold must not release while near samples were seen and only
+    // blocked by a missing/stale snapshot (extend up to 2 x 60 s when the last snapshot-block was <= 15 s ago).
+    public static final long HOLD_EXTEND_MS = 60000L;
+    public static final int HOLD_MAX_EXTENDS = 2;
+    public static final long HOLD_BLOCK_RECENT_MS = 15000L;
+
+    public static boolean holdExtendAllowed(long now, long lastBlockedAt, int extendsUsed) {
+        if (extendsUsed >= HOLD_MAX_EXTENDS) return false;
+        if (lastBlockedAt <= 0) return false;
+        return now - lastBlockedAt <= HOLD_BLOCK_RECENT_MS;
+    }
+
     private UnlockRules() { }
 
     public static int decide(boolean approachAllowed, boolean farSeen, boolean lockSnapshotFresh,
@@ -27,12 +58,13 @@ public final class UnlockRules {
                              boolean alreadyIssued) {
         if (!approachAllowed) return ACT_VETO_NOT_APPROACH;
         if (!farSeen) return ACT_VETO_NO_TRAJECTORY;
+        // v0.21.0 06:25: once an unlock was issued in this approach, never re-query/unlock (no snapshot refresh loop)
+        if (alreadyIssued) return ACT_ALREADY_ISSUED;
         if (!lockSnapshotFresh) return ACT_WAIT_SNAPSHOT;
         if (lock == 1) return ACT_ALREADY_UNLOCKED;
         if (lock != 2) return ACT_VETO_LOCK_UNKNOWN;
         if (speedBlocks) return ACT_VETO_SPEED;
         if (cooldownActive) return ACT_WAIT_COOLDOWN;
-        if (alreadyIssued) return ACT_ALREADY_ISSUED;
         return ACT_UNLOCK;
     }
 
