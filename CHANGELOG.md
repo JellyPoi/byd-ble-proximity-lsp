@@ -2,7 +2,38 @@
 
 版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。自 2026-12-27 06:55 起：**每次行为/代码改动的构建都升 patch 版本**（0.21.0 → 0.21.1 → 0.21.2 …），versionCode 与模块版本同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**。
 
-## v0.21.2 — 2026-12-27
+## v0.21.3 — 2026-12-27
+
+> **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。本版按用户/评审 08:00 决定做 **B（按 MOD 思路做减法）**：删掉离开判定里的「相对基线下降」整条（DEBT-1 关闭），weak 路径只留绝对线 + dwell + quiet + steps-after-ack；并把车速 >2 km/h 门禁前置到 LEFT 上锁流程（只挡发锁、不挡 LEFT，未知放行）。**不再等 0.21.2 实车；0.21.2 从未发布，被本版取代**（0.21.2 的 dropRef 修改与 07:03 实车记录见下节，作过程档案）。v0.21.2 的其它改动（事实账本 FK、解锁快照刷新、CDM 退避、断链宽限、LOCKSTATE 预检/复核/告警、diag/日志分级/UI 等）全部沿用、未动。
+
+### 改动（B：做减法，DEBT-1 关闭）
+
+- **删除相对基线**：移除 `LeftRules.dropDb / nextPeakMed / dropRef`；`weakLeftAllowed(weakStreak, linkMed, weakSinceAt, now, stepsMotionAfterAck, quietUntil, th)` 去掉 dropRef 参数；`GuardEngine` 删除 `mLinkBaseline / mInUsePeakMed` 字段（doSetEnabled / onAuthOk 重置、onRssiEvent 赋值/更新）及日志/调试/证据串里的 `drop` / `dropRef` / `baseline` / `peak` / `base` 字段；`AUTH_OK -> RSSI_START (session reset; fk=...)`。weak 证据串改为 `weak+steps-after-ack (med=... weak=... stepsAge=...s dwell=...s quietUntilPassed)`；`LEFT evidence (...): fk=... linkMed=... weak=... motionAge=... linkLost=... auth=...`。
+- **weak 离开路径（仅剩）**：绝对线（`weakStreak >= 3` 且 3 帧中位 `linkMed <= LOCK_FIRE`）+ 弱持续 `dwell >= 5 s` + `quiet 20 s`（max(解锁 ack, 鉴权) 之后）+ 解锁 ack 之后且新鲜的步数型运动（≤120 s）；**`steps-after-ack` 保留**（挡「到门口解锁后坐下口袋遮挡」这类最常见的误判；05:33 / 05:50 / 07:06 三次现场 ack 后都有步数，不受影响）。
+- **23:22 设计依据更正**：此前「23:22 车内弱信号 -82~-91 持续 3 分钟」系误读（复查 `<LOCAL>/mi13_guard_1226_1227.log`：23:21:39 上一会话 WATCH_LEFT 3min timeout 断开；23:22:32 CDM trigger（ARMED、无 PI 样本）→ 23:22:34 AUTH_OK → RSSI -82~-91 约 2 分钟 → 23:24:35 LAUNCHED release（hold 120s）；全程未解锁、LOCK 仍 =2，旧版无 powerGear 字段；用户确认当时在店头吃饭、手机拿手上、人在车周围而非车内）。FK 从未成为 IN_USE，weak 离开规则（只在 IN_USE 时评估）根本不适用；「车内稳定弱」无实测依据，DEBT-1 的设计依据撤回并关闭。
+- **接受 P1（用户 06:22 已接受）**：弱路径去掉相对线后，车内「强信号 → 口袋遮挡弱信号（≤LOCK_FIRE 持续 ≥5 s）+ 解锁后步数」在 quiet 20 s 后可能判 LEFT（车内拉内把手可机械解锁；上电时 9002 可能返回 44 → 未确认告警并禁用有界重试，或被锁上；5 min 内 `newLeftCycleAllowed` 不成立可能漏锁一次）。**不加**上电门禁（守用户 02:47「上电不是条件、上电也锁并提醒」）。
+- **车速门禁前置到 LEFT 发锁（MOD parity）**：新增 `LeftRules.leftLockSpeedAllowed(leftFlow, speedVeto)`；`GuardEngine.sendLockCmd` 在 `mLockFlowFromLeft` 时查 `mCar.speedVeto(now, LOCK_FRESH_MS)`（新鲜车况快照 ≤10 s 且 `speedKmh > 2`），命中则**只跳过 9002**：复位 lock flow 标志、FK 仍 LEFT_OBSERVED、`mLockPendingAfterLeft` 保留（pending / 告警路径不变），日志 `LEFT lock veto (speed>2 km/h, fresh car snapshot): skip 9002; FK stays ... lock pending kept ...`；手动上锁不受限；速度未知（-1）/陈旧快照放行。模块目前未上报 `speedKmh`，**当前行为零变化**；模块上报另开任务。
+- **未动**：断链 15 s / 30 s 宽限、`(c)` 5 min 缺样、LOCKSTATE 预检 / 复核、告警文案、解锁快照刷新链（WAIT_SNAPSHOT→LOCKSTATE→refreshed）、CDM 退避、diag / 日志 / UI。
+
+### 回放与单测（654 PASS / 0 FAIL）
+
+- 07:06 现场：无 baseline/drop 仍 **07:06:22.516** 判 LEFT（med -85，weak 6，dwell 5.157 s，quiet 已过，stepsAge 7.865 s），距断链 07:06:45.302 余 22.8 s；19.429 / 20.455 / 21.492 各帧 dwell 不足不判；只有 ack 前步数 → 不判。
+- 05:50 → 05:50:49、05:33 → 05:33:27（quiet 20 s 门槛，不变）。
+- 21:58 车内（med -68 > LOCK_FIRE -77）不判；07:03 实车车内 1–2 分钟（med -44~-70）不判；23:22 改为「CDM 远场弱 + 未解锁 → 非 IN_USE 不参与离开判定」；R-1 口袋遮挡（ack 前步数）不判；新增「ack 后步数 + 口袋弱 → LEFT」的已接受 P1 用例。
+- 车速门禁：LEFT 流 + 未知速度 → 允许；LEFT 流 + 新鲜 10 km/h → 跳过 9002；陈旧 / 2 km/h 边界（2 不挡、2.01 挡）；手动锁流 + 10 km/h → 允许。
+- 单测 662 → **654 PASS / 0 FAIL**（删除 dropDb / nextPeakMed / dropRef / 旧 23:22 用例共 13 条，新增车速门禁与 B 回放用例）。
+
+### 版本与验证
+
+- 版本：`0.21.3` / `versionCode 2103` / 模块 `0.21.3`（`MODVER="0.21.3"`，模块代码相对 0.21.1 无变化）；`0.21.2` 从未发布、被本版取代。
+- APK：debug `<LOCAL>/ProxGuard-v0.21.3-dbg.apk` 127,441 B `sha256 369c8a7169aaeb656587013b8dc5c74b66e1dda875a154854cd6c33669805c33`；release `<LOCAL>/ProxGuard-v0.21.3-release.apk` 123,345 B `sha256 517059c9599bb40448f74111eb861df13a447c181487c17df669348fdbf52e3e`（`<LOCAL>/ProxGuard-v0.21.3.apk`、`<WORKSPACE>/ProxGuard-v0.21.3.apk` 同文件）。release dex：`dropRef=` / `nextPeakMed` / `dropDb` / `peak=` / `base=` 全 false；含 `weak+steps-after-ack`、`LEFT lock veto (speed>2 km/h`、`UNLOCK wait snapshot`、`engine init v=`、`0.21.3`；敏感/探针串全 0。
+- 安装：小米 13 07:31:41 装 0.21.3-release（`versionName=0.21.3 versionCode=2103`，`engine init v=0.21.3 enabled=true fk=LEFT_OBSERVED armed=false state=IDLE lastLock=1`）；一加 3T 07:31:49 装 0.21.3-dbg（`engine init v=0.21.3 ... lastLock=2`）。
+- 3T CTL 注入（07:32，0.21.3-dbg，证据 `<LOCAL>/three_t_guard_0740_v0213.log`）：① 快照刷新链 PASS：`AUTH_OK -> RSSI_START (session reset; fk=UNKNOWN)` → `LOCK(dbg) lock=2` → 12 s keepalive → 近场 -62/-61 → `UNLOCK wait snapshot -> LOCKSTATE (1/4) kind=fast ... snapshotAge=15s` → `CMD -> LOCKSTATE` → lock=2 回执 → `UNLOCK snapshot refreshed (lock=2 from dbg) -> re-evaluate` → `UNLOCK guard ok (snapshot): ... snapshotAge=0ms speed=unknown/ok` → `UNLOCK send (snapshot)` → 9001 result=1 → `UNLOCK ack ok (9001 result=1) -> FK=IN_USE` → `-> WATCH_LEFT (unlock ack ok)`；② 弱离开链 PASS：auth 后 -87/-55/-53/-60/-59 → steps → keepalive -62/-64 → 弱 -78/-79/-77/-85/-85 → 07:32:55.737 `LEFT evidence (weak+steps-after-ack (med=-85 weak=5 stepsAge=15s dwell=5s quietUntilPassed)): fk=IN_USE linkMed=-85 weak=5 motionAge=15s ...`（无 dropRef/peak 字段）→ `FK IN_USE -> LEFT_OBSERVED` → `LEFT_CONFIRMED ... -> LOCKSTATE pre-check` → lock=1 → `LOCK send (9002) attempt=1 (LOCK_MIN_AFTER_UNLOCK 25692ms)` → 9002 result=1 → `LOCK result=1 ok (... fromLeft=true)` → `release link (left:LOCK 9002 ok): RSSI_STOP only, NO DISCONNECT` → `LEFT done (LOCK 9002 ok)`；prefs `rt_fk=2 rt_state=0 rt_last_lock=2`；anchors 恢复 -75/-85。
+- 待实车（用户择日一趟）：慢走版解锁快照（远处多等 15–20 s 再走到门口 → WAIT_SNAPSHOT → LOCKSTATE → refreshed → guard ok (snapshot)）+ 离开上锁（解锁 → 车边站约 10 s → 走远 → 断链前 `LEFT evidence (weak+steps-after-ack (med=.. weak=.. stepsAge=..s dwell=..s quietUntilPassed))` → LOCKSTATE pre-check → 9002 → `rt_last_lock=2`）；车内坐 1–2 分钟不判 LEFT；可选关 root 看 no-root tail；实机 UI 走查 8 条；全过后发 v0.21.3 Release。
+
+## v0.21.2 — 2026-12-27（未发布，被 v0.21.3 取代）
+
+> 本版从未发布 GitHub Release（dropRef = max(baseline, IN_USE peak linkMed) 的 07:12 最小改动已随 0.21.3 的 B 删除相对线整体移除），以下保留作过程档案。
 
 > **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。修 0.21.1 在 07:03–07:07 实车暴露的阻塞级 #2：离开上锁的 drop 参考钉在 AUTH 后第一帧（-87），走远时永远够不到 `-96`，链路存活时判不出 LEFT，断链后只能 relink（302）→ 未上锁。
 
