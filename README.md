@@ -60,7 +60,7 @@
 - 蓝牙信号受口袋/壳体/金属遮挡影响明显；上锁走蓝牙尽力而为，极端情况下可能失败，请收到「上锁未确认」通知时人工确认车锁。
 - 小米 13 息屏时手机完全静止不会触发 CDM 发现（运动门槛设计如此，避免在家误触发）；走向车辆产生步数/运动后立即补触发。
 - 首次启用或从旧版本升级后，事实态为「未知（UNKNOWN）」：需要一次「远→近」轨迹（亮屏靠近，或先手动解锁一次）建立资格；屏幕熄灭时首次 CDM 靠近不会自动解锁，属设计行为。
-- 离开判定在断链宽限后若无断链前弱趋势，只认步数型运动（骑行/无步数离开可能漏锁，宁可漏锁不误锁）；速度门需车况快照 ≤10 s 且当前模块尚未提供车速（未知放行）。
+- 离开判定：解锁后静默 20 秒 + 弱信号持续 5 秒 + 较本次链路基线下降足够 + **解锁之后出现步数型运动**，在链路存活时当场判定并发送 9002（正常走向车外约 15–25 秒）。断链后的宽限路径若无断链前弱趋势，只认步数型运动；**离开上锁依赖链路存活**：断链后重连（relink）成功率低（远处 GATT 常见 302），此时只会发「已离开车辆，但蓝牙未连接，无法自动上锁，请手动确认车锁」提醒，请手动确认/上锁。骑行/无步数离开且断链前无弱趋势可能漏锁（宁可漏锁不误锁）；速度门需车况快照 ≤10 s 且当前模块尚未提供车速（未知放行）。
 - 车况字段目前仅确认电源挡位（`powerGear=3` 上电 / `1` 下电）语义，用于上锁后的未熄火/仍上电提醒；**不把未上电作为解锁条件**。车速字段当前未暴露，按未知放行（>2 km/h 禁解锁接口已预留）。
 - 官方 App 自己发起的锁车（9002 回执）只记录、不改变守候端事实态；若官方 App 手动连接/解锁，守候端会直接进入「用车中」而不重复发解锁。
 
@@ -74,7 +74,7 @@
    - ① 允许系统弹出的 **5 项运行时权限**：蓝牙扫描（附近设备）、蓝牙连接、定位、身体活动/计步、通知（部分系统会分两次弹窗）；清单显示已授权数量，未完成可点「去授权」。
    - ② **关联车辆（必须）**：点「去关联」→ 在系统弹窗中选择车辆蓝牙并确认。未关联时点击「启用守候」会被拦下并提示「需要先关联车辆」；已启用后若关联被系统撤销，顶部会出现黄色横幅「车辆关联已失效，靠近/离开可能不触发」+「重新关联」。
    - ③ **后台保活**：清单显示可检测项状态（省电策略是否「无限制」、通知权限是否开启），点「应用设置」跳转系统页面（在「应用设置」里可把省电策略设为「无限制」，并设置权限、自启动/后台弹出界面）；**自启动、后台弹出界面/悬浮窗无法自动检测**，请手动确认（小米：应用管理 → ProxGuard → 自启动/省电策略；原生/类原生：设置 → 应用 → ProxGuard → 电池 → 无限制）。
-   - 打开总开关「启用守候」，通知栏出现常驻通知即运行中。App 会自动检测 root 并在开关下方显示运行环境：有 root →「已检测到 root（冷启动 BYD App 可用）」；未检测到 root → 提示保持 BYD App 在后台并加锁（不阻断使用）；可点「重新检测」。
+   - 打开总开关「启用守候」，通知栏出现常驻通知即运行中。App 会自动检测 root 并在开关下方显示运行环境：有 root →「已检测到 root（冷启动 BYD App 可用）」；未检测到 root → 提示保持 BYD App 在后台并加锁（不阻断使用）；可点「重新检测」。**检测结果只用于提示**：实际流程始终是先后台绑定官方服务（不需要 root），失败再尝试用 root 执行启动服务或 `pidof` 诊断；root 不可用时按「无 root」收尾（只在日志记 info，不报错）。
    - 其他设置（v0.21.0）：
      - **阈值**：「解锁/上锁阈值（灵敏度）」只保留「靠近解锁（dBm）」「离开上锁（dBm）」两个输入与两行短说明；数值越接近 0 越灵敏、越负越迟钝；非法输入会在输入框下方内联提示并拒绝应用（两个值需在 -100 到 -30 之间；上锁值比解锁值低 7～17，常用 8～10，差 15 也可以），旧值保留；「恢复推荐值」一键填回 -75 / -85。
      - **日志级别**：点设置行「日志级别」打开单选对话框——标准（推荐，默认）/ 详细 / 精简，每档说明不同；日志内容始终全量写入 usage 并保留 7 天。
@@ -104,8 +104,8 @@
 
 ## 常见问题与故障排查
 
-- **① 为什么需要 root？能不能只用 LSPosed 不 root？** 守候端只在两处调用 root（`su -M -c`，失败回退 `su -c`）：① 冷启动回退——HyperOS 上 BYD 进程未运行时 `bindService` 被 `WakePathChecker` 拒绝（开「自启动」也不解除），用 root 执行 `am start-foreground-service` 拉起官方服务（日志 `code=127` 即此路失败）；② 会话超时诊断 `pidof` 查官方 App 进程。扫描、CDM、RSSI、状态机、9001/9002、通知都不用 root；BYD 进程已在运行时热绑（`bindService` 直接成功）也不需要 root；模块自身不调用 root。但 LSPosed 框架本身依赖 root（Magisk / KernelSU / APatch + Zygisk / Vector），没有 root 装不了 LSPosed；不 root 的唯一替代是 LSPatch（要改包重签官方 App），本项目不做；Shizuku 一类方案未验证。守候端会在首次启用、回到前台（30 秒冷却）或点「重新检测」时自动探测 root（`su -c id`，最多 2 秒）并显示运行环境，没有手动开关；未检测到 root 时自动跳过两处 `su`（只在日志记 `root=false`），并提示保持 BYD App 在后台；检测为无 root 后回到前台不会反复弹 root 授权框，授权后请点「重新检测」或重新启用守候。
-- **② 装完 / 重装后靠近没反应，或「运行环境：未检测到 root」？** 通常是 HyperOS 冷启动拉起官方 App 时 root 管理器没有给 ProxGuard 授权（或重装 / 更新后授权丢了，或授权弹窗没有在 2 秒探测内确认）。到 root 管理器（Magisk / KernelSU / APatch）的超级用户列表允许 ProxGuard，回到 App 点「重新检测」即可自愈；日志里可见 `root auto-detect: root=false (...)` 与 `root=false (auto): skip root am start-foreground-service ...`，随后 `CDM appeared ignored (mac mismatch/unknown ...)`。
+- **① 为什么需要 root？能不能只用 LSPosed 不 root？** 守候端只在两处调用 root（`su -M -c`，失败回退 `su -c`）：① 冷启动回退——HyperOS 上 BYD 进程未运行时 `bindService` 被 `WakePathChecker` 拒绝（开「自启动」也不解除），用 root 执行 `am start-foreground-service` 拉起官方服务（日志 `code=127` 即此路失败）；② 会话超时诊断 `pidof` 查官方 App 进程。扫描、CDM、RSSI、状态机、9001/9002、通知都不用 root；BYD 进程已在运行时热绑（`bindService` 直接成功）也不需要 root；模块自身不调用 root。但 LSPosed 框架本身依赖 root（Magisk / KernelSU / APatch + Zygisk / Vector），没有 root 装不了 LSPosed；不 root 的唯一替代是 LSPatch（要改包重签官方 App），本项目不做；Shizuku 一类方案未验证。守候端会在首次启用、回到前台（30 秒冷却）或点「重新检测」时探测 root（`su -c id`，最多 2 秒）并在开关下方显示运行环境，没有手动开关——**检测只用于提示，不决定是否使用 root 方式**：流程固定为先后台绑定官方服务（无需 root），失败再尝试用 root 执行 `am start-foreground-service` 或 `pidof` 诊断（`su` 超时缩到 2 秒；失败结果在本进程缓存，之后不再等待）；root 不可用时按「无 root」收尾（仅日志 info，不报错），并提示保持 BYD App 在后台；检测为无 root 后回到前台不会反复弹 root 授权框，授权后请点「重新检测」或重新启用守候。
+- **② 装完 / 重装后靠近没反应，或「运行环境：未检测到 root」？** 通常是 HyperOS 冷启动拉起官方 App 时 root 管理器没有给 ProxGuard 授权（或重装 / 更新后授权丢了，或授权弹窗没有在 2 秒探测内确认）。到 root 管理器（Magisk / KernelSU / APatch）的超级用户列表允许 ProxGuard，回到 App 点「重新检测」即可自愈；日志里可见 `root auto-detect: root=false (...)`，以及 `bg launch ...: fallback failed code=127 ... -> root unavailable (hint only; keep BYD app in background)`（或 `root=false (auto): pidof unavailable at 35s (code=127) -> no session (no-root tail; ...)`），随后 `CDM appeared ignored (mac mismatch/unknown ...)`。
 - **③ 日志 `CDM appeared ignored (mac mismatch/unknown (auto=…))`？** 守候端还没拿到官方 App 上报的车 MAC（autoMac 为空）：常见于官方 App 进程没起来、模块没注入、还没登录车辆或 root 未授权（见上一条）。检查官方 App 能正常打开并已登录 → LSPosed 模块已启用、作用域勾了官方 App → root 已授权；等官方 App 进程重启并上报 HELLO 后会自动恢复。
 - **④ 打开 BYD 官方 App 闪退 / 提示「非安全环境」/ 风险提示？** 这是官方 App 的壳（SecNeo）检测到 root 或注入，不是 ProxGuard 崩溃。诊断：在 LSPosed 里停用 ProxGuard 模块（或取消官方 App 作用域）后再开官方 App，能打开即可确认；停用后官方 App 恢复原生。解决：做好对官方 App 的 root / 注入隐藏（加入 root 隐藏 / DenyList / SuSFS / Shamiko 一类）、LSPosed 只勾官方 App 作用域；LineageOS 等 userdebug / test-keys ROM 还需要属性伪装。Android 9 及更老系统实测不可行；可先跑 Momo / Ruru 一类检测看环境是否过关。
 - **⑤ 明明装了模块但没生效？** 模块新版本要等官方 App 进程重启（下次被拉起或被系统回收后）才加载；确认 LSPosed 里模块已启用、作用域勾的是官方 App（`com.byd.aeri.caranywhere`）；仍不行就看 LSPosed 日志里模块有没有注入。
