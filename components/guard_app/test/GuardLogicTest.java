@@ -315,7 +315,7 @@ public final class GuardLogicTest {
 
         // ---- v0.7.4 usage log constants + UsageFormat (docs/14 s4.7) ----
         eq("USAGE_SNAP_MS", Thresholds.USAGE_SNAP_MS, 5000);
-        eq("USAGE_KEEP_DAYS", UsageFormat.USAGE_KEEP_DAYS, 10);
+        eq("USAGE_KEEP_DAYS", UsageFormat.USAGE_KEEP_DAYS, 7);
         java.util.Calendar uc = java.util.Calendar.getInstance();
         uc.set(2026, java.util.Calendar.DECEMBER, 25, 21, 30, 15);
         uc.set(java.util.Calendar.MILLISECOND, 123);
@@ -331,12 +331,13 @@ public final class GuardLogicTest {
         String[] unames = {"usage-20261214.log", "usage-20261215.log", "usage-20261216.log",
                 "usage-20261225.log", "guard.log", "usage-bad.log"};
         java.util.List<String> udel = UsageFormat.toDelete(unames, uw, UsageFormat.USAGE_KEEP_DAYS);
-        check("usage prune size 2 (got " + udel.size() + ")", udel.size() == 2);
+        check("usage prune size 3 (got " + udel.size() + ")", udel.size() == 3);
         check("usage prune 1214", udel.contains("usage-20261214.log"));
         check("usage prune 1215", udel.contains("usage-20261215.log"));
-        check("usage prune keeps cutoff 1216", !udel.contains("usage-20261216.log"));
+        check("usage prune 1216", udel.contains("usage-20261216.log"));
+        check("usage prune keeps cutoff 1219+", !udel.contains("usage-20261225.log"));
         check("usage prune keeps today", !udel.contains("usage-20261225.log"));
-        check("usage prune empty input", UsageFormat.toDelete(null, uw, 10).isEmpty());
+        check("usage prune empty input", UsageFormat.toDelete(null, uw, 7).isEmpty());
 
         // ---- v0.7.5 ConnectRules: event-driven CONNECT + frozen-App wake (docs/14 v0.7.5) ----
         eq("CONNECT NO_PROGRESS_MS", ConnectRules.NO_PROGRESS_MS, 15000);
@@ -573,6 +574,234 @@ public final class GuardLogicTest {
         check("unlock retry conflict not allowed", !LockRules.unlockRetryAllowed("conflict", 0));
         check("unlock retry gear not allowed", !LockRules.unlockRetryAllowed("gear_not_off", 0));
         check("unlock retry fail not allowed", !LockRules.unlockRetryAllowed("fail", 0));
+
+        // ================= v0.21.0 (D1-D5/D8/D10/D11) =================
+        // ---- D1 FactRules ----
+        eq("FK_UNKNOWN", FactRules.FK_UNKNOWN, 0);
+        eq("FK_IN_USE", FactRules.FK_IN_USE, 1);
+        eq("FK_LEFT_OBSERVED", FactRules.FK_LEFT_OBSERVED, 2);
+        eqs("FK name unknown", FactRules.name(FactRules.FK_UNKNOWN), "UNKNOWN");
+        eqs("FK name in use", FactRules.name(FactRules.FK_IN_USE), "IN_USE");
+        eqs("FK name left", FactRules.name(FactRules.FK_LEFT_OBSERVED), "LEFT_OBSERVED");
+        eq("old prefs without rt_fk -> UNKNOWN", FactRules.restore(0, false), FactRules.FK_UNKNOWN);
+        eq("restore IN_USE", FactRules.restore(FactRules.FK_IN_USE, true), FactRules.FK_IN_USE);
+        eq("restore LEFT", FactRules.restore(FactRules.FK_LEFT_OBSERVED, true), FactRules.FK_LEFT_OBSERVED);
+        eq("restore invalid -> UNKNOWN", FactRules.restore(9, true), FactRules.FK_UNKNOWN);
+        check("IN_USE cannot approach", !FactRules.canApproach(FactRules.FK_IN_USE));
+        check("UNKNOWN can approach (guarded)", FactRules.canApproach(FactRules.FK_UNKNOWN));
+        check("LEFT can approach", FactRules.canApproach(FactRules.FK_LEFT_OBSERVED));
+        check("armed derived == canApproach", FactRules.armedDerived(FactRules.FK_IN_USE) == FactRules.canApproach(FactRules.FK_IN_USE));
+        check("03:22 C IDLE never armed (LEFT fk, not active)", !FactRules.armedInState(FactRules.FK_LEFT_OBSERVED, false));
+        check("03:22 C IDLE never armed (UNKNOWN fk, not active)", !FactRules.armedInState(FactRules.FK_UNKNOWN, false));
+        check("03:22 C ARMED state + LEFT fk -> armed", FactRules.armedInState(FactRules.FK_LEFT_OBSERVED, true));
+        check("03:22 C ARMED state + IN_USE fk -> not armed", !FactRules.armedInState(FactRules.FK_IN_USE, true));
+        eq("unlock ack -> IN_USE", FactRules.onUnlockAck(FactRules.FK_LEFT_OBSERVED), FactRules.FK_IN_USE);
+        eq("left observed -> LEFT", FactRules.onLeftObserved(FactRules.FK_IN_USE), FactRules.FK_LEFT_OBSERVED);
+        eq("enable -> UNKNOWN", FactRules.onEnable(), FactRules.FK_UNKNOWN);
+        check("lock event never changes fact", !FactRules.lockEventChangesFact());
+
+        // ---- D4 ApproachRules (anchors U=-72 / L=-80: GATE=-82, PULL=-89) ----
+        Thresholds ta = Thresholds.of(-72, -80);
+        eq("ta CONNECT_GATE", ta.connectGate, -82);
+        ApproachRules ar = new ApproachRules();
+        check("approach starts no far", !ar.isFarSeen());
+        eq("2118 single -74 no confirm (candidate only)", ar.onPiSample(-74, ta), ApproachRules.ACT_CANDIDATE);
+        eq("2118 second -74 blocked no far", ar.onPiSample(-74, ta), ApproachRules.ACT_BLOCKED_NO_FAR);
+        check("far not seen", !ar.isFarSeen());
+        eq("weak -85 marks far (candidate band, not confirm)", ar.onPiSample(-85, ta), ApproachRules.ACT_CANDIDATE);
+        check("far seen after weak", ar.isFarSeen());
+        eq("after far one strong candidate", ar.onPiSample(-78, ta), ApproachRules.ACT_CANDIDATE);
+        eq("after far two strong confirm", ar.onPiSample(-76, ta), ApproachRules.ACT_CONFIRM);
+        // strong then drop below gate resets streak (still candidate if >= PULL_ABS, never confirm)
+        ApproachRules ar2 = new ApproachRules();
+        ar2.noteFar();
+        eq("ar2 strong 1", ar2.onPiSample(-80, ta), ApproachRules.ACT_CANDIDATE);
+        check("ar2 below gate not confirm", ar2.onPiSample(-83, ta) != ApproachRules.ACT_CONFIRM);
+        eq("ar2 strong again 1", ar2.onPiSample(-80, ta), ApproachRules.ACT_CANDIDATE);
+        eq("ar2 strong 2 confirm", ar2.onPiSample(-79, ta), ApproachRules.ACT_CONFIRM);
+        ApproachRules ar3 = new ApproachRules();
+        ar3.onLinkSample(-85, ta);
+        check("link weak sample marks far", ar3.isFarSeen());
+        ApproachRules ar4 = new ApproachRules();
+        ar4.onLinkSample(-75, ta);
+        check("link strong sample does not mark far", !ar4.isFarSeen());
+        ar4.reset();
+        check("approach reset clears far", !ar4.isFarSeen());
+
+        // ---- D3 LeftRules (U=-72/L=-80 -> dropDb=10; U=-70/L=-78 -> dropDb=10) ----
+        eq("dropDb U-72 L-80", LeftRules.dropDb(ta), 10);
+        Thresholds tb = Thresholds.of(-70, -78);
+        eq("dropDb U-70 L-78", LeftRules.dropDb(tb), 10);
+        eq("dropDb default -75/-85", LeftRules.dropDb(Thresholds.defaults()), 12);
+        long now0 = 5000000L;
+        check("weak left: baseline -62 med -85 weak3 motion dwell quiet -> true",
+                LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+        check("weak left: drop only 9 dB -> false (needs 10)",
+                !LeftRules.weakLeftAllowed(3, -71, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+        check("weak left: weak streak 2 -> false",
+                !LeftRules.weakLeftAllowed(2, -85, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+        check("weak left: med above LOCK_FIRE -> false",
+                !LeftRules.weakLeftAllowed(3, -79, -62, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+        check("weak left: no motion -> false",
+                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, now0 - 200000, now0 - 20000, ta));
+        check("weak left: dwell < 5s -> false",
+                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 4000, now0, now0 - 10000, now0 - 20000, ta));
+        check("weak left: inside quiet window -> false",
+                !LeftRules.weakLeftAllowed(3, -85, -62, now0 - 8000, now0, now0 - 10000, now0 + 1000, ta));
+        check("weak left: no baseline -> false",
+                !LeftRules.weakLeftAllowed(3, -85, -127, now0 - 8000, now0, now0 - 10000, now0 - 20000, ta));
+        eq("quietUntil uses max(unlock, auth)+60s",
+                LeftRules.quietUntil(now0 - 100000, now0 - 30000), now0 - 30000 + 60000);
+        check("disconnect + motion -> left", LeftRules.disconnectLeft(true, now0 - 10000, now0));
+        check("disconnect no motion -> not left", !LeftRules.disconnectLeft(true, now0 - 200000, now0));
+        check("absence + motion + presence -> left",
+                LeftRules.absenceLeft(true, false, 61000, now0 - 10000, now0, true));
+        check("absence without presence -> not left",
+                !LeftRules.absenceLeft(true, false, 61000, now0 - 10000, now0, false));
+        check("absence connected -> not left",
+                !LeftRules.absenceLeft(true, true, 61000, now0 - 10000, now0, true));
+
+        // ---- D4 UnlockRules ----
+        eq("unlock ok", UnlockRules.decide(true, true, true, 2, false, false, false), UnlockRules.ACT_UNLOCK);
+        eq("unlock veto IN_USE", UnlockRules.decide(false, true, true, 2, false, false, false), UnlockRules.ACT_VETO_NOT_APPROACH);
+        eq("unlock veto no trajectory", UnlockRules.decide(true, false, true, 2, false, false, false), UnlockRules.ACT_VETO_NO_TRAJECTORY);
+        eq("unlock wait snapshot", UnlockRules.decide(true, true, false, 2, false, false, false), UnlockRules.ACT_WAIT_SNAPSHOT);
+        eq("unlock lock=1 -> already unlocked", UnlockRules.decide(true, true, true, 1, false, false, false), UnlockRules.ACT_ALREADY_UNLOCKED);
+        eq("unlock lock unknown veto", UnlockRules.decide(true, true, true, 0, false, false, false), UnlockRules.ACT_VETO_LOCK_UNKNOWN);
+        eq("unlock speed veto", UnlockRules.decide(true, true, true, 2, true, false, false), UnlockRules.ACT_VETO_SPEED);
+        eq("unlock cooldown wait", UnlockRules.decide(true, true, true, 2, false, true, false), UnlockRules.ACT_WAIT_COOLDOWN);
+        eq("unlock already issued", UnlockRules.decide(true, true, true, 2, false, false, true), UnlockRules.ACT_ALREADY_ISSUED);
+        check("reason text non-empty", UnlockRules.reason(UnlockRules.ACT_VETO_SPEED).length() > 0);
+
+        // ---- D8 CarCondition ----
+        CarCondition cc = new CarCondition();
+        check("car empty not powered", !cc.powered() && !cc.powerWarning() && !cc.speedBlocks());
+        cc.powerGear = 3; cc.readyLight = 1; cc.carStatus = 2; cc.at = now0;
+        check("powerGear=3 powered", cc.powered());
+        check("powerGear=3 powerWarning", cc.powerWarning());
+        check("car fresh", cc.fresh(now0 + 1000, 5000));
+        check("car stale", !cc.fresh(now0 + 6000, 5000));
+        cc.powerGear = 1; cc.readyLight = 0; cc.carStatus = 0;
+        check("powerGear=1 not powered/no warning", !cc.powered() && !cc.powerWarning());
+        cc.powerGear = -1; cc.readyLight = 1;
+        check("unknown powerGear + readyLight>0 -> warning", cc.powerWarning());
+        check("speed unknown passes", !CarCondition.speedBlocks(-1f));
+        check("speed 2.0 passes", !CarCondition.speedBlocks(2.0f));
+        check("speed 2.1 blocks", CarCondition.speedBlocks(2.1f));
+
+        // ---- D10 LogRules ----
+        check("detail keeps verbose", LogRules.keep(LogRules.LEVEL_DETAIL, 'I', "RSSI -80", true));
+        check("daily drops verbose", !LogRules.keep(LogRules.LEVEL_DAILY, 'I', "RSSI -80", true));
+        check("daily keeps i", LogRules.keep(LogRules.LEVEL_DAILY, 'I', "anything", false));
+        check("compact drops plain i", !LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "some plain info", false));
+        check("compact keeps W", LogRules.keep(LogRules.LEVEL_COMPACT, 'W', "plain warning", false));
+        check("compact keeps state arrow", LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "-> ARMED (motion)", false));
+        check("compact keeps UNLOCK", LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "UNLOCK send (fast)", false));
+        check("compact keeps LOCK alert", LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "LOCK alert posted", false));
+        eqs("level name daily", LogRules.levelName(LogRules.LEVEL_DAILY), "日常");
+        eq("clamp level", LogRules.clampLevel(99), LogRules.LEVEL_COMPACT);
+
+        // ---- D10 DiagRules ----
+        String tMac = "c5" + ":7d" + ":0d" + ":eb" + ":d6" + ":f2";
+        String tIp = "192" + ".168" + ".31" + ".202";
+        String tIp2 = "10" + ".0" + ".0" + ".5";
+        String macLine = "CDM onDeviceAppeared mac=" + tMac + " id=1";
+        String red = DiagRules.redactMacs(macLine);
+        check("redact mac hides full mac", !red.contains(tMac));
+        check("redact mac keeps tail", red.endsWith("D6:F2 id=1") || red.contains("d6:f2"));
+        eqs("redact ip", DiagRules.redactIps("host " + tIp + ":40417"), "host x.x.x.x:40417");
+        eqs("sanitize both", DiagRules.sanitize(tIp2 + " " + tMac),
+                "x.x.x.x " + DiagRules.maskMac(tMac));
+
+        // ---- D11 anchor hard validation ----
+        check("anchor (-70/-76) rejected (L > U-7)", Thresholds.anchorError(-70, -76) != null);
+        check("anchor (-70/-78) valid", Thresholds.anchorError(-70, -78) == null);
+        check("anchor (-70/-87) valid lower bound", Thresholds.anchorError(-70, -87) == null);
+        check("anchor (-70/-88) rejected (L < U-17)", Thresholds.anchorError(-70, -88) != null);
+        check("anchor (-105/-115) rejected range", Thresholds.anchorError(-105, -115) != null);
+        check("valid range text U=-70 includes [-87, -77]", Thresholds.validLockRangeText(-70).contains("[-87, -77]"));
+        check("derived text has CONNECT_GATE", Thresholds.derivedText(Thresholds.defaults()).contains("CONNECT_GATE=-85"));
+        eq("usage keep days 7", UsageFormat.USAGE_KEEP_DAYS, 7);
+
+        // ---- v0.21.0 replay of five 2026-12-26 evening scenes (pure model) ----
+        // 21:18: unlocked at 21:02:38 -> FK IN_USE; silence/motion/timeout never re-arm;
+        // single PI -74 cannot confirm (ApproachRules) and FK IN_USE vetoes.
+        int fk2118 = FactRules.onUnlockAck(FactRules.FK_LEFT_OBSERVED);
+        ApproachRules a2118 = new ApproachRules();
+        int act2118 = a2118.onPiSample(-74, ta);
+        check("replay 21:18 single -74 not confirm", act2118 != ApproachRules.ACT_CONFIRM);
+        eq("replay 21:18 unlock vetoed by IN_USE",
+                UnlockRules.decide(FactRules.canApproach(fk2118), a2118.isFarSeen(), true, 2, false, false, false),
+                UnlockRules.ACT_VETO_NOT_APPROACH);
+        // 21:58/22:03: unlock 22:00:23 -> IN_USE; 3 min timeout no longer changes FK;
+        // real leave later: weak -85, same-link baseline -62, motion fresh -> LEFT -> lock flow.
+        int fk2158 = FactRules.onUnlockAck(FactRules.FK_LEFT_OBSERVED);
+        long unlock2200 = 86400L;
+        long quiet = LeftRules.quietUntil(unlock2200, unlock2200);
+        check("replay 21:58 in-car strong 3min not LEFT",
+                !LeftRules.weakLeftAllowed(0, -68, -62, 0, unlock2200 + 178000, unlock2200 + 170000, quiet, ta));
+        check("replay 21:58 leave weak+drop+motion -> LEFT",
+                LeftRules.weakLeftAllowed(3, -85, -62, unlock2200 + 190000, unlock2200 + 198000,
+                        unlock2200 + 195000, quiet, ta));
+        eq("replay 21:58 FK still IN_USE after timeout", fk2158, FactRules.FK_IN_USE);
+        eq("replay 21:58 LEFT observed -> LEFT_OBSERVED",
+                FactRules.onLeftObserved(FactRules.FK_IN_USE), FactRules.FK_LEFT_OBSERVED);
+        // 22:54: engine restarted with persisted FK IN_USE; silence re-arm removed; single -63 never confirms.
+        int fk2254 = FactRules.restore(FactRules.FK_IN_USE, true);
+        ApproachRules a2254 = new ApproachRules();
+        int act2254 = a2254.onPiSample(-63, tb);
+        check("replay 22:54 single -63 not confirm", act2254 != ApproachRules.ACT_CONFIRM);
+        eq("replay 22:54 unlock vetoed by restored IN_USE",
+                UnlockRules.decide(FactRules.canApproach(fk2254), a2254.isFarSeen(), true, 2, false, false, false),
+                UnlockRules.ACT_VETO_NOT_APPROACH);
+        // 23:22: in car, powered, AUTH re-established at -85 (same-link baseline -85), weak 55+, motion fresh:
+        // drop ~2 dB < dropDb(10) -> NOT LEFT; lock=1 fresh -> already unlocked (no 9001).
+        long t2322 = 90000L;
+        check("replay 23:22 in-car weak+motion not LEFT",
+                !LeftRules.weakLeftAllowed(55, -87, -85, t2322 + 1000, t2322 + 120000,
+                        t2322 + 110000, t2322 + 60000, tb));
+        eq("replay 23:22 lock=1 -> ALREADY_UNLOCKED (no 9001)",
+                UnlockRules.decide(true, true, true, 1, false, false, false), UnlockRules.ACT_ALREADY_UNLOCKED);
+        // ---- 03:22 addendum A/C: ARMED no-sample power idle (never changes fact/left) ----
+        check("armed scan idle window 60-120 s", PowerRules.ARMED_NO_SAMPLE_IDLE_MS >= 60000L
+                && PowerRules.ARMED_NO_SAMPLE_IDLE_MS <= 120000L);
+        check("armed scan idle: 60s not yet -> false",
+                !PowerRules.armedScanIdle(true, false, false, true, 60000L));
+        check("armed scan idle: 90s scanning no session -> true",
+                PowerRules.armedScanIdle(true, false, false, true, 90000L));
+        check("armed scan idle: session alive -> false",
+                !PowerRules.armedScanIdle(true, false, true, true, 100000L));
+        check("armed scan idle: link active -> false",
+                !PowerRules.armedScanIdle(true, true, false, true, 100000L));
+        check("armed scan idle: not scanning -> false",
+                !PowerRules.armedScanIdle(true, false, false, false, 100000L));
+        check("armed scan idle: not ARMED -> false",
+                !PowerRules.armedScanIdle(false, false, false, true, 100000L));
+        // 03:22 C: fact/rules never let IDLE + single sample approve an unlock (armed only in ARMED/NEAR/LAUNCHED
+        // states; Data C regression: 1046 snapshots scan=0/sess=0/no link with old armed=1 -> single -70 cannot confirm)
+        ApproachRules aIdle = new ApproachRules();
+        check("03:22 C single -70 from idle cannot confirm",
+                aIdle.onPiSample(-70, tb) != ApproachRules.ACT_CONFIRM);
+        check("03:22 C second -70 without far is BLOCKED",
+                aIdle.onPiSample(-70, tb) == ApproachRules.ACT_BLOCKED_NO_FAR);
+        // 03:22 B: CDM appeared is wake hint only; without eligible fact/trajectory no unlock
+        eq("03:22 B CDM/unknown path still needs trajectory + lock=2",
+                UnlockRules.decide(true, false, true, 2, false, false, false), UnlockRules.ACT_VETO_NO_TRAJECTORY);
+
+        // 23:30: manual App lock (external 9002) doesn't alter fact; later real leave (link lost + motion) -> LEFT.
+        check("replay 23:30 external lock doesn't change FK", !FactRules.lockEventChangesFact());
+        check("replay 23:30 later leave link lost + motion -> LEFT",
+                LeftRules.disconnectLeft(true, t2322 + 300000, t2322 + 305000));
+        // D4 unknown bootstrap: no trajectory blocks; far + 2 strong confirms; power state not a gate.
+        ApproachRules aUnk = new ApproachRules();
+        check("replay UNKNOWN no trajectory veto",
+                UnlockRules.decide(true, aUnk.isFarSeen(), true, 2, false, false, false) == UnlockRules.ACT_VETO_NO_TRAJECTORY);
+        aUnk.onPiSample(-85, tb);
+        aUnk.onPiSample(-78, tb);
+        check("replay UNKNOWN far+2 strong confirms", aUnk.onPiSample(-76, tb) == ApproachRules.ACT_CONFIRM);
+        eq("replay car powered+locked+trajectory still allowed (no power gate)",
+                UnlockRules.decide(true, aUnk.isFarSeen(), true, 2, CarCondition.speedBlocks(-1f), false, false),
+                UnlockRules.ACT_UNLOCK);
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

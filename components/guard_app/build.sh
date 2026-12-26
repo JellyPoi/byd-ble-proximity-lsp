@@ -15,8 +15,8 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 MOD="$(cd "$ROOT/../lsp_module" && pwd)"
 # Version scheme (v0.17.0+): versionName major.minor.patch; versionCode = major*10000 + minor*100 + patch
 # (0.17.0 -> 1700); patch only for behavior-neutral fixes (docs/log/tests/wording), behavior/protocol change bumps minor.
-VER="${1:-0.20.0}"
-VERCODE="${VERCODE:-2000}"
+VER="${1:-0.21.0}"
+VERCODE="${VERCODE:-2100}"
 DEBUG_BUILD="${GUARD_DEBUG:-0}"
 SDK="$ANDROID_SDK"
 BT="$SDK/build-tools/34.0.0"
@@ -37,6 +37,10 @@ if [ "$DEBUG_BUILD" = "1" ]; then
   SRCS="$(echo "$SRCS" | tr ' ' '\n' | grep -v '/BuildFlags.java' | tr '\n' ' ') $B/gen/com/byd/proxguard/BuildFlags.java"
 fi
 MODSRC="$(find "$MOD/src" -name '*.java')"
+if [ "$DEBUG_BUILD" = "1" ]; then
+  # v0.21.0 D9: debug build uses debug_src/ModDebug.java (outbound frame probe); release keeps the no-op stub.
+  MODSRC="$(echo "$MODSRC" | tr ' ' '\n' | grep -v '/ModDebug.java' | tr '\n' ' ') $(find "$MOD/debug_src" -name '*.java')"
+fi
 STUBS="$(find "$MOD/stub" -name '*.java')"
 "$JDK/bin/javac.exe" -encoding UTF-8 -source 8 -target 8 -nowarn \
   -bootclasspath "$AJ" -cp "$AJ" -d "$B/classes" $SRCS $MODSRC $STUBS

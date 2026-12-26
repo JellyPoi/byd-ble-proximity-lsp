@@ -15,11 +15,14 @@ import android.content.IntentSender;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -40,9 +43,11 @@ import java.util.UUID;
 /** Single-Activity minimal UI (docs/14 s11): enable switch, anchors, switches, status, logs (200 lines), manual buttons. */
 public class MainActivity extends Activity {
     private GuardEngine mEng;
-    private TextView mStatus, mDerived, mLogs, mCdm;
+    private TextView mStatus, mDerived, mLogs, mCdm, mAnchorRule;
     private static final int REQ_CDM_ASSOC = 2001;
-    private Switch mEnable, mPreheat, mFgs, mPiNear;
+    private Switch mEnable, mPreheat, mFgs, mPiNear, mNoRoot;
+    private Button mLogLevel;
+    private volatile boolean mExporting = false;
     private EditText mUnlockFire, mLockFire;
     private ScrollView mLogScroll;
     private final Handler mUi = new Handler(Looper.getMainLooper());
@@ -133,7 +138,7 @@ public class MainActivity extends Activity {
 
         // enable
         mEnable = new Switch(this);
-        mEnable.setText("启用守候（armed by default；扫描/拉起 App 需 root + 开机 ≥40 s + ro.build.type=user）");
+        mEnable.setText("启用守候（事实态派生 armed；扫描/拉起 App 需 root + 开机 ≥40 s + ro.build.type=user）");
         mEnable.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         mEnable.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -176,6 +181,18 @@ public class MainActivity extends Activity {
         mDerived.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         mDerived.setText("derived: —");
         ll.addView(mDerived);
+        // v0.21.0 D11: anchor rule + live preview (hard validation on apply; never silently reset)
+        mAnchorRule = new TextView(this);
+        mAnchorRule.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        mAnchorRule.setText("锚点规则：U/L∈[-100,-30]；L∈[U-17,U-7]（例 U=-70 → L∈[-87,-77]）");
+        ll.addView(mAnchorRule);
+        TextWatcher tw = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable s) { updateAnchorPreview(); }
+        };
+        mUnlockFire.addTextChangedListener(tw);
+        mLockFire.addTextChangedListener(tw);
 
         // feature switches
         mPreheat = new Switch(this);
@@ -200,6 +217,19 @@ public class MainActivity extends Activity {
         mPreheat.setOnCheckedChangeListener(sw);
         mFgs.setOnCheckedChangeListener(sw);
         mPiNear.setOnCheckedChangeListener(sw);
+
+        // v0.21.0 D12: no-root cold-start switch (default off; only skips su fallback/pidof)
+        mNoRoot = new Switch(this);
+        mNoRoot.setText("无 root 冷启动（不调用 su；默认关；需 root，或 BYD App 可后台拉起时才可用）");
+        mNoRoot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mNoRoot.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (mRefreshing) return;
+                mEng.setNoRootFallback(isChecked);
+            }
+        });
+        ll.addView(mNoRoot);
 
         // manual buttons
         ll.addView(label("手动（需模块已注入且会话可用）"));
@@ -279,6 +309,37 @@ public class MainActivity extends Activity {
         rowL.addView(copy);
         ll.addView(rowL);
 
+        // v0.21.0 D10: diagnostic export + log level
+        LinearLayout rowL2 = new LinearLayout(this);
+        rowL2.setOrientation(LinearLayout.HORIZONTAL);
+        Button export = new Button(this);
+        export.setText("导出诊断包（zip）");
+        export.setAllCaps(false);
+        export.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        export.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                exportDiagnostics();
+            }
+        });
+        rowL2.addView(export, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mLogLevel = new Button(this);
+        mLogLevel.setText("日志级别：日常");
+        mLogLevel.setAllCaps(false);
+        mLogLevel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        mLogLevel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                int next = (GuardLog.getLevel() + 1) % 3;
+                mEng.setLogLevel(next);
+                Toast.makeText(MainActivity.this, "日志级别：" + LogRules.levelName(next)
+                        + "（全量仍写入 usage，保留 7 天）", Toast.LENGTH_SHORT).show();
+                refresh();
+            }
+        });
+        rowL2.addView(mLogLevel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ll.addView(rowL2);
+
         mLogScroll = new ScrollView(this);
         mLogs = new TextView(this);
         mLogs.setTypeface(Typeface.MONOSPACE);
@@ -290,26 +351,118 @@ public class MainActivity extends Activity {
         return root;
     }
 
+    private boolean parseAnchors(int[] out) {
+        try {
+            out[0] = Integer.parseInt(mUnlockFire.getText().toString().trim());
+            out[1] = Integer.parseInt(mLockFire.getText().toString().trim());
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void updateAnchorPreview() {
+        try {
+            if (mAnchorRule == null) return;
+            int[] ul = new int[2];
+            if (!parseAnchors(ul)) {
+                mAnchorRule.setText("锚点规则：U/L∈[-100,-30]；L∈[U-17,U-7]；当前输入无效（需整数）");
+                return;
+            }
+            String err = Thresholds.anchorError(ul[0], ul[1]);
+            if (err != null) {
+                mAnchorRule.setText("锚点规则：U/L∈[-100,-30]；L∈[U-17,U-7]（" + Thresholds.validLockRangeText(ul[0])
+                        + "）；拒绝应用：" + err);
+            } else {
+                Thresholds t = Thresholds.of(ul[0], ul[1]);
+                mAnchorRule.setText("锚点规则：U/L∈[-100,-30]；L∈[U-17,U-7]（" + Thresholds.validLockRangeText(ul[0])
+                        + "）；将应用派生：" + Thresholds.derivedText(t));
+            }
+        } catch (Throwable t) {
+        }
+    }
+
     private void applyAnchorsFromUi() {
         try {
-            int u = Integer.parseInt(mUnlockFire.getText().toString().trim());
-            int l = Integer.parseInt(mLockFire.getText().toString().trim());
-            mEng.applyConfig(u, l, mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
-            Toast.makeText(this, "已应用（越界回默认）", Toast.LENGTH_SHORT).show();
+            int[] ul = new int[2];
+            if (!parseAnchors(ul)) {
+                Toast.makeText(this, "输入无效：U/L 需为整数", Toast.LENGTH_LONG).show();
+                return;
+            }
+            String err = Thresholds.anchorError(ul[0], ul[1]); // v0.21.0 D11: reject, never silently fallback
+            if (err != null) {
+                GuardLog.w("UI anchors rejected (" + ul[0] + "/" + ul[1] + "): " + err);
+                Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                updateAnchorPreview();
+                return;
+            }
+            mEng.applyConfig(ul[0], ul[1], mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+            Toast.makeText(this, "已应用锚点：" + Thresholds.derivedText(Thresholds.of(ul[0], ul[1])), Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
             Toast.makeText(this, "输入无效", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void pushConfigToEngine() {
-        Thresholds th = mEng.thresholds();
-        int u = th.unlockFire, l = th.lockFire;
-        try {
-            if (mUnlockFire.getText().length() > 0) u = Integer.parseInt(mUnlockFire.getText().toString().trim());
-            if (mLockFire.getText().length() > 0) l = Integer.parseInt(mLockFire.getText().toString().trim());
-        } catch (Throwable t) {
+        Thresholds cur = mEng.thresholds();
+        int u = cur.unlockFire, l = cur.lockFire;
+        int[] ul = new int[2];
+        if (parseAnchors(ul) && Thresholds.anchorError(ul[0], ul[1]) == null) {
+            u = ul[0];
+            l = ul[1];
         }
         mEng.applyConfig(u, l, mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+    }
+
+    private void exportDiagnostics() {
+        if (mExporting) {
+            Toast.makeText(this, "正在导出…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mExporting = true;
+        Toast.makeText(this, "正在打包诊断信息（含 usage/模块日志，可能需几秒）…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final java.io.File f;
+                final String err;
+                try {
+                    f = DiagExport.create(MainActivity.this);
+                    err = null;
+                } catch (Throwable t) {
+                    mExporting = false;
+                    final String msg = "诊断包导出失败：" + t;
+                    mUi.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                    GuardLog.w(msg);
+                    return;
+                }
+                mExporting = false;
+                mUi.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        GuardLog.i("diag export ok: " + f.getAbsolutePath() + " (" + f.length() + " bytes)");
+                        Toast.makeText(MainActivity.this, "已生成：" + f.getName(), Toast.LENGTH_LONG).show();
+                        try {
+                            Uri uri = new Uri.Builder().scheme("content")
+                                    .authority(DiagProvider.AUTHORITY).appendPath(f.getName()).build();
+                            Intent send = new Intent(Intent.ACTION_SEND);
+                            send.setType("application/zip");
+                            send.putExtra(Intent.EXTRA_STREAM, uri);
+                            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(send, "分享诊断包"));
+                        } catch (Throwable t) {
+                            Toast.makeText(MainActivity.this, "分享不可用；文件在：" + f.getAbsolutePath(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }, "guard-diag").start();
     }
 
     private void refresh() {
@@ -317,11 +470,17 @@ public class MainActivity extends Activity {
             mRefreshing = true;
             mStatus.setText(mEng.statusText());
             Thresholds th = mEng.thresholds();
-            mDerived.setText("derived: UNLOCK_PREP=" + th.unlockPrep + " UNLOCK_DROP=" + th.unlockDrop
-                    + " PULL_ABS=" + th.pullAbs + " CONNECT_GATE=" + th.connectGate
-                    + " LOCK_PREP=" + th.lockPrep + " NEAR_FAST=" + th.nearFast + " BREAK_STRONG=" + th.breakStrong);
+            mDerived.setText("derived: " + Thresholds.derivedText(th));
             boolean en = mEng.isEnabled();
             if (mEnable.isChecked() != en) mEnable.setChecked(en);
+            if (mNoRoot != null && mNoRoot.isChecked() != mEng.noRootFallback()) {
+                mNoRoot.setChecked(mEng.noRootFallback());
+            }
+            if (mLogLevel != null) {
+                String lv = "日志级别：" + LogRules.levelName(GuardLog.getLevel());
+                if (!lv.contentEquals(mLogLevel.getText())) mLogLevel.setText(lv);
+            }
+            updateAnchorPreview();
             if (mUnlockFire.getText().length() == 0 || !mUnlockFire.hasFocus()) {
                 if (mUnlockFire.getText().length() == 0) mUnlockFire.setText(String.valueOf(th.unlockFire));
             }

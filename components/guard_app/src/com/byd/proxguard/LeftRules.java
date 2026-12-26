@@ -1,0 +1,71 @@
+package com.byd.proxguard;
+
+/**
+ * v0.21.0 D3: leave evidence rules. Pure Java, host-testable. Does NOT use power state.
+ *
+ * Evidence accepted (direct observation only):
+ *   (a) non-G link disconnect + motion fresh (<= 120 s)          -> disconnectLeft
+ *   (b) weak link (3 frames <= LOCK_FIRE & med <= LOCK_FIRE) + motion fresh
+ *       + drop from the SAME link baseline >= dropDb(U,L) + dwell >= 5 s + quiet 60 s
+ *       (quiet counts from max(unlock ack, last auth))           -> weakLeftAllowed
+ *   (c) absence (>= PI_NO_SAMPLE_GAP without PI samples, no link) + motion fresh,
+ *       only with presence memory (FK IN_USE persisted)          -> absenceLeft
+ *
+ * Not leave: continuous in-car presence (strong link), lock 1->2 callback, driving auto-lock,
+ * old 3-min timeout, silence, no-sample alone.
+ *
+ * Why (observation basis):
+ *   - 23:22 in car (powered, AUTH, LINK -85..-90, motion, weak 55+): the link just re-authed at -85,
+ *     same-link baseline -85 -> drop only ~2-5 dB < dropDb (10 for U=-70/L=-78) -> NOT LEFT;
+ *   - 21:58/22:03: LINK -62..-70 for 3 min inside the car; real walk-away later drops >= 20 dB;
+ *   - MOD reference: exit=enter-10, quiet 60 s after unlock, gap 30 s.
+ * Threshold note (red line: derive from UNLOCK_FIRE/LOCK_FIRE):
+ *   dropDb = max(8, |U - L| + 2). Anchors allow L in [U-17, U-7], so dropDb is 10..19 dB.
+ */
+public final class LeftRules {
+    /** Quiet window after unlock/auth for weak-based leave (in-car pocket occlusion can reach ~-84). */
+    public static final long QUIET_AFTER_USE_MS = 60000L;
+    /** Weak evidence must persist at least this long before it counts as leaving. */
+    public static final long WEAK_MIN_DWELL_MS = 5000L;
+    /** If LEFT_OBSERVED has no live link, wait this long for relink before posting the fallback alert. */
+    public static final long RELINK_ALERT_DELAY_MS = 15000L;
+    /** Fallback alert cooldown. */
+    public static final long ALERT_COOLDOWN_MS = 60000L;
+
+    private LeftRules() { }
+
+    /** Minimum drop from the same-link baseline (derived from the U/L span). */
+    public static int dropDb(Thresholds th) {
+        int span = Math.abs(th.unlockFire - th.lockFire);
+        return Math.max(8, span + 2);
+    }
+
+    public static long quietUntil(long lastUnlockAckAt, long lastAuthAt) {
+        long ref = Math.max(lastUnlockAckAt, lastAuthAt);
+        return ref > 0 ? ref + QUIET_AFTER_USE_MS : 0L;
+    }
+
+    /** (b) weak + same-link drop + motion + dwell + quiet. */
+    public static boolean weakLeftAllowed(int weakStreak, int linkMed, int baseline,
+                                          long weakSinceAt, long now, long lastMotionAt,
+                                          long quietUntil, Thresholds th) {
+        if (weakStreak < 3 || linkMed > th.lockFire) return false;
+        if (baseline <= -127 || linkMed <= -127) return false;
+        if (baseline - linkMed < dropDb(th)) return false;
+        if (weakSinceAt <= 0 || now - weakSinceAt < WEAK_MIN_DWELL_MS) return false;
+        if (now < quietUntil) return false;
+        return CdmRules.motionFresh(lastMotionAt, now);
+    }
+
+    /** (a) link lost (non-G; G never sends automatic DISCONNECT since v0.21.0) + motion. */
+    public static boolean disconnectLeft(boolean linkLost, long lastMotionAt, long now) {
+        return linkLost && CdmRules.motionFresh(lastMotionAt, now);
+    }
+
+    /** (c) long absence + motion, only with presence memory (FK IN_USE). */
+    public static boolean absenceLeft(boolean inUse, boolean connected, long gapMs,
+                                      long lastMotionAt, long now, boolean hadPresence) {
+        return inUse && !connected && hadPresence && gapMs >= Thresholds.PI_NO_SAMPLE_GAP
+                && CdmRules.motionFresh(lastMotionAt, now);
+    }
+}

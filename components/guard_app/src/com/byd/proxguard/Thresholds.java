@@ -38,6 +38,8 @@ public final class Thresholds {
     public static final long CONNECT_WAIT_MS = 60000L;   // starts at session ready (valid HELLO/HB); cold start time NOT included
     public static final long PI_SESSION_END_MS = 120000L;
     public static final long PULL_GAP_MS = 30000L;
+    /** v0.21.0: approach re-launch gap (connect-fail backoff must not block door-side unlock; only avoid tight relaunch loops). */
+    public static final long APPROACH_RELAUNCH_GAP_MS = 3000L;
     public static final long NEAR_COOLDOWN_MS = 10000L;
     public static final long COOLDOWN_MS = 60000L;
     public static final long LOCK_MIN_AFTER_UNLOCK_MS = 10000L;
@@ -99,10 +101,46 @@ public final class Thresholds {
         return true;
     }
 
-    /** build derived thresholds; invalid anchors fall back to defaults */
+    /** build derived thresholds; invalid anchors fall back to defaults (legacy corrupted prefs only) */
     public static Thresholds of(int u, int l) {
         if (!validAnchors(u, l)) return new Thresholds(DEFAULT_UNLOCK_FIRE, DEFAULT_LOCK_FIRE);
         return new Thresholds(u, l);
+    }
+
+    /**
+     * v0.21.0 D11: anchor hard validation. Returns null when valid, else a Chinese explanation
+     * with the exact valid range (UI must reject instead of silently falling back to defaults;
+     * 22:22:06 (-70/-76) was silently reset to defaults (-75/-85) in v0.20.0).
+     */
+    public static String anchorError(int u, int l) {
+        if (u < MIN_RSSI || u > MAX_RSSI || l < MIN_RSSI || l > MAX_RSSI) {
+            return "锚点无效：U/L 必须在 [" + MIN_RSSI + ", " + MAX_RSSI + "] 内（当前 U=" + u + " L=" + l
+                    + "）；未应用，保留原值";
+        }
+        if (l > u - OFFSET_LOCK_PREP) {
+            return "锚点无效：LOCK_FIRE 必须 ≤ UNLOCK_FIRE-" + OFFSET_LOCK_PREP + "（U=" + u + " 时 L 最高 "
+                    + (u - OFFSET_LOCK_PREP) + "，当前 L=" + l + "）；未应用，保留原值";
+        }
+        if (l < u - OFFSET_PULL_ABS) {
+            return "锚点无效：LOCK_FIRE 必须 ≥ UNLOCK_FIRE-" + OFFSET_PULL_ABS + "（U=" + u + " 时 L 最低 "
+                    + (u - OFFSET_PULL_ABS) + "，当前 L=" + l + "）；未应用，保留原值";
+        }
+        return null;
+    }
+
+    /** Valid LOCK_FIRE range for a given UNLOCK_FIRE, e.g. "U=-70 → L∈[-87,-77]". */
+    public static String validLockRangeText(int u) {
+        int lo = Math.max(MIN_RSSI, u - OFFSET_PULL_ABS);
+        int hi = Math.min(MAX_RSSI, u - OFFSET_LOCK_PREP);
+        return "U=" + u + " → L∈[" + lo + ", " + hi + "]";
+    }
+
+    /** Human-readable derived values for UI preview / logs. */
+    public static String derivedText(Thresholds t) {
+        return "UNLOCK_PREP=" + t.unlockPrep + " UNLOCK_DROP=" + t.unlockDrop
+                + " PULL_ABS=" + t.pullAbs + " CONNECT_GATE=" + t.connectGate
+                + " LOCK_PREP=" + t.lockPrep + " NEAR_FAST=" + t.nearFast
+                + " BREAK_STRONG=" + t.breakStrong;
     }
 
     public static Thresholds defaults() {

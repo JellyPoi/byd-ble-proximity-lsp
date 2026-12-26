@@ -15,5 +15,13 @@ J="${JDK_HOME:+$JDK_HOME/bin/}java"
   "$ROOT/src/com/byd/proxguard/UsageFormat.java" \
   "$ROOT/src/com/byd/proxguard/ConnectRules.java" \
   "$ROOT/src/com/byd/proxguard/CdmRules.java" \
+  "$ROOT/src/com/byd/proxguard/FactRules.java" \
+  "$ROOT/src/com/byd/proxguard/ApproachRules.java" \
+  "$ROOT/src/com/byd/proxguard/LeftRules.java" \
+  "$ROOT/src/com/byd/proxguard/UnlockRules.java" \
+  "$ROOT/src/com/byd/proxguard/CarCondition.java" \
+  "$ROOT/src/com/byd/proxguard/LogRules.java" \
+  "$ROOT/src/com/byd/proxguard/DiagRules.java" \
+  "$ROOT/src/com/byd/proxguard/PowerRules.java" \
   "$DIR/GuardLogicTest.java"
 "$J" -cp "$OUT" com.byd.proxguard.GuardLogicTest

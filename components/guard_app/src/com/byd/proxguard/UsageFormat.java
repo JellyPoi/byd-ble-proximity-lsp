@@ -13,7 +13,7 @@ import java.util.Locale;
  * "yyyy-MM-dd HH:mm:ss.SSS <lvl> <msg>"; keep USAGE_KEEP_DAYS days.
  */
 public final class UsageFormat {
-    public static final int USAGE_KEEP_DAYS = 10;
+    public static final int USAGE_KEEP_DAYS = 7; // v0.21.0 D10: 5-7 days full log (was 10)
     private static final String PREFIX = "usage-";
     private static final String SUFFIX = ".log";
 

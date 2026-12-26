@@ -22,7 +22,10 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("disable".equals(cmd)) g.setEnabled(false);
             else if ("status".equals(cmd)) g.debugDumpStatus();
             else if ("pi".equals(cmd)) g.debugInjectPi(intent.getIntExtra("rssi", -80));
-            else if ("lock".equals(cmd)) g.debugInjectLock(intent.getIntExtra("lock", 1));
+            else if ("lock".equals(cmd)) g.debugInjectLock(intent.getIntExtra("lock", 1),
+                    intent.getIntExtra("powerGear", -1), intent.getIntExtra("readyLight", -1),
+                    intent.getIntExtra("carStatus", -1));
+            else if ("fk".equals(cmd)) g.debugSetFk(intent.getIntExtra("value", 0));
             else if ("rssi".equals(cmd)) g.debugInjectRssi(intent.getIntExtra("rssi", -80));
             else if ("auth".equals(cmd)) g.debugInjectAuthOk();
             else if ("conn".equals(cmd)) g.debugInjectConn(intent.getIntExtra("state", 5),

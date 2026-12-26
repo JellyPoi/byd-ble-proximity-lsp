@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.20.0"; // v0.20.0 merged APK: failReason/doorStates/APP_CMD + high-level cmd mutex; module protocol extended (CMD_RESULT extras, APP_CMD event)
+    private static final String MODVER = "0.21.0"; // v0.21.0: remove official-App CONNECT serialization (D7) + debug-only outbound frame probe (D9)
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
@@ -613,6 +613,8 @@ public class BydProxModule implements IXposedHookLoadPackage {
 
             // ---- v0.20.0 C: observe official App onSendBtKeyCmd + G-origin marking ----
             installSendCmdHook(cl);
+            // ---- v0.21.0 D9: debug-only outbound frame probe (release uses no-op ModDebug stub) ----
+            ModDebug.install(cl);
 
             // ---- v0.8: register car-condition listener once at startup (change -> LOCK event) ----
             ensureCarCondListener(cl, "install");
@@ -723,6 +725,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             log("H3 sendCmd onSendBtKeyCmd(" + id + ") svc=" + (svc != null));
             if (svc == null) return;
             waitHighLevelIdle(svcCls, svc, id); // v0.20.0 C: wait <=1s if official high-level control is busy
+            ModDebug.noteGuardSend(id); // v0.21.0 D9: debug probe origin marker (release no-op)
             sGuardSendingId.set(Integer.valueOf(id));
             try {
                 svcCls.getMethod("onSendBtKeyCmd", int.class).invoke(svc, id);
@@ -1166,11 +1169,8 @@ public class BydProxModule implements IXposedHookLoadPackage {
                         log("EV AUTH_OK (synthetic, already connected)");
                         return;
                     }
-                    long now = android.os.SystemClock.elapsedRealtime();
-                    if (sLastAppConnectReqAt > 0 && now - sLastAppConnectReqAt < APP_CONNECT_SERIAL_MS) {
-                        log("CONNECT skipped: official App requestConnect " + (now - sLastAppConnectReqAt) + "ms ago (serialized)");
-                        return;
-                    }
+                    // v0.21.0 D7 (user: 该发连接发连接，不让路): removed the 10 s official-App
+                    // requestConnect serialization skip (APP_CONNECT_SERIAL_MS); only isBtKeyServiceHasSuccess above.
                 } catch (Throwable t) { logE("CONNECT precheck", t); }
                 String mac = intent.getStringExtra("mac");
                 if (mac != null && mac.length() >= 17) connectDirect(cl, mac, intent.getIntExtra("rssi", -70));
@@ -1194,6 +1194,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             if ("send".equals(cmd)) { sendBtKeyCmd(cl, intent.getIntExtra("id", 9001)); return; }
             if ("exp".equals(cmd)) { expSlowNext = true; log("EXP armed (slow): next auth success -> 20s RSSI -> 9001"); return; }
             if ("exp_fast".equals(cmd)) { expFastNext = true; log("EXP armed (fast): next auth success -> 9001 in ~0.3s"); return; }
+            if ("dbg_send_probe".equals(cmd)) { ModDebug.setProbe(intent.getBooleanExtra("on", true)); return; }
             if ("lockstate".equals(cmd)) { queryCarCondition(cl, "query"); return; }
             if ("disconnect".equals(cmd)) { disconnectNow(cl); return; }
             log("CMD unknown: " + cmd);

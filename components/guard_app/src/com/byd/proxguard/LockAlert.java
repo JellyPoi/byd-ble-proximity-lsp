@@ -22,6 +22,7 @@ public final class LockAlert {
     public static final int NOTIF_ID = 3;
     public static final String TITLE = "ProxGuard：上锁未确认";
     public static final String TITLE_DOOR_OPEN = "ProxGuard：已上锁，有车门未关";
+    public static final String TITLE_STILL_POWERED = "ProxGuard：已上锁，车辆仍在上电";
 
     private static volatile boolean sPosted = false;
 
@@ -80,6 +81,34 @@ public final class LockAlert {
         String text = "已上锁，但检测到有车门未关（doorStates=0x" + bits + "），请检查车门";
         post(ctx, TITLE_DOOR_OPEN, text,
                 "LOCK alert posted (id=" + NOTIF_ID + ", channel=" + CHANNEL + ") title=" + TITLE_DOOR_OPEN + " text=");
+    }
+
+    /**
+     * v0.21.0 D5: lock succeeded but the car is still powered / READY -> remind the user to power
+     * off manually (G never sends power-off; CLOSEAIR is cloud-only and the user declined it).
+     */
+    public static void notifyStillPowered(Context ctx) {
+        String text = "已上锁，但检测到车辆仍未熄火/仍在上电，请手动下电";
+        post(ctx, TITLE_STILL_POWERED, text,
+                "LOCK alert posted (id=" + NOTIF_ID + ", channel=" + CHANNEL + ") title=" + TITLE_STILL_POWERED + " text=");
+    }
+
+    /** Combined lock warnings (door open bitmask from 9002 result + still-powered from car snapshot). */
+    public static void notifyLockedWarnings(Context ctx, int doorStates, boolean stillPowered) {
+        boolean door = LockRules.doorOpenWarning(doorStates);
+        if (!door && !stillPowered) return;
+        if (stillPowered && !door) {
+            notifyStillPowered(ctx);
+            return;
+        }
+        if (door && !stillPowered) {
+            notifyDoorOpen(ctx, doorStates);
+            return;
+        }
+        String bits = String.format(java.util.Locale.US, "%02X", doorStates & 0x3F);
+        String text = "已上锁，但检测到有车门未关（doorStates=0x" + bits + "），且车辆仍未熄火/仍在上电，请检查车门并手动下电";
+        post(ctx, TITLE_STILL_POWERED, text,
+                "LOCK alert posted (id=" + NOTIF_ID + ", channel=" + CHANNEL + ") title=" + TITLE_STILL_POWERED + " text=");
     }
 
     public static void clear(Context ctx) {

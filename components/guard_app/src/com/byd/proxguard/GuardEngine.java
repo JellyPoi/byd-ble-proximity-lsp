@@ -79,7 +79,10 @@ public final class GuardEngine {
 
     // ---- runtime state (fsm thread only, except persisted) ----
     private int mState = ST_IDLE;
-    private boolean mUnlockArmed = true;
+    private boolean mUnlockArmed = true;     // derived from mFk (FactRules.armedDerived); never an independent fact
+    private int mFk = FactRules.FK_UNKNOWN;  // v0.21.0 D1 fact ledger: UNKNOWN / IN_USE / LEFT_OBSERVED
+    private final ApproachRules mApproach = new ApproachRules();
+    private final CarCondition mCar = new CarCondition();
     private long mLastIssueAt = 0;            // last UNLOCK sent (NEAR_COOLDOWN 10 s)
     private long mLastUnlockAckAt = 0;        // last CMD_RESULT(9001,result=1) ok
     private boolean mSeenLock1AfterAck = false;
@@ -212,6 +215,20 @@ public final class GuardEngine {
     private int mLastAppCmdId = 0;            // v0.20.0 C: last official-App onSendBtKeyCmd (record only)
     private long mLastAppCmdAt = 0;
 
+    // v0.21.0 D1-D10: fact/left/car/log state
+    private int mLinkBaseline = -127;        // first LINK RSSI of the current auth session (same-link baseline)
+    private long mWeakSinceAt = 0;
+    private long mLastLeftAt = 0;
+    private long mLeftAlertAt = 0;
+    private boolean mLockPendingAfterLeft = false;
+    private boolean mLockFlowFromLeft = false;
+    private long mLastLockOkAt = 0;
+    private int mLastLockOkDoorStates = -1;
+    private boolean mPowerWarnedForLock = false;
+    private boolean mDoorWarnedForLock = false;
+    private boolean mNoRootFallback = false; // v0.21.0 D12: no-root cold-start switch (skip su fallback/pidof)
+    private boolean mLinkLostFromRestart = false; // IN_USE restored after process restart: link loss is G-side, not leave evidence
+
     private long mLastAbortAt = 0;
 
     // IPC
@@ -300,7 +317,8 @@ public final class GuardEngine {
                     // background context (Android 15 may reject; UI enable path always succeeds).
                     GuardKeepService.start(mCtx);
                 }
-                GuardLog.i("engine init enabled=" + mEnabled + " armed=" + mUnlockArmed + " lastLock=" + mLastKnownLock);
+                GuardLog.i("engine init enabled=" + mEnabled + " fk=" + FactRules.name(mFk)
+                        + " armed=" + armedNow() + " state=" + ST_NAMES[mState] + " lastLock=" + mLastKnownLock);
                 if (mEnabled) {
                     startTicker();
                     sendCmd("PING");
@@ -321,10 +339,15 @@ public final class GuardEngine {
         mPiNearFallback = mSp.getBoolean("pi_near_fallback", true);
         mAutoMac = mSp.getString("auto_mac", "");
         parseAutoMac(mAutoMac);
+        mNoRootFallback = mSp.getBoolean("no_root_fallback", false);
+        GuardLog.setLevel(mSp.getInt("log_level", LogRules.DEFAULT_LEVEL));
     }
 
     private void restoreRuntime() {
-        mUnlockArmed = mSp.getBoolean("rt_armed", true);
+        // v0.21.0 D1: fact ledger persisted; old prefs without rt_fk migrate to UNKNOWN (not old rt_armed).
+        mFk = FactRules.restore(mSp.getInt("rt_fk", -1), mSp.contains("rt_fk"));
+        mUnlockArmed = FactRules.armedDerived(mFk);
+        if (mFk == FactRules.FK_LEFT_OBSERVED) mApproach.noteFar();
         mLastKnownLock = mSp.getInt("rt_last_lock", 0);
         mLastLockAt = fromWall(mSp.getLong("rt_last_lock_wall", 0));
         mLastUnlockAckAt = fromWall(mSp.getLong("rt_unlock_ack_wall", 0));
@@ -336,8 +359,44 @@ public final class GuardEngine {
         mLastAmStartAt = fromWall(mSp.getLong("rt_last_am_start_wall", 0));
     }
 
+    /** v0.21.0: armed is derived from FK AND the operational state; IDLE never keeps armed=true (03:22 C). */
+    private boolean armedNow() {
+        if (mUnsupported) return false;
+        return FactRules.armedInState(mFk, mState == ST_ARMED || mState == ST_NEAR || mState == ST_LAUNCHED);
+    }
+
+    private void syncArmed() {
+        mUnlockArmed = armedNow();
+    }
+
+    /** 03:22 C: idle-time runtime residues must not persist into the next motion (backoff/lock/unlock/pending). */
+    private void clearIdleResidue() {
+        mBackoffLevel = 0;
+        mBackoffUntil = 0;
+        mCooldownUntil = 0;
+        mCooldownReason = "";
+        mUnlockFailBreakLogged = false;
+        mLockQueryPurpose = 0;
+        mLockCmdPending = false;
+        mLockRetryAt = 0;
+        mLockFlowActive = false;
+        mLockAttempts = 0;
+        mLockFailReason = null;
+        mLockFlowFromLeft = false;
+        mUnlockPhase = 0;
+        mUnlockRetryAt = 0;
+        mUnlockWaitLockstate = false;
+        mState7Phase = 0;
+        mNearIssuedUnlock = false;
+        mCdmPendingAt = 0;
+        mCdmPaused = false;
+        mCdmFailCount = 0;
+    }
+
     private void persistRuntime(long now) {
+        mUnlockArmed = armedNow();
         mSp.edit()
+                .putInt("rt_fk", mFk)
                 .putBoolean("rt_armed", mUnlockArmed)
                 .putInt("rt_last_lock", mLastKnownLock)
                 .putLong("rt_last_lock_wall", toWall(now, mLastLockAt))
@@ -383,7 +442,14 @@ public final class GuardEngine {
             boolean keepOk = GuardKeepService.start(mCtx); // v0.7.6: persistent connectedDevice FGS while enabled
             GuardLog.i("keep FGS start request (enable) -> " + (keepOk ? "sent" : "failed (background start?)"));
             mState = ST_IDLE;
-            mUnlockArmed = true;
+            mFk = FactRules.onEnable();
+            mUnlockArmed = FactRules.armedDerived(mFk);
+            mApproach.reset();
+            mCar.clear();
+            mLinkBaseline = -127;
+            mWeakSinceAt = 0;
+            mLockPendingAfterLeft = false;
+            clearIdleResidue();
             mLastError = "";
             mBootOkAt = 0;
             mUnsupported = false;
@@ -445,10 +511,9 @@ public final class GuardEngine {
             mLockFlowActive = false;
             mLockAttempts = 0;
             mState = ST_IDLE;
-            mUnlockArmed = true;
-            mBackoffLevel = 0;
-            mBackoffUntil = 0;
-            mCooldownUntil = 0;
+            mFk = FactRules.onEnable();
+            mApproach.reset();
+            clearIdleResidue();
             mFgsUntil = 0;
             persistRuntime(SystemClock.elapsedRealtime());
             updateStatus(SystemClock.elapsedRealtime());
@@ -462,11 +527,13 @@ public final class GuardEngine {
             @Override
             public void run() {
                 int u = unlockFire, l = lockFire;
-                boolean invalid = !Thresholds.validAnchors(u, l);
-                if (invalid) {
-                    u = Thresholds.DEFAULT_UNLOCK_FIRE;
-                    l = Thresholds.DEFAULT_LOCK_FIRE;
-                    GuardLog.w("anchors invalid (" + unlockFire + "/" + lockFire + ") -> defaults");
+                String err = Thresholds.anchorError(u, l); // v0.21.0 D11: reject invalid, never silently fall back
+                if (err != null) {
+                    mLastError = "锚点未应用：" + err;
+                    GuardLog.w("anchors rejected (" + u + "/" + l + "): " + err
+                            + " (kept U=" + mTh.unlockFire + " L=" + mTh.lockFire + ")");
+                    updateStatus(SystemClock.elapsedRealtime());
+                    return;
                 }
                 mTh = Thresholds.of(u, l);
                 mAnchorPreheat = preheat;
@@ -477,10 +544,39 @@ public final class GuardEngine {
                         .putBoolean("fgs_window_on_pull", fgsWindow)
                         .putBoolean("pi_near_fallback", piNear).apply();
                 GuardLog.i("config anchors UNLOCK_FIRE=" + mTh.unlockFire + " LOCK_FIRE=" + mTh.lockFire
-                        + " -> PREP=" + mTh.unlockPrep + " PULL=" + mTh.pullAbs + " GATE=" + mTh.connectGate
-                        + " LOCK_PREP=" + mTh.lockPrep + " FAST=" + mTh.nearFast + " BREAK=" + mTh.breakStrong
+                        + " -> " + Thresholds.derivedText(mTh)
                         + " preheat=" + preheat + " fgsWindow=" + fgsWindow + " piNear=" + piNear);
                 updateStatus(SystemClock.elapsedRealtime());
+            }
+        });
+    }
+
+    /** v0.21.0 D12: no-root cold-start switch (skip su fallback + pidof; default off). */
+    public void setNoRootFallback(final boolean on) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                if (mNoRootFallback == on) return;
+                mNoRootFallback = on;
+                mSp.edit().putBoolean("no_root_fallback", on).apply();
+                GuardLog.i("config no_root_fallback=" + on
+                        + " (su fallback/pidof skipped; HyperOS cold start needs root or BYD app background-startable)");
+            }
+        });
+    }
+
+    public boolean noRootFallback() {
+        return mNoRootFallback;
+    }
+
+    public void setLogLevel(final int level) {
+        final int lv = LogRules.clampLevel(level);
+        GuardLog.setLevel(lv);
+        mSp.edit().putInt("log_level", lv).apply();
+        post(new Runnable() {
+            @Override
+            public void run() {
+                GuardLog.i("config log_level=" + lv + " (" + LogRules.levelName(lv) + ")");
             }
         });
     }
@@ -508,20 +604,25 @@ public final class GuardEngine {
 
     private void startAfterBootGate(long now) {
         mGate.start();
-        long watchWall = mSp.getLong("rt_watch_wall", 0);
-        if (mState == ST_IDLE && mSp.getInt("rt_state", ST_IDLE) == ST_WATCH_LEFT && watchWall > 0
-                && System.currentTimeMillis() - watchWall < Thresholds.WATCH_LEFT_MAX_MS) {
+        clearIdleResidue(); // 03:22 C: old rt_backoff_level/rt_state residues must not survive boot/IDLE restart
+        if (mFk == FactRules.FK_IN_USE) {
+            // v0.21.0 D1: IN_USE survives engine/process restart; link is gone with the old process,
+            // but the fact is NOT dropped (22:48:10 engine init armed=false lost it in v0.20).
             mState = ST_WATCH_LEFT;
-            mWatchStartedAt = fromWall(watchWall);
-            mAuthOk = true;
-            mLastLinkAt = now;
-            mLinkLost = false;
+            mWatchStartedAt = now;
+            mAuthOk = false;
+            mSessAlive = false;
+            mLastLinkAt = 0;
+            mLinkLost = true;
+            mLinkLostFromRestart = true;
             mLinkStaleLogged = false;
-            GuardLog.i("restored WATCH_LEFT (age " + ((System.currentTimeMillis() - watchWall) / 1000) + "s)");
-            sendCmd("PING");
+            mRelinkAttempts = 0;
+            mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
+            GuardLog.i("restored IN_USE (FK persisted; link lost after process restart; motion wakes relink, NOT immediate LEFT)");
+            startPiScan();
         } else {
             mState = ST_ARMED;
-            GuardLog.i("-> ARMED (start)");
+            GuardLog.i("-> ARMED (start) fk=" + FactRules.name(mFk));
             startPiScan();
         }
         persistRuntime(now);
@@ -625,12 +726,162 @@ public final class GuardEngine {
         }
     }
 
+    // ---------------- v0.21.0 fact state / evidence / guard helpers ----------------
+
+    private void setFk(int fk, String why, long now) {
+        if (fk == mFk) return;
+        int old = mFk;
+        mFk = fk;
+        mUnlockArmed = armedNow();
+        if (fk == FactRules.FK_IN_USE) {
+            mApproach.reset();
+            mLockPendingAfterLeft = false;
+            mLastLeftAt = 0;
+            mLeftAlertAt = 0;
+            mLinkLostFromRestart = false;
+        } else if (fk == FactRules.FK_LEFT_OBSERVED) {
+            mApproach.noteFar();
+        }
+        persistRuntime(now);
+        GuardLog.i("FK " + FactRules.name(old) + " -> " + FactRules.name(fk) + " (" + why + ")"
+                + " derivedArmed=" + mUnlockArmed + " state=" + ST_NAMES[mState]);
+    }
+
+    private boolean canApproach() {
+        return !mUnsupported && FactRules.canApproach(mFk);
+    }
+
+    private void onLeftEvidence(long now, String why) {
+        if (!mEnabled) return;
+        if (mFk == FactRules.FK_LEFT_OBSERVED) {
+            GuardLog.i("LEFT evidence ignored (already LEFT_OBSERVED): " + why);
+            return;
+        }
+        GuardLog.i("LEFT evidence (" + why + "): fk=" + FactRules.name(mFk)
+                + " linkMed=" + linkMed() + " weak=" + mWeakStreak + " baseline=" + mLinkBaseline
+                + " motionAge=" + (mLastMotionAt > 0 ? ((now - mLastMotionAt) / 1000) + "s" : "-")
+                + " linkLost=" + mLinkLost + " auth=" + mAuthOk);
+        mLastLeftAt = now;
+        mLockPendingAfterLeft = true;
+        setFk(FactRules.FK_LEFT_OBSERVED, why, now);
+        startLockFlow(now, why);
+    }
+
+    private void startLockFlow(long now, String why) {
+        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockQueryPurpose == 2
+                || mLockCmdPending || mLockRetryAt > 0) {
+            return;
+        }
+        mLockFlowFromLeft = true;
+        if (mAuthOk && !mLinkLost) {
+            mLockAttempts = 0;
+            mLockFailReason = null;
+            mLockFlowActive = true;
+            mLockQueryPurpose = 1;
+            mLockQueryAt = now;
+            GuardLog.i("LEFT_CONFIRMED (" + why + ") -> LOCKSTATE pre-check (state=" + ST_NAMES[mState] + ")");
+            sendCmd("LOCKSTATE");
+            return;
+        }
+        // LEFT observed without a live link: try to regain a session to send 9002 (relink queue + fallback alert)
+        GuardLog.w("LEFT_CONFIRMED (" + why + ") without live link -> lock pending, relink attempt");
+        if (mState != ST_WATCH_LEFT) {
+            mState = ST_WATCH_LEFT;
+            mWatchStartedAt = now;
+        }
+        mLinkLost = true;
+        mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
+        mRelinkAttempts = 0;
+        if (mEnabled && !mScan.isPiScanning()) startPiScan();
+        persistRuntime(now);
+    }
+
+    /** (b) weak + same-link drop + motion + dwell + quiet; never uses power state. */
+    private void maybeLeftByWeak(long now) {
+        if (mFk != FactRules.FK_IN_USE) return;
+        if (!mAuthOk || mLinkLost) return;
+        long quietUntil = LeftRules.quietUntil(mLastUnlockAckAt, mAuthOkAt);
+        if (LeftRules.weakLeftAllowed(mWeakStreak, linkMed(), mLinkBaseline, mWeakSinceAt,
+                now, mLastMotionAt, quietUntil, mTh)) {
+            onLeftEvidence(now, "weak+drop(" + (mLinkBaseline - linkMed()) + "dB>=" + LeftRules.dropDb(mTh)
+                    + ")+motion (baseline=" + mLinkBaseline + " med=" + linkMed() + ")");
+        }
+    }
+
+    /** (a) non-G link lost + motion. */
+    private void maybeLeftByLinkLost(long now, String why) {
+        if (mFk != FactRules.FK_IN_USE) return;
+        if (mLinkLostFromRestart) {
+            // v0.21.0 blind-spot fallback: process restart lost the link on G's side -> relink + car-condition check,
+            // NOT immediate LEFT. (c) absence+motion still applies after PI_NO_SAMPLE_GAP in tick.
+            if (mState == ST_WATCH_LEFT && now >= mRelinkNextAt) relinkStep(now);
+            GuardLog.i("link lost from engine restart (" + why + "): wake relink, not LEFT yet");
+            return;
+        }
+        if (LeftRules.disconnectLeft(mLinkLost, mLastMotionAt, now)) {
+            onLeftEvidence(now, "link lost (" + why + ")+motion");
+        } else {
+            GuardLog.i("link lost (" + why + ") while IN_USE: waiting motion for LEFT (no timeout)");
+        }
+    }
+
+    private boolean freshLockSnapshot(long now) {
+        return mLastLockAt > 0 && now - mLastLockAt <= Thresholds.LOCK_FRESH_MS
+                && mLastLockAt >= mAuthOkAt - 250L;
+    }
+
+    private void enterInUseFromLock1(long now, String why) {
+        boolean wasInUse = (mFk == FactRules.FK_IN_USE);
+        GuardLog.i((wasInUse ? "already IN_USE (lock=1)" : "already unlocked (lock=1) -> IN_USE, no 9001") + " (" + why + ")");
+        mNearIssuedUnlock = false;
+        mUnlockPhase = 0;
+        mUnlockRetryAt = 0;
+        mUnlockWaitLockstate = false;
+        if (!wasInUse) setFk(FactRules.FK_IN_USE, why, now);
+        if (mState != ST_WATCH_LEFT) enterWatchLeft(now, why);
+    }
+
+    private void maybeWarnLockLeftUnreachable(long now) {
+        if (mFk != FactRules.FK_LEFT_OBSERVED || !mLockPendingAfterLeft) return;
+        if (mAuthOk && !mLinkLost) return;
+        if (mLastLeftAt <= 0 || now - mLastLeftAt < LeftRules.RELINK_ALERT_DELAY_MS) return;
+        if (mLeftAlertAt > 0 && mLeftAlertAt >= mLastLeftAt) return; // once per LEFT event (cooldown until next cycle)
+        mLeftAlertAt = now;
+        GuardLog.w("LEFT pending lock but no live link after " + ((now - mLastLeftAt) / 1000)
+                + "s -> alert: possible unlocked");
+        LockAlert.notifyUnconfirmed(mCtx, "已离开车辆，但蓝牙未连接，无法自动上锁，请手动确认车锁");
+    }
+
+    /** v0.21.0 D2/decision A: release after lock = stop monitoring + unbind, NEVER send DISCONNECT. */
+    private void releaseLinkNoDisconnect(String why) {
+        if (mSessAlive || mAuthOk) {
+            GuardLog.i("release link (" + why + "): RSSI_STOP only, NO DISCONNECT (v0.21.0 decision A)");
+            sendCmd("RSSI_STOP");
+        } else {
+            GuardLog.i("release link (" + why + "): no session/auth, nothing sent");
+        }
+        scheduleBydUnbind(800L, why);
+    }
+
+    private void maybePostLockWarnings(long now, int doorStates, boolean triggeredByLockEvent) {
+        boolean door = LockRules.doorOpenWarning(doorStates);
+        if (door && (mDoorWarnedForLock || triggeredByLockEvent)) door = false;
+        boolean powered = mCar.hasAny() && mCar.fresh(now, 8000L) && mCar.powerWarning();
+        if (powered && mPowerWarnedForLock) powered = false;
+        if (!door && !powered) return;
+        if (door) mDoorWarnedForLock = true;
+        if (powered) mPowerWarnedForLock = true;
+        GuardLog.w("LOCK warnings: doorOpen=" + door + " (doorStates=" + doorStates + ")"
+                + " stillPowered=" + powered + " " + mCar.summary());
+        LockAlert.notifyLockedWarnings(mCtx, door ? doorStates : 0, powered);
+    }
+
     // ---------------- ArmGate callbacks ----------------
 
     private void onArmMotion(String why) {
         long now = SystemClock.elapsedRealtime();
         mMotionActive = true;
-        mLastMotionAt = now; // v0.17.0 B: CDM trigger motion gate (recent motion only; never for leave)
+        mLastMotionAt = now; // motion freshness only (trigger gate / left evidence), never a fact by itself
         if (mCdmPaused) {
             mCdmPaused = false;
             mCdmFailCount = 0;
@@ -638,19 +889,28 @@ public final class GuardEngine {
         }
         GuardLog.i("ArmGate motion (" + why + ")");
         if (!mEnabled) return;
+        if (mFk == FactRules.FK_IN_USE) {
+            if (mLinkLost) maybeLeftByLinkLost(now, "motion after link lost");
+            else maybeLeftByWeak(now);
+        }
         if (mState == ST_IDLE) {
-            if (!bootReady()) {
+            if (mFk == FactRules.FK_IN_USE) {
+                GuardLog.i("IN_USE: motion does not re-arm/scan (fact does not expire)");
+            } else if (!bootReady()) {
                 GuardLog.w("motion but boot gate not ready");
                 return;
+            } else {
+                mState = ST_ARMED;
+                persistRuntime(now); // v0.7.9: keep guard.xml rt_state in sync with IDLE->ARMED (motion)
+                GuardLog.i("-> ARMED (motion) fk=" + FactRules.name(mFk));
+                startPiScan();
+                maybePreheat(now);
             }
-            mState = ST_ARMED;
-            persistRuntime(now); // v0.7.9: keep guard.xml rt_state in sync with IDLE->ARMED (motion)
-            GuardLog.i("-> ARMED (motion)");
-            startPiScan();
-            maybePreheat(now);
         } else if (mState == ST_ARMED || mState == ST_COOLDOWN) {
-            if (!mScan.isPiScanning()) startPiScan();
-            maybePreheat(now);
+            if (mFk != FactRules.FK_IN_USE) {
+                if (!mScan.isPiScanning()) startPiScan();
+                maybePreheat(now);
+            }
         } else {
             GuardLog.i("session active, disarm deferred");
         }
@@ -665,6 +925,7 @@ public final class GuardEngine {
      * Trigger immediately using the recent appeared (TTL 120 s, after last suppress window).
      */
     private void maybeCdmMotionCatchUp(long now) {
+        if (!canApproach()) return;
         if (!CdmRules.motionCatchUpDue(mEnabled, bootReady(), btOn(), CdmRules.macUsable(mAutoMac),
                 screenInteractive(), mAuthOk, mState == ST_ARMED, mCdmPaused, now, mCdmLastTriggerAt,
                 mBackoffUntil, mCdmSuppressUntil, mCdmLastAppearedAt)) return;
@@ -688,6 +949,10 @@ public final class GuardEngine {
         mMotionActive = false;
         GuardLog.i("ArmGate still (10 min)");
         if (!mEnabled) return;
+        if (mFk == FactRules.FK_IN_USE) {
+            GuardLog.i("IN_USE: still does not change fact/state (no timeout)");
+            return;
+        }
         if (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT) {
             GuardLog.i("session active, disarm deferred");
             return;
@@ -696,8 +961,9 @@ public final class GuardEngine {
         stopPiScan();
         if (mState != ST_IDLE) {
             mState = ST_IDLE;
+            clearIdleResidue();
             persistRuntime(now); // v0.7.9: persist IDLE (reviewer 02:25: rt_state stayed ARMED after ArmGate still)
-            GuardLog.i("-> IDLE (still)");
+            GuardLog.i("-> IDLE (still; runtime residue cleared, FK=" + FactRules.name(mFk) + " unchanged)");
         }
         updateStatus(now);
     }
@@ -820,7 +1086,7 @@ public final class GuardEngine {
             if (CdmRules.pendingExpired(true, now, mCdmLastAppearedAt)) {
                 mCdmPendingAt = 0;
                 GuardLog.i("CDM pending retry expired (" + (CdmRules.PRESENT_TTL_MS / 1000) + "s since last appeared)");
-            } else if (CdmRules.retryDue(true, mEnabled, screenInteractive(), CdmRules.macUsable(mAutoMac),
+            } else if (canApproach() && CdmRules.retryDue(true, mEnabled, screenInteractive(), CdmRules.macUsable(mAutoMac),
                     mState == ST_ARMED, mCdmPaused, now, mBackoffUntil, mCdmLastAppearedAt, mLastMotionAt)) {
                 mCdmPendingAt = 0;
                 cdmTriggerNear(now, "catch-up retry");
@@ -831,7 +1097,9 @@ public final class GuardEngine {
                 && now - mLastCmdAt >= Thresholds.PING_KEEPALIVE_MS) {
             sendCmd("PING");
         }
-        // 3. PI silence / no-sample gap (only while PI scanning and LINK not active)
+        // 3. PI no-sample gap (only while PI scanning and LINK not active). v0.21.0 D1/D3:
+        //    - clears the window only; NOT LEFT by itself; NO silence re-arm (v0.20 backdoor removed);
+        //    - (c) absence + motion counts as LEFT only with presence memory (FK IN_USE).
         boolean linkActive = (mState == ST_WATCH_LEFT && !mLinkLost);
         if (mScan.isPiScanning() && !linkActive) {
             long ref = Math.max(mScanStartedAt, mLastPiRawAt);
@@ -841,15 +1109,25 @@ public final class GuardEngine {
                 mGapLogged = true;
                 mPiGate.clear();
                 mPiWeakStreak = 0;
-                GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000) + "s: clear window only (not LEFT, no re-arm)");
-                if (mState == ST_WATCH_LEFT && mLinkLost) {
-                    onLeftConfirmed(now, "no-sample-fallback");
+                GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000)
+                        + "s: clear window only (not LEFT by itself, no re-arm)");
+                if (LeftRules.absenceLeft(mFk == FactRules.FK_IN_USE, mAuthOk && !mLinkLost,
+                        gap, mLastMotionAt, now, mFk == FactRules.FK_IN_USE)) {
+                    onLeftEvidence(now, "absence " + (gap / 1000) + "s + motion (presence memory, no link)");
                 }
             }
-            if (gap >= Thresholds.SILENCE_REARM_MS && !mUnlockArmed && !mSessAlive) {
-                mUnlockArmed = true;
+            // v0.21.0 03:22 A: ARMED + no link/session + 60-120 s zero PI samples -> IDLE (power saving only;
+            // fact state and approach eligibility are untouched; motion wakes ARMED again).
+            if (PowerRules.armedScanIdle(mState == ST_ARMED, linkActive, mSessAlive,
+                    mScan.isPiScanning(), gap)) {
+                GuardLog.i("ARMED scan idle: no PI sample for " + (gap / 1000) + "s -> stop scan -> IDLE "
+                        + "(power saving only; FK=" + FactRules.name(mFk) + " unchanged; motion wakes)");
+                stopPiScan();
+                clearIdleResidue();
+                mState = ST_IDLE;
+                syncArmed();
                 persistRuntime(now);
-                GuardLog.i("silence re-arm: no sample for " + (gap / 1000) + "s -> unlockArmed=true");
+                updateStatus(now);
             }
         }
         // 4. cooldown expiry
@@ -880,15 +1158,16 @@ public final class GuardEngine {
         }
         if (mLockRetryAt > 0 && now >= mLockRetryAt) {
             mLockRetryAt = 0;
-            if (mLockFlowActive && mState == ST_WATCH_LEFT) {
+            if (mLockFlowActive) {
                 sendLockCmd(now); // v0.19.0: only attempt 2 (never more than LOCK_MAX_ATTEMPTS)
             } else {
                 GuardLog.w("LOCK retry dropped (flow inactive, state=" + ST_NAMES[mState] + ")");
                 mLockFlowActive = false;
             }
         }
-        // 8. WATCH_LEFT
+        // 8. WATCH_LEFT (v0.21.0: IN_USE guard; no 3-min timeout)
         if (mState == ST_WATCH_LEFT) tickWatch(now);
+        maybeWarnLockLeftUnreachable(now);
         // 9. FGS window expiry
         if (mFgsUntil > 0 && now >= mFgsUntil) stopFgsWindowIfAny();
         // 10. scan retry
@@ -936,6 +1215,22 @@ public final class GuardEngine {
             long off = LockRules.amStartOffsetMs(nextAttempt);
             if (since >= off) doAmStart(now, "retry " + (nextAttempt - 1));
         } else if (since >= Thresholds.SESSION_WAIT_MS) {
+            if (mNoRootFallback) {
+                GuardLog.w("no-root mode: skip pidof/su at " + (Thresholds.SESSION_WAIT_MS / 1000)
+                        + "s -> no session (need root or BYD app background-startable)");
+                mLastError = "无 root 模式：无法拉起/诊断官方 App（需 App 可后台拉起或关闭此开关）";
+                scheduleBydUnbind(800L, "no session (no-root mode)");
+                if (mCdmNear) {
+                    cdmFailureExit(now, "no session (no-root mode)");
+                } else {
+                    enterBackoff(now, "no session (no-root mode)");
+                    resetNearFlow();
+                    mState = ST_ARMED;
+                    persistRuntime(now);
+                }
+                updateStatus(now);
+                return;
+            }
             mPidofChecking = true;
             RootShell.exec("pidof " + PKG_APP, new RootShell.Cb() {
                 @Override
@@ -953,8 +1248,15 @@ public final class GuardEngine {
                                         + "s: pidof alive -> 模块未加载 -> "
                                         + (mCdmNear ? "CDM failure backoff" : "COOLDOWN 60s"));
                                 scheduleBydUnbind(800L, "no session (module not loaded)");
-                                if (mCdmNear) cdmFailureExit(t, "no session (module not loaded)");
-                                else enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (module not loaded)");
+                                if (mCdmNear) {
+                                    cdmFailureExit(t, "no session (module not loaded)");
+                                } else {
+                                    enterBackoff(t, "no session (module not loaded)");
+                                    resetNearFlow();
+                                    mState = ST_ARMED;
+                                    persistRuntime(t);
+                                }
+                                updateStatus(t);
                             } else if (mAmRounds < Thresholds.MAX_AM_ROUNDS) {
                                 mAmRounds++;
                                 mLastError = "App 未起/被 ANR 杀，重试一轮";
@@ -968,8 +1270,15 @@ public final class GuardEngine {
                                 GuardLog.w("no session after " + Thresholds.MAX_AM_ROUNDS + " rounds -> "
                                         + (mCdmNear ? "CDM failure backoff" : "COOLDOWN 60s"));
                                 scheduleBydUnbind(800L, "no session (2 rounds)");
-                                if (mCdmNear) cdmFailureExit(t, "no session (2 rounds)");
-                                else enterCooldown(t, Thresholds.COOLDOWN_MS, "no session (2 rounds)");
+                                if (mCdmNear) {
+                                    cdmFailureExit(t, "no session (2 rounds)");
+                                } else {
+                                    enterBackoff(t, "no session (2 rounds)");
+                                    resetNearFlow();
+                                    mState = ST_ARMED;
+                                    persistRuntime(t);
+                                }
+                                updateStatus(t);
                             }
                         }
                     });
@@ -1007,6 +1316,7 @@ public final class GuardEngine {
      */
     private void maybeReleaseAuthed(long now) {
         if (!mAuthOk) return;
+        if (mFk == FactRules.FK_IN_USE) return; // D2: IN_USE keeps its link; left evidence/lock decides release
         if (mState != ST_ARMED && mState != ST_NEAR && mState != ST_LAUNCHED) return;
         int rel = ConnectRules.authedRelease(mLastLinkAt, mAuthOkAt, now);
         if (rel == ConnectRules.REL_LINK_STALE) {
@@ -1022,8 +1332,8 @@ public final class GuardEngine {
         boolean launched = (mState == ST_LAUNCHED);
         String tag = launched ? "LAUNCHED" : (ST_NAMES[mState] + " authed");
         String reason = launched ? ("launched " + why) : (ST_NAMES[mState].toLowerCase(Locale.US) + " " + why);
-        GuardLog.w(tag + " release (" + why + ") -> disconnect + backoff (App untouched)");
-        disconnectLink(reason);
+        GuardLog.w(tag + " release (" + why + ") -> release link w/o DISCONNECT + backoff (App untouched)");
+        releaseLinkNoDisconnect(reason);
         enterBackoff(now, reason);
         stopFgsWindowIfAny();
         resetNearFlow();
@@ -1047,11 +1357,7 @@ public final class GuardEngine {
             return;
         }
         if (!mConnectSent) {
-            if (mDeferConnectUntil > 0 && now >= mDeferConnectUntil) {
-                mDeferConnectUntil = 0;
-                GuardLog.i("official App connect grace over -> send CONNECT");
-                sendConnect(now, "after app-connect grace");
-            }
+            // v0.21.0 D7: no defer/grace for official App requestConnect; gate decides when to send.
             return;
         }
         long win = ConnectRules.waitWindowMs(mChanReady);
@@ -1118,9 +1424,7 @@ public final class GuardEngine {
         } else {
             if (now >= mRelinkNextAt) relinkStep(now);
         }
-        if (now - mWatchStartedAt >= Thresholds.WATCH_LEFT_MAX_MS) {
-            watchTimeout(now);
-        }
+        // v0.21.0 D1: no 3-min watch timeout; IN_USE persists until real LEFT evidence and lock flow.
     }
 
     // ---------------- PI scan control ----------------
@@ -1247,7 +1551,7 @@ public final class GuardEngine {
                 mLastPiRssi = rssi;
                 mPiGate.replaceLast(rssi);
                 mLastPiRawAt = now;
-                GuardLog.i("PI " + src + " merge-cluster rssi=" + rssi + " med=" + mPiGate.median());
+                GuardLog.v("PI " + src + " merge-cluster rssi=" + rssi + " med=" + mPiGate.median());
                 evaluatePi(rssi, now, false);
             } else {
                 mLastPiRawAt = now;
@@ -1272,7 +1576,7 @@ public final class GuardEngine {
         if (act == PiGate.ACT_SHIFT) {
             GuardLog.i("OUTLIER level-shift rssi=" + rssi + " -> window reset, med=" + mPiGate.median() + " (may trigger)");
         }
-        GuardLog.i("PI " + src + " rssi=" + rssi + " med=" + mPiGate.median() + " n=" + mPiGate.size());
+        GuardLog.v("PI " + src + " rssi=" + rssi + " med=" + mPiGate.median() + " n=" + mPiGate.size());
         evaluatePi(rssi, now, true);
     }
 
@@ -1286,32 +1590,29 @@ public final class GuardEngine {
             else mPiNearStreak = 0;
         }
         int med = mPiGate.median();
-        if (!mUnlockArmed) {
-            if (!connected && isNew && mPiWeakStreak >= 3) {
-                GuardLog.i("LEFT_PI: 3 samples <= " + mTh.lockPrep + " (med=" + med + ")");
-                if (mState == ST_WATCH_LEFT) {
-                    onLeftConfirmed(now, "LEFT_PI");
-                    return;
-                }
-                mUnlockArmed = true;
-                persistRuntime(now);
-                GuardLog.i("unlockArmed=true (LEFT_PI)");
+        if (mFk == FactRules.FK_IN_USE) {
+            // v0.21.0 D1: IN_USE never re-arms from weak samples (old LEFT_PI re-arm removed).
+            // PI weak x3 + motion without a live link is left evidence (D3); no-sample alone is not.
+            if (!connected && isNew && mPiWeakStreak >= 3 && CdmRules.motionFresh(mLastMotionAt, now)) {
+                onLeftEvidence(now, "PI weak x3 (med=" + med + ")+motion, no live link");
+                return;
             }
+            if (rssi >= mTh.pullAbs) logNearIgnored(now, rssi);
+            return;
+        }
+        if (!canApproach()) {
             if (rssi >= mTh.pullAbs) logNearIgnored(now, rssi);
             return;
         }
         boolean broke = false;
         if (rssi >= mTh.breakStrong) broke = breakStrong(now, rssi, "PI");
-        if (mState == ST_COOLDOWN) return;
-        if (mState == ST_WATCH_LEFT) {
-            if (mLinkLost && isNew && mPiWeakStreak >= 3) onLeftConfirmed(now, "LEFT_PI");
-            return;
-        }
+        if (mState == ST_COOLDOWN) return; // only unlock-fail cooldown can remain here (not broken by design)
+        if (mState == ST_WATCH_LEFT) return; // IN_USE handled above; other FK never uses WATCH_LEFT
         if (mState == ST_NEAR) {
             if (mAuthOk) return; // v0.7.4: session alive & authed (manual App connect): LINK near handles unlock; no CONNECT, no cancel
             if (!mConnectSent) {
                 if (mSessAlive && mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && rssi >= mTh.connectGate) {
-                    evaluateConnectGate(now); // v0.7.5: single gate path (hooks READY wait / official-App defer / gate sample)
+                    evaluateConnectGate(now); // v0.7.5: single gate path (hooks READY wait / gate sample)
                 } else if (isNew && mPiWeakStreak >= 3) {
                     cancelNear(now, "3 weak samples <= " + mTh.lockPrep);
                 }
@@ -1319,7 +1620,7 @@ public final class GuardEngine {
             return;
         }
         if (mState == ST_LAUNCHED) {
-            if (mAuthOk && mPiNearFallback && mPiNearStreak >= 2 && med >= mTh.unlockFire
+            if (mAuthOk && mPiNearFallback && mApproach.isFarSeen() && mPiNearStreak >= 2 && med >= mTh.unlockFire
                     && mLastLinkAt > 0 && now - mLastLinkAt > Thresholds.LINK_STALE_MS) {
                 GuardLog.i("PI_NEAR fallback: 2 samples >= " + mTh.unlockFire + " (med=" + med + "), LINK stale");
                 onLinkNear(now, "pi_near");
@@ -1327,68 +1628,42 @@ public final class GuardEngine {
             return;
         }
         if (mState == ST_ARMED) {
-            if (mAuthOk && mPiNearFallback && mPiNearStreak >= 2 && med >= mTh.unlockFire
+            if (mAuthOk && mPiNearFallback && mApproach.isFarSeen() && mPiNearStreak >= 2 && med >= mTh.unlockFire
                     && mLastLinkAt > 0 && now - mLastLinkAt > Thresholds.LINK_STALE_MS) {
                 GuardLog.i("PI_NEAR fallback: 2 samples >= " + mTh.unlockFire + " (med=" + med + "), LINK stale");
                 onLinkNear(now, "pi_near");
                 return;
             }
-            boolean inBackoff = now < mBackoffUntil;
-            int act;
-            int prev = -127;
-            if (isNew) {
-                if (mPullGate.isCandidate() && now - mPullGate.candidateAt() > Thresholds.PULL_CANDIDATE_TTL_MS) {
-                    GuardLog.i("PULL candidate expired after " + ((now - mPullGate.candidateAt()) / 1000)
-                            + "s -> normal");
+            if (!isNew) return;
+            // v0.21.0 D4: approach trajectory (far -> >=2 samples >= CONNECT_GATE); no single-sample confirm/escape.
+            int act = mApproach.onPiSample(rssi, mTh);
+            if (act == ApproachRules.ACT_BLOCKED_NO_FAR) {
+                if (now - mLastNearIgnoredLogAt >= 5000L) {
+                    mLastNearIgnoredLogAt = now;
+                    GuardLog.i("PULL blocked: no far->near trajectory rssi=" + rssi
+                            + " (single/steady strong samples ignored; D4)");
                 }
-                prev = mPiGate.prevSample();
-                act = mPullGate.onSample(rssi, prev, now, mUnlockArmed, mSessAlive, mTh);
-            } else if (rssi >= mTh.breakStrong) {
-                act = PullGate.ACT_ESCAPE;
-            } else {
                 return;
             }
-            if (act == PullGate.ACT_NONE) return;
-            if (act == PullGate.ACT_SESSION) {
-                // v0.7.4 (PullGate dead-code fix): session alive -> NEAR without launch.
-                // v0.7.7: respect backoff here too, otherwise an orphaned session re-enters NEAR right after
-                // LAUNCHED release and the hold+release loop never backs off.
-                if (inBackoff && !broke) {
-                    GuardLog.i("PULL session alive rssi=" + rssi + " but backoff active ("
-                            + remain(mBackoffUntil, now) + "s left) -> no pull (wait backoff expiry or BREAK_STRONG)");
-                    return;
-                }
-                GuardLog.i("PULL session alive rssi=" + rssi + " (no launch)");
-                enterNear(now, rssi, false);
+            if (act == ApproachRules.ACT_CANDIDATE) {
+                GuardLog.i("PULL candidate rssi=" + rssi + " med=" + med + " far=" + mApproach.isFarSeen()
+                        + " (needs >=" + ApproachRules.CONFIRM_SAMPLES + " samples >= GATE " + mTh.connectGate + ")");
                 return;
             }
-            if (act == PullGate.ACT_CANDIDATE) {
-                GuardLog.i("PULL candidate rssi=" + rssi + " prev=" + prev + " (no launch, ttl "
-                        + (Thresholds.PULL_CANDIDATE_TTL_MS / 1000) + "s)");
-                return;
-            }
-            if (act == PullGate.ACT_CONFIRM) {
-                boolean rise = prev > -127 && rssi >= prev + Thresholds.RISE_DB;
-                GuardLog.i("PULL confirm rssi=" + rssi + " prev=" + prev
-                        + (rise ? " (rise>=" + Thresholds.RISE_DB + "dB)" : " (>=CONNECT_GATE)"));
-                if (inBackoff && !broke) {
-                    GuardLog.w("PULL confirmed but backoff active (" + remain(mBackoffUntil, now)
-                            + "s left) -> no pull (wait backoff expiry or BREAK_STRONG)");
-                    return;
-                }
-            } else if (act == PullGate.ACT_ESCAPE) {
-                inBackoff = false; // breakStrong cleared backoff already
-            }
-            if (rssi >= mTh.pullAbs) {
+            if (act == ApproachRules.ACT_CONFIRM) {
+                GuardLog.i("PULL confirm (approach trajectory) rssi=" + rssi + " med=" + med
+                        + " far=" + mApproach.isFarSeen() + " streak=" + mApproach.strongStreak()
+                        + " >=GATE " + mTh.connectGate + (broke ? " (cleared backoff)" : ""));
                 if (mSessAlive) {
+                    GuardLog.i("PULL session alive rssi=" + rssi + " (no launch)");
                     enterNear(now, rssi, false);
-                } else if (broke || act == PullGate.ACT_ESCAPE || now - mLastAmStartAt >= Thresholds.PULL_GAP_MS) {
+                } else if (now - mLastAmStartAt >= Thresholds.APPROACH_RELAUNCH_GAP_MS) {
                     enterNear(now, rssi, true);
                 } else {
-                    GuardLog.i("PULL suppressed: launch gap (" + ((now - mLastAmStartAt) / 1000) + "s < 30s)");
+                    GuardLog.i("PULL deferred: relaunch gap (" + ((now - mLastAmStartAt) / 1000) + "s < "
+                            + (Thresholds.APPROACH_RELAUNCH_GAP_MS / 1000) + "s)");
                 }
             }
-            return;
         }
     }
 
@@ -1457,6 +1732,7 @@ public final class GuardEngine {
         mFastStreak = 0;
         mNormalStreak = 0;
         mWeakStreak = 0;
+        mWeakSinceAt = 0;
         mLastRssiTs = -1;
         mLastLinkRssi = -127;
     }
@@ -1486,16 +1762,23 @@ public final class GuardEngine {
         mSampleN = n;
         addLinkWin(rssi);
         int med = linkMed();
-        GuardLog.i("RSSI " + rssi + " med=" + med + " avg=" + avg + " st=" + state + " n=" + n);
+        GuardLog.v("RSSI " + rssi + " med=" + med + " avg=" + avg + " st=" + state + " n=" + n);
+        if (mLinkBaseline <= -127) mLinkBaseline = rssi; // same-link baseline = first sample of this auth session
+        mApproach.onLinkSample(rssi, mTh);
         if (rssi >= mTh.nearFast) mFastStreak++;
         else if (rssi < mTh.nearFast - Thresholds.HYST_DB) mFastStreak = 0;
         if (rssi >= mTh.unlockFire) mNormalStreak++;
         else if (rssi < mTh.unlockFire - Thresholds.HYST_DB) mNormalStreak = 0;
-        if (rssi <= mTh.lockFire) mWeakStreak++;
-        else mWeakStreak = 0;
+        if (rssi <= mTh.lockFire) {
+            mWeakStreak++;
+            if (mWeakStreak == 1) mWeakSinceAt = now;
+        } else {
+            mWeakStreak = 0;
+            mWeakSinceAt = 0;
+        }
 
-        // v0.7.4: LINK strong-signal break (docs/14 s4.3/s4.6) - same rule as PI samples.
-        // After breakStrong the state is ARMED so this same sample continues into the NEAR evaluation below.
+        // v0.7.4: LINK strong-signal break (docs/14 s4.3/s4.6). It only clears backoff/cooldown;
+        // v0.21.0 D4: a single strong sample never triggers unlock (ApproachRules needs far + multi-frame).
         if (mUnlockArmed && rssi >= mTh.breakStrong
                 && (mState == ST_COOLDOWN || mBackoffLevel > 0 || now < mBackoffUntil)) {
             breakStrong(now, rssi, "LINK");
@@ -1504,37 +1787,39 @@ public final class GuardEngine {
             boolean fast = mFastStreak >= 2 && med >= mTh.nearFast;
             boolean normal = mNormalStreak >= 3 && med >= mTh.unlockFire;
             if (fast || normal) onLinkNear(now, fast ? "fast" : "normal");
-        } else if (mState == ST_WATCH_LEFT && !mLinkLost) {
-            if (mWeakStreak >= 3 && med <= mTh.lockFire) {
-                if (now - mLastAbortAt < Thresholds.ABORT_SUPPRESS_MS) {
-                    GuardLog.i("LEFT_LINK candidate suppressed (ABORT_SUPPRESS 30s)");
-                } else {
-                    onLeftConfirmed(now, "LEFT_LINK");
-                }
-            }
         }
+        // v0.21.0 D3: leave evidence (b) evaluated on every LINK sample while IN_USE (any state with auth).
+        if (mFk == FactRules.FK_IN_USE) maybeLeftByWeak(now);
     }
 
     private void onLinkNear(long now, String kind) {
         if (!mAuthOk) return;
-        if (!mUnlockArmed) {
+        boolean fresh = freshLockSnapshot(now);
+        boolean cooldown = now - mLastIssueAt < Thresholds.NEAR_COOLDOWN_MS;
+        int act = UnlockRules.decide(canApproach(), mApproach.isFarSeen(), fresh, mLastKnownLock,
+                mCar.speedBlocks(), cooldown, mNearIssuedUnlock);
+        if (act == UnlockRules.ACT_UNLOCK) {
+            GuardLog.i("UNLOCK guard ok (" + kind + "): fk=" + FactRules.name(mFk) + " far=1 lock=2 snapshotAge="
+                    + (now - mLastLockAt) + "ms speed=unknown/ok");
+            sendUnlock(now, kind);
+            return;
+        }
+        if (act == UnlockRules.ACT_ALREADY_UNLOCKED) {
+            enterInUseFromLock1(now, "lock=1 fresh (" + kind + ")");
+            return;
+        }
+        if (act == UnlockRules.ACT_VETO_NOT_APPROACH) {
             logNearIgnored(now, mLastLinkRssi);
             return;
         }
-        if (now - mLastIssueAt < Thresholds.NEAR_COOLDOWN_MS) {
-            GuardLog.i("near ignored, cooldown (" + kind + ")");
-            return;
+        if (act == UnlockRules.ACT_WAIT_SNAPSHOT || act == UnlockRules.ACT_ALREADY_ISSUED) {
+            return; // waiting for LOCK(auto)/LOCKSTATE or unlock already issued in this approach
         }
-        if (mNearIssuedUnlock) return;
-        boolean fresh = mLastLockAt > 0 && now - mLastLockAt <= Thresholds.LOCK_FRESH_MS;
-        if (LockRules.skipAlreadyUnlocked(fresh, mLastKnownLock)) {
-            GuardLog.i("skip:already_unlocked (lastLock fresh " + (now - mLastLockAt) + "ms, lock=1)");
-            mUnlockArmed = false;
-            persistRuntime(now);
-            enterWatchLeft(now, "skip:already_unlocked");
-            return;
+        if (now - mLastNearIgnoredLogAt >= 5000L) {
+            mLastNearIgnoredLogAt = now;
+            GuardLog.i("UNLOCK veto (" + kind + "): " + UnlockRules.reason(act) + " rssi=" + mLastLinkRssi
+                    + " lock=" + mLastKnownLock + " snapshotFresh=" + fresh + " fk=" + FactRules.name(mFk));
         }
-        sendUnlock(now, kind);
     }
 
     private void sendUnlock(long now, String why) {
@@ -1664,29 +1949,22 @@ public final class GuardEngine {
             GuardLog.w("hooks not ready after " + (ConnectRules.HOOKS_WAIT_MS / 1000) + "s -> CONNECT anyway");
             mHooksReady = true;
         }
-        // v0.7.5: serialize with the official App's own connect flow (it fires requestConnect on foreground
-        // return; 20:51:08/20:51:48): do not add a competing CONNECT while that flow is in progress.
-        if (now < mDeferConnectUntil) {
-            if (now - mLastDeferLogAt >= 5000L) {
-                mLastDeferLogAt = now;
-                GuardLog.i("CONNECT deferred " + ((mDeferConnectUntil - now) / 1000)
-                        + "s (official App requestConnect in progress, no competing CONNECT)");
-            }
-            return;
-        }
+        // v0.21.0 D7: official App requestConnect no longer defers G CONNECT (user: 不让路);
+        // only one in-flight CONNECT is kept by mConnectSent itself.
         sendConnect(now, mCdmNear ? "cdm direct" : ("gate rssi=" + mLastPiRssi));
     }
 
     private void gateTimeout(long now) {
         if (mCdmNear) {
             GuardLog.w("CDM gate timeout " + (Thresholds.CONNECT_WAIT_MS / 1000)
-                    + "s (no CONNECT after session ready) -> disconnect + CDM failure backoff (App untouched)");
-            disconnectLink("cdm gate timeout");
+                    + "s (no CONNECT after session ready) -> release link (no DISCONNECT) + CDM failure backoff (App untouched)");
+            releaseLinkNoDisconnect("cdm gate timeout");
             cdmFailureExit(now, "gate timeout");
             return;
         }
-        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate + ") -> disconnect + backoff (App untouched)");
-        disconnectLink("gate timeout");
+        GuardLog.w("CONNECT gate timeout 60s (no sample >= " + mTh.connectGate
+                + ") -> release link (no DISCONNECT) + backoff (App untouched)");
+        releaseLinkNoDisconnect("gate timeout");
         enterBackoff(now, "gate timeout");
         stopFgsWindowIfAny();
         resetNearFlow();
@@ -1742,19 +2020,26 @@ public final class GuardEngine {
     private void failConnect(long now, String reason) {
         mLastError = "连接失败(" + reason + ")";
         if (mCdmNear) {
-            GuardLog.w("CONNECT failed (" + reason + ") [CDM flow] -> backoff (App untouched)");
+            GuardLog.w("CONNECT failed (" + reason + ") [CDM flow] -> release + CDM failure backoff (no DISCONNECT; App untouched)");
             scheduleBydUnbind(800L, "connect fail");
             cdmFailureExit(now, "connect fail " + reason);
             return;
         }
-        GuardLog.w("CONNECT failed (" + reason + ") -> cooldown 30s (disconnect only, App untouched)");
+        // v0.21.0 D7: connect failure backoff only throttles relaunch; it must NOT block unlock/approach
+        // (v0.20 entered a 30 s COOLDOWN here and blocked the door-side unlock after weak-signal 302).
+        GuardLog.w("CONNECT failed (" + reason + ") -> backoff only, non-blocking approach (no DISCONNECT; D7)");
         scheduleBydUnbind(800L, "connect fail");
-        enterCooldown(now, Thresholds.CONNECT_FAIL_COOLDOWN_MS, "connect fail " + reason);
+        enterBackoff(now, "connect fail " + reason);
+        resetNearFlow();
+        mState = ST_ARMED;
+        mAuthOk = false;
+        persistRuntime(now);
+        updateStatus(now);
     }
 
     private void cancelNear(long now, String why) {
-        GuardLog.w("NEAR cancel (" + why + ") -> disconnect + backoff (App untouched)");
-        if (mLastAmStartAt > 0 || mSessAlive || mAuthOk) disconnectLink("near cancel");
+        GuardLog.w("NEAR cancel (" + why + ") -> release link (no DISCONNECT) + backoff (App untouched)");
+        releaseLinkNoDisconnect("near cancel");
         stopFgsWindowIfAny();
         enterBackoff(now, "near cancel: " + why);
         resetNearFlow();
@@ -1805,13 +2090,18 @@ public final class GuardEngine {
         mConnectSent = false;
         mConnectProgressAt = 0;
         mChanReady = false;
-        mDeferConnectUntil = 0;
-        GuardLog.i("AUTH_OK -> RSSI_START");
+        mLinkBaseline = -127; // v0.21.0 D3: same-link baseline resets on every auth
+        mWeakSinceAt = 0;
+        GuardLog.i("AUTH_OK -> RSSI_START (baseline reset; fk=" + FactRules.name(mFk) + ")");
         sendCmd("RSSI_START");
         mLastRssiStartAskAt = now;
         mLastLinkAt = now;
         mLinkStaleLogged = false;
+        mLinkLostFromRestart = false;
         clearLinkWin();
+        if (mFk == FactRules.FK_IN_USE && (mState == ST_NEAR || mState == ST_LAUNCHED)) {
+            enterWatchLeft(now, "auth while IN_USE -> guard (no unlock)");
+        }
         if (mCdmNear && (mBackoffLevel > 0 || mBackoffUntil > 0 || mCdmFailCount > 0 || mCdmPaused)) {
             // v0.17.0 A: "成功清零" - a CDM-origin flow that reaches AUTH_OK resets backoff/fail counter
             mBackoffLevel = 0;
@@ -1844,8 +2134,9 @@ public final class GuardEngine {
         mFastStreak = 0;
         mNormalStreak = 0;
         mWeakStreak = 0;
+        mWeakSinceAt = 0;
         if (mLastLinkAt == 0) mLastLinkAt = now;
-        GuardLog.i("-> WATCH_LEFT (" + why + ") 3min max, PI scan paused, LINK kept");
+        GuardLog.i("-> WATCH_LEFT (" + why + ") = IN_USE guard: link kept, PI scan paused, NO timeout");
         stopPiScan();
         stopFgsWindowIfAny();
         persistRuntime(now);
@@ -1869,12 +2160,14 @@ public final class GuardEngine {
         mRelinkAttempts = 0;
         clearPiWindow();
         clearLinkWin();
+        mApproach.noteFar(); // absence is a far observation (D4 trajectory)
         mLastPiRawAt = now;
         mGapLogged = false;
-        GuardLog.w("WATCH_LEFT link lost (" + why + ") -> 60s broadcast grace, PI scan on, relink queue");
+        GuardLog.w("WATCH_LEFT link lost (" + why + ") -> PI scan on, relink queue (no G disconnect)");
         startPiScan();
         mLastPiRawAt = now;
         mScanStartedAt = now;
+        maybeLeftByLinkLost(now, why);
     }
 
     private void relinkStep(long now) {
@@ -1894,31 +2187,13 @@ public final class GuardEngine {
         }
     }
 
+    /** v0.21.0 D1: disabled. 3-min timeout must not wipe IN_USE (kept only as a log marker if ever called). */
     private void watchTimeout(long now) {
-        GuardLog.w("WATCH_LEFT timeout 3min (loiter) -> disconnect + stop scan -> IDLE, unlockArmed stays false (App untouched)");
-        mUnlockArmed = false;
-        persistRuntime(now);
-        finishLeft(now, "watch timeout", false);
+        GuardLog.i("watchTimeout disabled in v0.21.0 (IN_USE persists; use real LEFT evidence)");
     }
 
     private void onLeftConfirmed(long now, String why) {
-        if (mState != ST_WATCH_LEFT) {
-            GuardLog.i("LEFT_CONFIRMED (" + why + ")");
-            finishLeft(now, why, true);
-            return;
-        }
-        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockQueryPurpose == 2 || mLockCmdPending || mLockRetryAt > 0) return; // v0.18.0: one lock flow only
-        if (now - mLastAbortAt < Thresholds.ABORT_SUPPRESS_MS) {
-            GuardLog.i("LEFT(" + why + ") suppressed (ABORT_SUPPRESS 30s)");
-            return;
-        }
-        mLockAttempts = 0;
-        mLockFailReason = null; // v0.20.0 A
-        mLockFlowActive = true; // v0.18.0: blocks repeated LEFT_CONFIRMED re-entry (no LOCKSTATE rerun/reset)
-        mLockQueryPurpose = 1;
-        mLockQueryAt = now;
-        GuardLog.i("LEFT_CONFIRMED (" + why + ") -> LOCKSTATE pre-check");
-        sendCmd("LOCKSTATE");
+        onLeftEvidence(now, why);
     }
 
     private void resolvePrelockQuery(int lock, long now, String why) {
@@ -1927,8 +2202,7 @@ public final class GuardEngine {
         GuardLog.i("pre-lock LOCKSTATE -> lock=" + lock + " (" + why + ")");
         if (lock == 2) {
             GuardLog.i("auto_relock: lock already 2 -> skip 9002");
-            LockAlert.clear(mCtx);
-            finishLeft(now, "auto_relock", true);
+            onLockFlowLocked(now, "auto_relock (precheck lock=2)", -1);
             return;
         }
         sendLockCmd(now);
@@ -1977,14 +2251,64 @@ public final class GuardEngine {
         sendCmd("LOCKSTATE");
     }
 
+    /** Common "locked confirmed" path for LEFT lock flow vs manual button flow (v0.21.0 D5/D6). */
+    private void onLockFlowLocked(long now, String why, int doorStates) {
+        boolean fromLeft = mLockFlowFromLeft;
+        mLockCmdPending = false;
+        mLockRetryAt = 0;
+        mLockQueryPurpose = 0;
+        LockAlert.clear(mCtx);
+        mLastLockOkAt = now;
+        mDoorWarnedForLock = false;
+        mPowerWarnedForLock = false;
+        if (fromLeft) {
+            finishLeft(now, why, true);
+            mLockPendingAfterLeft = false;
+            maybePostLockWarnings(now, doorStates, false);
+        } else {
+            finishManualLockOk(now, why);
+            maybePostLockWarnings(now, doorStates, false);
+        }
+    }
+
+    private void finishManualLockOk(long now, String why) {
+        mLockQueryPurpose = 0;
+        mLockCmdPending = false;
+        mLockRetryAt = 0;
+        mLockFlowActive = false;
+        mLockAttempts = 0;
+        mLockFailReason = null;
+        mLockFlowFromLeft = false;
+        mDoorWarnedForLock = false;
+        mPowerWarnedForLock = false;
+        if (mFk == FactRules.FK_IN_USE) {
+            GuardLog.i("MANUAL LOCK ok (" + why + ") -> stay IN_USE, link kept");
+            persistRuntime(now);
+        } else {
+            GuardLog.i("MANUAL LOCK ok (" + why + ") -> FK LEFT_OBSERVED, release w/o DISCONNECT");
+            setFk(FactRules.FK_LEFT_OBSERVED, "manual lock ok", now);
+            mApproach.noteFar();
+            releaseLinkNoDisconnect("manual lock ok");
+            stopPiScan();
+            stopFgsWindowIfAny();
+            resetNearFlow();
+            clearLinkWin();
+            mAuthOk = false;
+            mLinkLost = false;
+            mState = ST_IDLE;
+            clearIdleResidue();
+            persistRuntime(now);
+        }
+        updateStatus(now);
+    }
+
     private void resolveLockVerify(int lock, long now, String src) {
         if (mLockQueryPurpose != 2) return;
         mLockQueryPurpose = 0;
         int out = LockRules.lockVerifyOutcome(lock);
         if (out == LockRules.VERIFY_LOCKED) {
             GuardLog.i("LOCK verify LOCKSTATE -> lock=2 (" + src + ") -> locked confirmed");
-            LockAlert.clear(mCtx);
-            finishLeft(now, "LOCK verified lock=2", true);
+            onLockFlowLocked(now, "LOCK verified lock=2", -1);
         } else if (out == LockRules.VERIFY_UNLOCKED) {
             GuardLog.w("LOCK verify LOCKSTATE -> lock=1 (" + src + ", reason=" + mLockFailReason + ") -> still unlocked -> alert + finish");
             finishLockUnconfirmed(now, LockRules.lockUnconfirmedText(mLockFailReason, true));
@@ -1998,23 +2322,34 @@ public final class GuardEngine {
         mLastError = "上锁未确认";
         GuardLog.w("LOCK unconfirmed -> notify: " + text);
         LockAlert.notifyUnconfirmed(mCtx, text);
-        finishLeft(now, "LOCK unconfirmed", false);
+        if (mLockFlowFromLeft) {
+            finishLeft(now, "LOCK unconfirmed", false);
+            mLockPendingAfterLeft = false;
+        } else {
+            mLockQueryPurpose = 0;
+            mLockCmdPending = false;
+            mLockRetryAt = 0;
+            mLockFlowActive = false;
+            mLockAttempts = 0;
+            mLockFailReason = null;
+            mLockFlowFromLeft = false;
+            persistRuntime(now);
+            updateStatus(now);
+        }
     }
 
     private void onLockResult(int result, String failReason, int doorStates, long now) {
         if (LockRules.lockResultIsSuccess(mLockCmdPending, mLockFlowActive, mLockAttempts, result)) {
             GuardLog.i("LOCK result=1 ok (pending=" + mLockCmdPending + ", flow=" + mLockFlowActive
                     + ", attempts=" + mLockAttempts + ", verify=" + (mLockQueryPurpose == 2)
-                    + ", doorStates=" + doorStates + ")");
-            mLockCmdPending = false;
-            mLockRetryAt = 0;
-            boolean doorWarn = LockRules.doorOpenWarning(doorStates); // v0.20.0 B
-            LockAlert.clear(mCtx);
-            finishLeft(now, "LOCK 9002 ok", true);
-            if (doorWarn) {
-                GuardLog.w("LOCK 9002 ok but doorStates=" + doorStates + " (&0x3F != 0) -> door-open reminder");
-                LockAlert.notifyDoorOpen(mCtx, doorStates);
-            }
+                    + ", doorStates=" + doorStates + ", fromLeft=" + mLockFlowFromLeft + ")");
+            onLockFlowLocked(now, "LOCK 9002 ok", doorStates);
+            return;
+        }
+        if (result == 1 && !mLockCmdPending && !mLockFlowActive && mLockAttempts == 0) {
+            // v0.21.0 D6: external 9002 (official App / other) — e.g. 21:27:34.305: record only.
+            GuardLog.i("EXTERNAL 9002 result=1 (not G; official App/other) recorded only; FK unchanged ("
+                    + FactRules.name(mFk) + ")");
             return;
         }
         if (!mLockCmdPending) {
@@ -2036,6 +2371,10 @@ public final class GuardEngine {
         lockAttemptFailed(now, "result=" + result + " failReason=" + failReason);
     }
 
+    /**
+     * v0.21.0 D2/D5: left/lock completion. Fact becomes LEFT_OBSERVED; link released per user decision A
+     * (RSSI_STOP + unbind, NO DISCONNECT); no timeout, no re-arm flag anymore (rearm arg kept for call compatibility).
+     */
     private void finishLeft(long now, String why, boolean rearm) {
         mLockQueryPurpose = 0;
         mLockCmdPending = false;
@@ -2043,15 +2382,18 @@ public final class GuardEngine {
         mLockFlowActive = false;
         mLockAttempts = 0;
         mLockFailReason = null;
+        mLockFlowFromLeft = false;
         mBackoffLevel = 0;
         mBackoffUntil = 0;
-        mUnlockArmed = rearm;
-        mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: do not re-trigger while walking away in BLE range
+        mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS;
         mCdmPendingAt = 0;
-        mCdmFailCount = 0; // v0.17.0 A: LEFT resets CDM failure backoff/pause
+        mCdmFailCount = 0;
         mCdmPaused = false;
+        if (mFk != FactRules.FK_LEFT_OBSERVED) setFk(FactRules.FK_LEFT_OBSERVED, "finishLeft: " + why, now);
+        mApproach.noteFar();
+        mUnlockArmed = FactRules.armedDerived(mFk);
         persistRuntime(now);
-        disconnectLink("left:" + why);
+        releaseLinkNoDisconnect("left:" + why);
         stopPiScan();
         stopFgsWindowIfAny();
         resetNearFlow();
@@ -2059,16 +2401,40 @@ public final class GuardEngine {
         mAuthOk = false;
         mLinkLost = false;
         mState = ST_IDLE;
-        persistRuntime(now); // v0.7.4: persist the final IDLE state (rt_state was left stale as WATCH_LEFT)
-        GuardLog.i("LEFT done (" + why + ") -> unlockArmed=" + rearm + ", state=IDLE");
+        clearIdleResidue();
+        persistRuntime(now);
+        GuardLog.i("LEFT done (" + why + ") -> fk=" + FactRules.name(mFk)
+                + ", state=IDLE, armed=" + mUnlockArmed + ", link released without DISCONNECT");
         updateStatus(now);
     }
 
-    // ---------------- manual_lock / lock events ----------------
+    // ---------------- lock events (v0.21.0 D6: lock != leave, lock != re-arm) ----------------
 
     private void onLockEvent(int lock, String src, long now) {
+        onLockEvent(lock, src, null, now);
+    }
+
+    private void onLockEvent(int lock, String src, Intent it, long now) {
+        if (it != null) {
+            boolean has = it.hasExtra("powerGear") || it.hasExtra("readyLight") || it.hasExtra("carStatus");
+            if (has) {
+                mCar.powerGear = it.getIntExtra("powerGear", -1);
+                mCar.readyLight = it.getIntExtra("readyLight", -1);
+                mCar.carStatus = it.getIntExtra("carStatus", -1);
+                mCar.speedKmh = it.getFloatExtra("speedKmh", -1f);
+                String d = it.getStringExtra("desc");
+                if (d != null) mCar.desc = d;
+                mCar.at = now;
+            } else {
+                String d = it.getStringExtra("desc");
+                if (d != null && d.length() > 0) {
+                    mCar.desc = d;
+                    mCar.at = now;
+                }
+            }
+        }
         if (lock != 1 && lock != 2) {
-            GuardLog.i("LOCK(" + src + ") unknown/placeholder ignored (lock=" + lock + ")");
+            GuardLog.i("LOCK(" + src + ") unknown/placeholder ignored (lock=" + lock + ") " + mCar.summary());
             if (mLockQueryPurpose == 1) {
                 resolvePrelockQuery(-1, now, "unknown from " + src);
             } else if (mLockQueryPurpose == 2) {
@@ -2085,7 +2451,7 @@ public final class GuardEngine {
         mLastLockAt = now;
         if (lock == 1 && mLastUnlockAckAt > 0) mSeenLock1AfterAck = true;
         persistRuntime(now);
-        GuardLog.i("LOCK(" + src + ") lock=" + lock + " prev=" + prev);
+        GuardLog.i("LOCK(" + src + ") lock=" + lock + " prev=" + prev + " " + mCar.summary());
         if (lock == 1) LockAlert.clear(mCtx); // v0.19.0: next unlock clears any stale unconfirmed alert
         if (mLockQueryPurpose == 1) {
             resolvePrelockQuery(lock, now, src);
@@ -2099,58 +2465,70 @@ public final class GuardEngine {
             resolveUnlockLockstate(lock, now);
             return;
         }
-        // v0.18.0 (4): car says lock=1 while we are locking -> user unlocked; drop pending 9002 retries, abandon lock
-        if (lock == 1 && prev != 1 && mLockFlowActive && mLockAttempts > 0 && mState == ST_WATCH_LEFT) {
-            GuardLog.w("LOCK cancel: car callback lock=1 (user unlocked) -> drop pending 9002 retries, abandon lock");
+        // v0.21.0 D6: lock flow cancel (car says lock=1 -> user unlocked again) returns to IN_USE, link kept.
+        if (lock == 1 && prev != 1 && mLockFlowActive && mLockAttempts > 0) {
+            GuardLog.w("LOCK cancel: car callback lock=1 during lock flow -> drop retries, back to IN_USE (link kept)");
             mLockCmdPending = false;
             mLockRetryAt = 0;
+            mLockQueryPurpose = 0;
+            mLockFlowActive = false;
+            mLockAttempts = 0;
+            mLockFailReason = null;
+            mLockFlowFromLeft = false;
             LockAlert.clear(mCtx);
-            finishLeft(now, "lock canceled (car lock=1)", true);
+            mLockPendingAfterLeft = false;
+            setFk(FactRules.FK_IN_USE, "lock canceled (car lock=1)", now);
+            mApproach.reset();
+            if (mAuthOk && !mLinkLost && mState != ST_WATCH_LEFT) enterWatchLeft(now, "lock canceled -> IN_USE");
+            persistRuntime(now);
+            updateStatus(now);
             return;
         }
-        // v0.18.0 (3): car lock callback lock=2 during lock flow counts as success (stop retries early)
-        if (lock == 2 && prev != 2 && mLockFlowActive && (mLockCmdPending || mLockAttempts > 0 || mLockRetryAt > 0)) {
+        // v0.21.0 D6: lock=2 during lock flow = success (works in any state, not only WATCH_LEFT)
+        if (lock == 2 && prev != 2 && mLockFlowActive
+                && (mLockCmdPending || mLockAttempts > 0 || mLockRetryAt > 0 || mLockQueryPurpose == 0)) {
             GuardLog.i("LOCK cb lock=2 during lock flow -> success (attempts=" + mLockAttempts
-                    + ", pending=" + mLockCmdPending + ")");
-            mLockCmdPending = false;
-            mLockRetryAt = 0;
-            LockAlert.clear(mCtx);
-            finishLeft(now, "LOCK cb lock=2", true);
+                    + ", pending=" + mLockCmdPending + ", src=" + src + ")");
+            onLockFlowLocked(now, "LOCK cb lock=2", -1);
             return;
         }
-        boolean posOk = mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_WATCH_LEFT
-                || (mLastPiAt > 0 && now - mLastPiAt <= Thresholds.PI_FRESH_MS && mLastPiRssi >= mTh.unlockPrep);
-        if (LockRules.isManualLock(posOk, prev, lock, now, mLastUnlockAckAt, mSeenLock1AfterAck, mLastLockCmdAt)) {
-            onManualLock(now, lock);
+        // D2: official App / user manual unlock (lock=1) during a connected approach -> IN_USE without 9001.
+        if (lock == 1 && prev != 1 && mAuthOk && !mLinkLost && canApproach()
+                && (mState == ST_NEAR || mState == ST_LAUNCHED || mState == ST_ARMED)
+                && freshLockSnapshot(now)) {
+            enterInUseFromLock1(now, "lock=1 during session (" + src + ")");
+            return;
+        }
+        // D6: automatic relock / driving lock / external lock: record only, never disarm/disconnect/change FK.
+        if (lock == 2 && prev != 2) {
+            GuardLog.i("LOCK cb 1->2 (" + src + ") recorded only: FK unchanged (" + FactRules.name(mFk)
+                    + "), no disarm, no disconnect (auto relock/driving lock != left)");
+            if (mLastLockOkAt > 0 && now - mLastLockOkAt <= 5000L && !mPowerWarnedForLock) {
+                maybePostLockWarnings(now, -1, true);
+            }
+        }
+        // D5: LEFT pending lock resolved by a later lock=2 (e.g. LOCKQ auto after reconnect).
+        if (lock == 2 && mFk == FactRules.FK_LEFT_OBSERVED && mLockPendingAfterLeft) {
+            GuardLog.i("LEFT pending lock resolved: car already lock=2 (" + src + ")");
+            mLockPendingAfterLeft = false;
+            LockAlert.clear(mCtx);
+            mApproach.noteFar();
+            releaseLinkNoDisconnect("left already locked");
+            stopPiScan();
+            stopFgsWindowIfAny();
+            resetNearFlow();
+            clearLinkWin();
+            mAuthOk = false;
+            mLinkLost = false;
+            mState = ST_IDLE;
+            persistRuntime(now);
+            updateStatus(now);
         }
     }
 
+    /** v0.21.0 D6: old manual_lock path disabled (auto relock/command lock no longer disarms/disconnects). */
     private void onManualLock(long now, int lock) {
-        GuardLog.w("manual_lock: lastKnownLock 1->2, cond3 ok, not own 9002 within 10s (state=" + ST_NAMES[mState] + ")");
-        if (mUnlockPhase == 1 || mUnlockPhase == 4) GuardLog.w("manual_lock cancels pending UNLOCK");
-        resetNearFlow();
-        mLockQueryPurpose = 0;
-        mLockCmdPending = false;
-        mLockRetryAt = 0;
-        mLockFlowActive = false;
-        mLockAttempts = 0;
-        mLockFailReason = null;
-        LockAlert.clear(mCtx);
-        mUnlockArmed = false;
-        mCdmSuppressUntil = now + CdmRules.SUPPRESS_AFTER_LEAVE_MS; // v0.16: same walk-away suppress as LEFT
-        mCdmPendingAt = 0;
-        mCdmFailCount = 0; // v0.17.0 A
-        mCdmPaused = false;
-        persistRuntime(now);
-        disconnectLink("manual_lock");
-        stopPiScan();
-        stopFgsWindowIfAny();
-        mAuthOk = false;
-        mLinkLost = false;
-        mState = ST_IDLE;
-        persistRuntime(now); // v0.7.4: persist the final IDLE state (rt_state was left stale as WATCH_LEFT)
-        GuardLog.w("manual_lock -> disconnect + stop scan -> IDLE, unlockArmed=false (re-arm only by LEFT_PI / 100s silence; App untouched)");
-        updateStatus(now);
+        GuardLog.i("manual_lock deprecated (v0.21.0 D6): lock event recorded only; FK/state unchanged");
     }
 
     // ---------------- app lifecycle (v0.7.6: background only, never Activity/foreground) ----------------
@@ -2245,6 +2623,12 @@ public final class GuardEngine {
 
     /** Fallback when bindService fails: root am start-foreground-service on the same BYD service (no Activity). */
     private void bgForegroundServiceFallback(final long now, final String why) {
+        if (mNoRootFallback) {
+            GuardLog.w("no-root mode: skip root am start-foreground-service (" + why
+                    + "); ensure BYD app can background-start or turn the switch off");
+            mLastError = "无 root 模式：bindService 失败后不回退 root（需 App 可后台拉起或关闭此开关）";
+            return;
+        }
         GuardLog.w("bg launch (" + why + "): bindService failed -> am start-foreground-service " + BG_SVC
                 + " (no Activity)");
         RootShell.exec("am start-foreground-service -n " + BG_SVC, new RootShell.Cb() {
@@ -2259,8 +2643,13 @@ public final class GuardEngine {
                             GuardLog.i("bg launch (" + why + "): am start-foreground-service ok (no Activity)");
                         } else {
                             mRootOk = false;
-                            mLastError = "bg launch failed code=" + code;
-                            GuardLog.w("bg launch (" + why + ") fallback failed code=" + code + " out=" + out);
+                            if (code == 127) {
+                                mLastError = "未授权 root（请在 KernelSU/Magisk 允许 ProxGuard）";
+                            } else {
+                                mLastError = "bg launch failed code=" + code;
+                            }
+                            GuardLog.w("bg launch (" + why + ") fallback failed code=" + code + " out=" + out
+                                    + (code == 127 ? " [root unavailable/denied -> grant su to ProxGuard]" : ""));
                         }
                     }
                 });
@@ -2382,6 +2771,12 @@ public final class GuardEngine {
         if (appeared) {
             boolean macOk = CdmRules.macMatches(mAutoMac, mac);
             if (macOk) mCdmLastAppearedAt = now; // v0.18.0: only matching-car appeared feeds motion catch-up/pending TTL
+            // v0.21.0 03:22 B: CDM appeared is only a wake hint; no NEAR/launch unless the unlock eligibility gate is open.
+            if (macOk && !armedNow()) {
+                GuardLog.i("CDM appeared ignored (wake hint only; not armed: fk=" + FactRules.name(mFk)
+                        + " state=" + ST_NAMES[mState] + ")");
+                return;
+            }
             boolean interactive = screenInteractive();
             int act = CdmRules.appearedAction(mEnabled, bootReady(), btOn(), macOk, interactive, mAuthOk,
                     mState == ST_ARMED, mState == ST_COOLDOWN, mCdmPaused, now, mCdmLastTriggerAt, mBackoffUntil,
@@ -2418,6 +2813,14 @@ public final class GuardEngine {
     private void cdmTriggerNear(long now, String why) {
         if (!CdmRules.macUsable(mAutoMac)) {
             GuardLog.w("CDM trigger skipped: no autoMac yet");
+            return;
+        }
+        if (!armedNow()) {
+            GuardLog.w("CDM trigger skipped: not armed (fk=" + FactRules.name(mFk) + " state=" + ST_NAMES[mState] + ")");
+            return;
+        }
+        if (mFk == FactRules.FK_UNKNOWN && !mApproach.isFarSeen()) {
+            GuardLog.w("CDM trigger skipped: UNKNOWN without far->near trajectory (D4; open App once or approach with screen on)");
             return;
         }
         mCdmLastTriggerAt = now;
@@ -2516,7 +2919,7 @@ public final class GuardEngine {
                 onRssiEvent(it.getIntExtra("rssi", 0), it.getLongExtra("ts", 0), it.getFloatExtra("avg", 0f),
                         String.valueOf(it.getStringExtra("state")), it.getIntExtra("n", 0), now);
             } else if ("LOCK".equals(ev)) {
-                onLockEvent(it.getIntExtra("lock", -1), String.valueOf(it.getStringExtra("src")), now);
+                onLockEvent(it.getIntExtra("lock", -1), String.valueOf(it.getStringExtra("src")), it, now);
             } else if ("CMD_RESULT".equals(ev)) {
                 onCmdResult(it.getIntExtra("id", 0), it.getIntExtra("result", -1), it.getIntExtra("state", -1),
                         String.valueOf(it.getStringExtra("failReason")), it.getIntExtra("doorStates", -1), now);
@@ -2591,14 +2994,8 @@ public final class GuardEngine {
         GuardLog.i("CONN_REQ src=" + (app ? "app" : "g") + (mConnectSent && !mAuthOk ? " (progress)" : ""));
         if (mConnectSent && !mAuthOk) mConnectProgressAt = now;
         if (app && !mAuthOk && (mState == ST_NEAR || mState == ST_LAUNCHED)) {
-            // serialize with the official App's own connect: don't compete; wait up to APP_CONNECT_GRACE_MS
-            if (mNextConnectAt > 0) {
-                mNextConnectAt = 0;
-                mConnectSent = false;
-            }
-            mDeferConnectUntil = now + ConnectRules.APP_CONNECT_GRACE_MS;
-            GuardLog.i("official App requestConnect in progress -> defer G CONNECT up to "
-                    + (ConnectRules.APP_CONNECT_GRACE_MS / 1000) + "s (events still drive progress)");
+            // v0.21.0 D7 (user: 该发连接发连接，不让路): progress only, no defer and no cancelling our retry.
+            GuardLog.i("official App requestConnect -> progress only, NO defer (v0.21.0 D7)");
         }
     }
 
@@ -2738,10 +3135,13 @@ public final class GuardEngine {
         mSeenLock1AfterAck = false;
         mBackoffLevel = 0;
         mBackoffUntil = 0;
-        mUnlockArmed = false;
+        mDoorWarnedForLock = false;
+        mPowerWarnedForLock = false;
+        mLockPendingAfterLeft = false;
+        setFk(FactRules.FK_IN_USE, "unlock ack ok (9001 result=1)", now);
         LockAlert.clear(mCtx);
         persistRuntime(now);
-        GuardLog.i("UNLOCK ack ok (9001 result=1) -> unlockArmed=false");
+        GuardLog.i("UNLOCK ack ok (9001 result=1) -> FK=IN_USE, link kept (no timeout)");
         recordAnchorLocation();
         enterWatchLeft(now, "unlock ack ok");
     }
@@ -2756,6 +3156,7 @@ public final class GuardEngine {
             stopPiScan();
             resetNearFlow();
             mState = ST_IDLE;
+            clearIdleResidue();
             persistRuntime(now);
         }
     }
@@ -2837,7 +3238,8 @@ public final class GuardEngine {
 
     private void updateStatus(long now) {
         StringBuilder sb = new StringBuilder();
-        sb.append("state=").append(ST_NAMES[mState]).append(mUnlockArmed ? " ARMED" : " unarmed");
+        sb.append("state=").append(ST_NAMES[mState]).append(armedNow() ? " ARMED" : " unarmed")
+                .append(" fk=").append(FactRules.name(mFk));
         if (mState == ST_COOLDOWN) sb.append(" cd=").append(remain(mCooldownUntil, now)).append("s(").append(mCooldownReason).append(")");
         if (mState == ST_NEAR) sb.append(" amTry=").append(mAmStartAttempts).append("/").append(Thresholds.AM_START_MAX_ATTEMPTS).append(" round=").append(mAmRounds);
         if (mBackoffUntil > now) sb.append(" backoff=").append(remain(mBackoffUntil, now)).append("s L").append(mBackoffLevel);
@@ -2862,7 +3264,11 @@ public final class GuardEngine {
         sb.append("lock: ").append(mLastKnownLock == 0 ? "unknown" : (mLastKnownLock == 1 ? "UNLOCK(1)" : "LOCKED(2)"))
                 .append(mLastLockAt > 0 ? " age=" + ((now - mLastLockAt) / 1000) + "s" : "")
                 .append(" ackAge=").append(mLastUnlockAckAt > 0 ? ((now - mLastUnlockAckAt) / 1000) + "s" : "-")
-                .append(mSeenLock1AfterAck ? " seen1" : "");
+                .append(mSeenLock1AfterAck ? " seen1" : "")
+                .append("  ").append(mCar.hasAny() ? mCar.summary() : "car=unknown");
+        sb.append('\n');
+        sb.append("car: ").append(mCar.hasAny() ? mCar.summary() + " age=" + (mCar.at > 0 ? ((now - mCar.at) / 1000) + "s" : "-") : "unknown")
+                .append("  speedBlocks=").append(mCar.speedBlocks());
         sb.append('\n');
         sb.append("anchors: U=").append(mTh.unlockFire).append(" L=").append(mTh.lockFire)
                 .append(" | PULL=").append(mTh.pullAbs).append(" GATE=").append(mTh.connectGate)
@@ -2884,7 +3290,9 @@ public final class GuardEngine {
     private String buildUsageSnap(long now) {
         StringBuilder sb = new StringBuilder(240);
         sb.append("st=").append(ST_NAMES[mState]);
-        sb.append(" armed=").append(mUnlockArmed ? 1 : 0);
+        sb.append(" armed=").append(armedNow() ? 1 : 0);
+        sb.append(" fk=").append(FactRules.name(mFk));
+        sb.append(" car=").append(mCar.powerGear).append('/').append(mCar.readyLight).append('/').append(mCar.carStatus);
         sb.append(" cd=");
         if (mState == ST_COOLDOWN) sb.append(remain(mCooldownUntil, now)).append(':').append(mCooldownReason);
         else sb.append("none");
@@ -2936,9 +3344,7 @@ public final class GuardEngine {
             @Override
             public void run() {
                 long now = SystemClock.elapsedRealtime();
-                GuardLog.i("manual UNLOCK (unlockArmed=true)");
-                mUnlockArmed = true;
-                persistRuntime(now);
+                GuardLog.i("manual UNLOCK (user button; bypasses approach guard)");
                 sendUnlock(now, "manual");
             }
         });
@@ -2949,10 +3355,24 @@ public final class GuardEngine {
             @Override
             public void run() {
                 long now = SystemClock.elapsedRealtime();
-                GuardLog.i("manual LOCK (9002)");
-                mLastLockCmdAt = now;
-                persistRuntime(now);
-                sendCmd("LOCK");
+                GuardLog.i("manual LOCK (9002) via lock flow (state=" + ST_NAMES[mState] + ", auth=" + mAuthOk + ")");
+                if (mLockFlowActive || mLockQueryPurpose != 0 || mLockCmdPending || mLockRetryAt > 0) {
+                    GuardLog.w("manual LOCK ignored: lock flow already active");
+                    return;
+                }
+                mLockFlowFromLeft = false;
+                mLockAttempts = 0;
+                mLockFailReason = null;
+                if (mAuthOk && !mLinkLost) {
+                    mLockFlowActive = true;
+                    mLockQueryPurpose = 1;
+                    mLockQueryAt = now;
+                    sendCmd("LOCKSTATE");
+                } else {
+                    mLockFlowActive = true;
+                    mLockQueryPurpose = 0;
+                    sendLockCmd(now);
+                }
             }
         });
     }
@@ -2961,7 +3381,7 @@ public final class GuardEngine {
         post(new Runnable() {
             @Override
             public void run() {
-                GuardLog.i("manual DISCONNECT");
+                GuardLog.i("manual DISCONNECT (user button; allowed to send DISCONNECT)");
                 sendCmd("DISCONNECT");
             }
         });
@@ -2989,10 +3409,23 @@ public final class GuardEngine {
     }
 
     public void debugInjectLock(final int lock) {
+        debugInjectLock(lock, -1, -1, -1);
+    }
+
+    public void debugInjectLock(final int lock, final int powerGear, final int readyLight, final int carStatus) {
         post(new Runnable() {
             @Override
             public void run() {
-                onLockEvent(lock, "dbg", SystemClock.elapsedRealtime());
+                long now = SystemClock.elapsedRealtime();
+                Intent it = null;
+                if (powerGear >= 0 || readyLight >= 0 || carStatus >= 0) {
+                    it = new Intent();
+                    it.putExtra("powerGear", powerGear);
+                    it.putExtra("readyLight", readyLight);
+                    it.putExtra("carStatus", carStatus);
+                    it.putExtra("desc", "dbg pg=" + powerGear + " rl=" + readyLight + " cs=" + carStatus);
+                }
+                onLockEvent(lock, "dbg", it, now);
             }
         });
     }
@@ -3128,9 +3561,29 @@ public final class GuardEngine {
         post(new Runnable() {
             @Override
             public void run() {
-                mUnlockArmed = armed;
-                persistRuntime(SystemClock.elapsedRealtime());
-                GuardLog.i("DEBUG unlockArmed=" + armed);
+                long now = SystemClock.elapsedRealtime();
+                if (armed) {
+                    setFk(FactRules.FK_LEFT_OBSERVED, "debug armed=true", now);
+                    mApproach.noteFar();
+                } else {
+                    setFk(FactRules.FK_IN_USE, "debug armed=false", now);
+                }
+                persistRuntime(now);
+                GuardLog.i("DEBUG armed=" + armed + " -> fk=" + FactRules.name(mFk));
+            }
+        });
+    }
+
+    /** v0.21.0 debug: set fact state directly (0 UNKNOWN, 1 IN_USE, 2 LEFT_OBSERVED). */
+    public void debugSetFk(final int fk) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                long now = SystemClock.elapsedRealtime();
+                setFk(fk, "debug setFk", now);
+                if (fk == FactRules.FK_LEFT_OBSERVED) mApproach.noteFar();
+                persistRuntime(now);
+                GuardLog.i("DEBUG fk=" + FactRules.name(mFk) + " armed=" + mUnlockArmed);
             }
         });
     }

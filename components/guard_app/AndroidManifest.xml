@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.byd.proxguard"
-    android:versionCode="2000"
-    android:versionName="0.20.0">
+    android:versionCode="2100"
+    android:versionName="0.21.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -51,7 +51,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="ProxGuard merged (guard G + BydProxMod) v0.20.0" />
+            android:value="ProxGuard merged (guard G + BydProxMod) v0.21.0" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
@@ -91,6 +91,13 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- v0.21.0 D10: diagnostic zip share provider (cache/diag/ProxGuard-diag-*.zip, read-only, not exported) -->
+        <provider
+            android:name=".DiagProvider"
+            android:authorities="com.byd.proxguard.diag"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- debug-only 控制入口；release 构建（BuildFlags.DEBUG=false）里直接忽略 -->
         <receiver
