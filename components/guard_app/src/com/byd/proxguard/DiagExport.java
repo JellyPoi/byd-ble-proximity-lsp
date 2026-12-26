@@ -83,12 +83,19 @@ public final class DiagExport {
                     copySanitized(zos, f, "usage/" + f.getName());
                 }
             }
-            // Best-effort module logs (require root; the LSPosed module logs via XposedBridge/VectorLegacyBridge)
-            String mod = runSu("logcat -d -t 4000 | grep -E 'BydProxMod|ProxGuard' | tail -n 1200");
-            if (mod != null && mod.length() > 0) putText(zos, "module_logcat.txt", mod);
-            // LSPosed log may contain other apps/modules -> only keep lines from our module tag (BydProxMod)
-            String lsp = runSu("for f in $(ls -t /data/adb/lspd/log/* 2>/dev/null | head -3); do grep -h BydProxMod \"$f\"; done | tail -n 1500");
-            if (lsp != null && lsp.length() > 0) putText(zos, "lsposed_log_tail.txt", lsp);
+            // Best-effort module logs (require root; the LSPosed module logs via XposedBridge/VectorLegacyBridge).
+            // v0.21.0 UI R-2: only attempt su when the runtime probe found root (avoid a root-manager prompt).
+            boolean rootOk = false;
+            try { rootOk = RootRules.useRoot(GuardEngine.get(ctx).rootState()); } catch (Throwable t) { }
+            if (rootOk) {
+                String mod = runSu("logcat -d -t 4000 | grep -E 'BydProxMod|ProxGuard' | tail -n 1200");
+                if (mod != null && mod.length() > 0) putText(zos, "module_logcat.txt", mod);
+                // LSPosed log may contain other apps/modules -> only keep lines from our module tag (BydProxMod)
+                String lsp = runSu("for f in $(ls -t /data/adb/lspd/log/* 2>/dev/null | head -3); do grep -h BydProxMod \"$f\"; done | tail -n 1500");
+                if (lsp != null && lsp.length() > 0) putText(zos, "lsposed_log_tail.txt", lsp);
+            } else {
+                putText(zos, "module_logcat.txt", "(root=false: module logcat/LSPosed log not collected)\n");
+            }
         } finally {
             try { zos.close(); } catch (Throwable t) { }
         }
@@ -114,7 +121,10 @@ public final class DiagExport {
         sb.append("anchors_lock_fire=").append(l).append('\n');
         sb.append("derived=").append(Thresholds.derivedText(Thresholds.of(u, l))).append('\n');
         sb.append("enabled=").append(sp.getBoolean("enabled", false)).append('\n');
-        sb.append("no_root_fallback=").append(sp.getBoolean("no_root_fallback", false)).append('\n');
+        int rootSt = RootRules.UNKNOWN;
+        try { rootSt = GuardEngine.get(ctx).rootState(); } catch (Throwable t) { }
+        sb.append("root_detect=").append(rootSt == RootRules.YES ? "yes" : (rootSt == RootRules.NO ? "no" : "unknown"))
+                .append(" (auto-detected at runtime; no manual no-root switch since v0.21.0 UI round)\n");
         sb.append("log_level=").append(sp.getInt("log_level", LogRules.DEFAULT_LEVEL))
                 .append(" (").append(LogRules.levelName(sp.getInt("log_level", LogRules.DEFAULT_LEVEL))).append(")\n");
         sb.append("usage_included_days=3 (full 7 days kept on device)\n");

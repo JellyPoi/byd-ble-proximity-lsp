@@ -738,8 +738,11 @@ public final class GuardLogicTest {
         check("compact keeps state arrow", LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "-> ARMED (motion)", false));
         check("compact keeps UNLOCK", LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "UNLOCK send (fast)", false));
         check("compact keeps LOCK alert", LogRules.keep(LogRules.LEVEL_COMPACT, 'I', "LOCK alert posted", false));
-        eqs("level name daily", LogRules.levelName(LogRules.LEVEL_DAILY), "日常");
+        eqs("level name daily -> 标准", LogRules.levelName(LogRules.LEVEL_DAILY), "标准");
+        eqs("level name detail", LogRules.levelName(LogRules.LEVEL_DETAIL), "详细");
+        eqs("level name compact", LogRules.levelName(LogRules.LEVEL_COMPACT), "精简");
         eq("clamp level", LogRules.clampLevel(99), LogRules.LEVEL_COMPACT);
+        eq("default level is 标准/DAILY", LogRules.DEFAULT_LEVEL, LogRules.LEVEL_DAILY);
 
         // ---- D10 DiagRules ----
         String tMac = "c5" + ":7d" + ":0d" + ":eb" + ":d6" + ":f2";
@@ -842,6 +845,83 @@ public final class GuardLogicTest {
         eq("replay car powered+locked+trajectory still allowed (no power gate)",
                 UnlockRules.decide(true, aUnk.isFarSeen(), true, 2, CarCondition.speedBlocks(-1f), false, false),
                 UnlockRules.ACT_UNLOCK);
+
+        // ---- v0.21.0 UI round (R-1/R-2/R-3/R-4/R-5): pure copy + root probe rules ----
+        check("root id uid=0(root) -> root", RootRules.isRootId("uid=0(root) gid=0(root) groups=0(root) context=u:r:su:s0"));
+        check("root id bare uid=0 -> root", RootRules.isRootId("uid=0"));
+        check("root id uid=2000 -> not root", !RootRules.isRootId("uid=2000(shell) gid=2000(shell)"));
+        check("root id uid=10 -> not root", !RootRules.isRootId("uid=10(foo)"));
+        check("root id null/empty -> not root", !RootRules.isRootId(null) && !RootRules.isRootId("  "));
+        check("root useRoot YES only", RootRules.useRoot(RootRules.YES) && !RootRules.useRoot(RootRules.NO)
+                && !RootRules.useRoot(RootRules.UNKNOWN));
+        eq("root probe no su binary", RootRules.fromProbe(false, false, 0, "uid=0(root)"), RootRules.NO);
+        eq("root probe timeout", RootRules.fromProbe(true, true, 0, "uid=0(root)"), RootRules.NO);
+        eq("root probe exit 0 uid=0", RootRules.fromProbe(true, false, 0, "uid=0(root) gid=0(root)"), RootRules.YES);
+        eq("root probe exit 1", RootRules.fromProbe(true, false, 1, "uid=0(root)"), RootRules.NO);
+
+        eqs("ui status disabled", UiText.friendlyStatus(false, false, UiText.UI_ST_IDLE, FactRules.FK_UNKNOWN, false), "未启用");
+        eqs("ui status idle armed unknown -> 待命中",
+                UiText.friendlyStatus(true, false, UiText.UI_ST_ARMED, FactRules.FK_UNKNOWN, false), "已启用 · 待命中");
+        eqs("ui status in use -> 用车中",
+                UiText.friendlyStatus(true, false, UiText.UI_ST_WATCH_LEFT, FactRules.FK_IN_USE, false), "已启用 · 用车中");
+        eqs("ui status in use relink -> 正在重连",
+                UiText.friendlyStatus(true, false, UiText.UI_ST_WATCH_LEFT, FactRules.FK_IN_USE, true), "已启用 · 用车中（正在重连）");
+        eqs("ui status near -> 连接中",
+                UiText.friendlyStatus(true, false, UiText.UI_ST_NEAR, FactRules.FK_LEFT_OBSERVED, false), "已启用 · 连接中");
+        eqs("ui status idle left -> 已离开",
+                UiText.friendlyStatus(true, false, UiText.UI_ST_IDLE, FactRules.FK_LEFT_OBSERVED, false), "已启用 · 已离开");
+        eqs("ui status unsupported", UiText.friendlyStatus(true, true, UiText.UI_ST_ARMED, FactRules.FK_UNKNOWN, false),
+                "已启用 · 当前设备不受支持");
+        check("ui status has no internal keys", !UiText.friendlyStatus(true, false, UiText.UI_ST_WATCH_LEFT, FactRules.FK_IN_USE, false)
+                .contains("fk=") && !UiText.friendlyStatus(true, false, UiText.UI_ST_NEAR, 0, false).contains("st="));
+
+        eqs("root env yes", UiText.rootEnv(RootRules.YES, false), "运行环境：已检测到 root（冷启动 BYD App 可用）");
+        check("root env no contains guidance", UiText.rootEnv(RootRules.NO, false).contains("未检测到 root")
+                && UiText.rootEnv(RootRules.NO, false).contains("不要划掉/清理后台"));
+        check("root env detecting", UiText.rootEnv(RootRules.UNKNOWN, true).contains("正在检测 root"));
+        check("root env unknown", UiText.rootEnv(RootRules.UNKNOWN, false).contains("尚未检测"));
+
+        eqs("cdm none", UiText.cdmState(UiText.CDM_NONE, null), "未关联");
+        eqs("cdm ok name", UiText.cdmState(UiText.CDM_OK, "BYD Car"), "已关联（BYD Car）");
+        eqs("cdm ok no name", UiText.cdmState(UiText.CDM_OK, " "), "已关联");
+        eqs("cdm os", UiText.cdmState(UiText.CDM_OS, null), "需 Android 12 及以上系统");
+        eqs("cdm unavailable", UiText.cdmState(UiText.CDM_UNAVAILABLE, null), "系统不支持设备关联");
+        eqs("cdm full prefix", UiText.cdmFull(UiText.CDM_NONE, null), "车辆关联：未关联");
+        eqs("perm line done", UiText.permLine(5, 5), "① 系统权限（5 项）：已完成 ✓");
+        check("perm line incomplete", UiText.permLine(3, 5).contains("未完成（已授权 3/5）"));
+        check("keepalive ok line", UiText.keepAliveLine(true, true).contains("可检测项通过 ✓"));
+        check("keepalive battery missing", UiText.keepAliveLine(false, true).contains("省电策略未设为「无限制」")
+                && !UiText.keepAliveLine(false, true).contains("通知权限未开启"));
+        check("keepalive notif missing", UiText.keepAliveLine(true, false).contains("通知权限未开启"));
+        check("keepalive both missing", UiText.keepAliveLine(false, false).contains("省电策略未设为「无限制」")
+                && UiText.keepAliveLine(false, false).contains("通知权限未开启"));
+        check("checklist title complete", UiText.checklistTitle(3, 3).contains("已完成"));
+        check("checklist title pending", UiText.checklistTitle(1, 3).contains("还有 2 项未完成"));
+
+        eqs("log title standard", UiText.logLevelTitle(LogRules.LEVEL_DAILY), "标准（推荐）");
+        eqs("log title detail", UiText.logLevelTitle(LogRules.LEVEL_DETAIL), "详细");
+        eqs("log title compact", UiText.logLevelTitle(LogRules.LEVEL_COMPACT), "精简");
+        String d0 = UiText.logLevelDesc(LogRules.LEVEL_DETAIL);
+        String d1 = UiText.logLevelDesc(LogRules.LEVEL_DAILY);
+        String d2 = UiText.logLevelDesc(LogRules.LEVEL_COMPACT);
+        check("log descs distinct", !d0.equals(d1) && !d1.equals(d2) && !d0.equals(d2));
+        check("log detailed desc mentions samples", d0.contains("RSSI") && d0.contains("切回标准"));
+        check("log toasts distinct", !UiText.logLevelToast(0).equals(UiText.logLevelToast(1))
+                && !UiText.logLevelToast(1).equals(UiText.logLevelToast(2)));
+        // R-7: short inline anchor errors (main UI; no derived values / math symbols / raw keys)
+        String shortErr = UiText.anchorErrorShort(-70, -76);
+        eqs("anchor short err (-70,-76)", shortErr,
+                "上锁阈值应比解锁阈值低 7～17：当前解锁 -70，上锁应在 -87 到 -77 之间（未应用）");
+        check("anchor short err (-70,-78) null", UiText.anchorErrorShort(-70, -78) == null);
+        check("anchor short err (-70,-87) null", UiText.anchorErrorShort(-70, -87) == null);
+        check("anchor short err (-70,-88)", UiText.anchorErrorShort(-70, -88) != null
+                && UiText.anchorErrorShort(-70, -88).contains("应在 -87 到 -77 之间"));
+        eqs("anchor short err out of range", UiText.anchorErrorShort(-105, -115), "两个值都需在 -100 到 -30 之间（未应用）");
+        check("anchor short err no math symbols", shortErr != null && !shortErr.contains("∈") && !shortErr.contains("U-17")
+                && !shortErr.contains("UNLOCK_FIRE") && !shortErr.contains("LOCK_FIRE"));
+        String aerr = Thresholds.anchorError(-70, -76);
+        check("anchor error user wording (no raw keys)", aerr != null && !aerr.contains("LOCK_FIRE")
+                && !aerr.contains("UNLOCK_FIRE") && aerr.contains("上锁阈值 L"));
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

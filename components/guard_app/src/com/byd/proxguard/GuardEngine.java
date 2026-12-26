@@ -225,7 +225,8 @@ public final class GuardEngine {
     private int mLastLockOkDoorStates = -1;
     private boolean mPowerWarnedForLock = false;
     private boolean mDoorWarnedForLock = false;
-    private boolean mNoRootFallback = false; // v0.21.0 D12: no-root cold-start switch (skip su fallback/pidof)
+    private volatile int mRootDetectState = RootRules.UNKNOWN; // v0.21.0 UI R-2: auto-detected root (no manual switch)
+    private volatile boolean mRootDetecting = false;
     private boolean mLinkLostFromRestart = false; // IN_USE restored after process restart: link loss is G-side, not leave evidence
     private long mLinkLostAt = 0;
     private boolean mLinkLostWeakBefore = false;
@@ -326,6 +327,7 @@ public final class GuardEngine {
                 }
                 GuardLog.i("engine init enabled=" + mEnabled + " fk=" + FactRules.name(mFk)
                         + " armed=" + armedNow() + " state=" + ST_NAMES[mState] + " lastLock=" + mLastKnownLock);
+                if (mRootDetectState == RootRules.UNKNOWN) detectRoot("init");
                 if (mEnabled) {
                     startTicker();
                     sendCmd("PING");
@@ -346,7 +348,10 @@ public final class GuardEngine {
         mPiNearFallback = mSp.getBoolean("pi_near_fallback", true);
         mAutoMac = mSp.getString("auto_mac", "");
         parseAutoMac(mAutoMac);
-        mNoRootFallback = mSp.getBoolean("no_root_fallback", false);
+        // v0.21.0 UI R-2: the manual "no-root cold start" switch is removed; any old pref value is simply
+        // ignored (never read, never migrated) and root comes from detectRoot() runtime probing.
+        int rs = mSp.getInt("rt_root_state", RootRules.UNKNOWN);
+        mRootDetectState = (rs == RootRules.YES || rs == RootRules.NO) ? rs : RootRules.UNKNOWN;
         GuardLog.setLevel(mSp.getInt("log_level", LogRules.DEFAULT_LEVEL));
     }
 
@@ -445,6 +450,7 @@ public final class GuardEngine {
         mEnabled = on;
         mSp.edit().putBoolean("enabled", on).apply();
         if (on) {
+            detectRoot("enable");
             UsageLog.setEnabled(true);
             boolean keepOk = GuardKeepService.start(mCtx); // v0.7.6: persistent connectedDevice FGS while enabled
             GuardLog.i("keep FGS start request (enable) -> " + (keepOk ? "sent" : "failed (background start?)"));
@@ -557,22 +563,52 @@ public final class GuardEngine {
         });
     }
 
-    /** v0.21.0 D12: no-root cold-start switch (skip su fallback + pidof; default off). */
-    public void setNoRootFallback(final boolean on) {
+    /**
+     * v0.21.0 UI R-2: runtime root detection replaces the manual "no-root cold start" switch.
+     * Runs off the UI thread (su -c id, <= 2 s); result cached in memory + rt_root_state.
+     * No root is not an error: both su call sites are skipped automatically and only an info line is logged.
+     */
+    public void detectRoot(final String why) {
+        if (mRootDetecting) return;
+        mRootDetecting = true;
         post(new Runnable() {
             @Override
             public void run() {
-                if (mNoRootFallback == on) return;
-                mNoRootFallback = on;
-                mSp.edit().putBoolean("no_root_fallback", on).apply();
-                GuardLog.i("config no_root_fallback=" + on
-                        + " (su fallback/pidof skipped; HyperOS cold start needs root or BYD app background-startable)");
+                updateStatus(SystemClock.elapsedRealtime());
             }
         });
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final RootDetect.Result r = RootDetect.detect();
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mRootDetecting = false;
+                        mRootDetectState = r.state;
+                        mRootChecked = true;
+                        mRootOk = (r.state == RootRules.YES);
+                        mSp.edit().putInt("rt_root_state", r.state).apply();
+                        if (r.state == RootRules.YES) {
+                            GuardLog.i("root auto-detect: root=true (" + why + ")");
+                        } else {
+                            GuardLog.i("root auto-detect: root=false (" + why + ", " + r.detail + ")");
+                        }
+                        updateStatus(SystemClock.elapsedRealtime());
+                    }
+                });
+            }
+        }, "guard-root-detect");
+        t.setDaemon(true);
+        t.start();
     }
 
-    public boolean noRootFallback() {
-        return mNoRootFallback;
+    public int rootState() {
+        return mRootDetectState;
+    }
+
+    public boolean rootDetecting() {
+        return mRootDetecting;
     }
 
     public void setLogLevel(final int level) {
@@ -597,6 +633,32 @@ public final class GuardEngine {
 
     public String statusText() {
         return mStatusText;
+    }
+
+    /** v0.21.0 UI R-5: Chinese one-line summary for the top of the screen (no internal keys). */
+    public String statusSummary() {
+        return UiText.friendlyStatus(mEnabled, mUnsupported, mState, mFk, mLinkLost);
+    }
+
+    /** Last user-facing hint/error (empty when none). */
+    public String lastError() {
+        return mLastError == null ? "" : mLastError;
+    }
+
+    public int fk() {
+        return mFk;
+    }
+
+    public boolean unsupported() {
+        return mUnsupported;
+    }
+
+    public boolean batteryIgnoredNow() {
+        return batteryIgnored();
+    }
+
+    public boolean notificationsGranted() {
+        return notifGranted();
     }
 
     public int state() {
@@ -1266,10 +1328,11 @@ public final class GuardEngine {
             long off = LockRules.amStartOffsetMs(nextAttempt);
             if (since >= off) doAmStart(now, "retry " + (nextAttempt - 1));
         } else if (since >= Thresholds.SESSION_WAIT_MS) {
-            if (mNoRootFallback) {
-                GuardLog.w("no-root mode: skip pidof/su at " + (Thresholds.SESSION_WAIT_MS / 1000)
-                        + "s -> no session (need root or BYD app background-startable)");
-                mLastError = "无 root 模式：无法拉起/诊断官方 App（需 App 可后台拉起或关闭此开关）";
+            if (!RootRules.useRoot(mRootDetectState)) {
+                // v0.21.0 UI R-2: auto-detected no-root -> skip su (info only, NOT an error); if not probed yet, probe now
+                if (mRootDetectState == RootRules.UNKNOWN) detectRoot("pidof");
+                GuardLog.i("root=false (auto): skip pidof/su at " + (Thresholds.SESSION_WAIT_MS / 1000)
+                        + "s -> no session (keep BYD app in background / do not swipe it away)");
                 scheduleBydUnbind(800L, "no session (no-root mode)");
                 if (mCdmNear) {
                     cdmFailureExit(now, "no session (no-root mode)");
@@ -2715,10 +2778,11 @@ public final class GuardEngine {
 
     /** Fallback when bindService fails: root am start-foreground-service on the same BYD service (no Activity). */
     private void bgForegroundServiceFallback(final long now, final String why) {
-        if (mNoRootFallback) {
-            GuardLog.w("no-root mode: skip root am start-foreground-service (" + why
-                    + "); ensure BYD app can background-start or turn the switch off");
-            mLastError = "无 root 模式：bindService 失败后不回退 root（需 App 可后台拉起或关闭此开关）";
+        if (!RootRules.useRoot(mRootDetectState)) {
+            // v0.21.0 UI R-2: auto-detected no-root -> skip su (info only, NOT an error); if not probed yet, probe now
+            if (mRootDetectState == RootRules.UNKNOWN) detectRoot("fallback");
+            GuardLog.i("root=false (auto): skip root am start-foreground-service (" + why
+                    + "); keep BYD app in background / do not swipe it away");
             return;
         }
         GuardLog.w("bg launch (" + why + "): bindService failed -> am start-foreground-service " + BG_SVC
@@ -2732,16 +2796,21 @@ public final class GuardEngine {
                         mRootChecked = true;
                         if (code == 0) {
                             mRootOk = true;
+                            mRootDetectState = RootRules.YES;
+                            mSp.edit().putInt("rt_root_state", RootRules.YES).apply();
                             GuardLog.i("bg launch (" + why + "): am start-foreground-service ok (no Activity)");
                         } else {
                             mRootOk = false;
                             if (code == 127) {
-                                mLastError = "未授权 root（请在 KernelSU/Magisk 允许 ProxGuard）";
+                                // R-2: su denied/unavailable -> auto no-root; not an error, next attempts skip su
+                                mRootDetectState = RootRules.NO;
+                                mSp.edit().putInt("rt_root_state", RootRules.NO).apply();
+                                GuardLog.i("root=false (auto): su denied/unavailable at fallback (" + why
+                                        + "); skip su from now on (grant ProxGuard in root manager, then 重新检测)");
                             } else {
                                 mLastError = "bg launch failed code=" + code;
+                                GuardLog.w("bg launch (" + why + ") fallback failed code=" + code + " out=" + out);
                             }
-                            GuardLog.w("bg launch (" + why + ") fallback failed code=" + code + " out=" + out
-                                    + (code == 127 ? " [root unavailable/denied -> grant su to ProxGuard]" : ""));
                         }
                     }
                 });
@@ -3390,7 +3459,8 @@ public final class GuardEngine {
                 .append(" vc=").append(mAppVc).append("  nonce=").append(mNonce.length() >= 6 ? mNonce.substring(0, 6) + ".." : "-");
         sb.append('\n');
         sb.append("env: bt=").append(btOn() ? "on" : "OFF").append(" loc=").append(locationOn() ? "on" : "OFF")
-                .append(" root=").append(mRootChecked ? (mRootOk ? "ok" : "FAIL") : "-")
+                .append(" root=").append(mRootDetectState == RootRules.YES ? "yes"
+                        : (mRootDetectState == RootRules.NO ? "no" : (mRootDetecting ? "detecting" : "-")))
                 .append(" notif=").append(notifGranted() ? "ok" : "no")
                 .append(" battIgn=").append(batteryIgnored() ? "yes" : "no")
                 .append(" bg=").append(mBydConn == null ? "none" : (mBydBound ? "bound" : "binding"));

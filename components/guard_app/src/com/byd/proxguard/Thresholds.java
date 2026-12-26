@@ -118,11 +118,11 @@ public final class Thresholds {
                     + "）；未应用，保留原值";
         }
         if (l > u - OFFSET_LOCK_PREP) {
-            return "锚点无效：LOCK_FIRE 必须 ≤ UNLOCK_FIRE-" + OFFSET_LOCK_PREP + "（U=" + u + " 时 L 最高 "
+            return "锚点无效：上锁阈值 L 必须 ≤ 解锁阈值 U-" + OFFSET_LOCK_PREP + "（U=" + u + " 时 L 最高 "
                     + (u - OFFSET_LOCK_PREP) + "，当前 L=" + l + "）；未应用，保留原值";
         }
         if (l < u - OFFSET_PULL_ABS) {
-            return "锚点无效：LOCK_FIRE 必须 ≥ UNLOCK_FIRE-" + OFFSET_PULL_ABS + "（U=" + u + " 时 L 最低 "
+            return "锚点无效：上锁阈值 L 必须 ≥ 解锁阈值 U-" + OFFSET_PULL_ABS + "（U=" + u + " 时 L 最低 "
                     + (u - OFFSET_PULL_ABS) + "，当前 L=" + l + "）；未应用，保留原值";
         }
         return null;

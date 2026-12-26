@@ -2,7 +2,9 @@ package com.byd.proxguard;
 
 /**
  * v0.21.0 D10: log level filter (纯 Java, host-testable).
- * Levels: DETAIL(详细) / DAILY(日常, default) / COMPACT(精简).
+ * Levels: DETAIL(详细) / DAILY(标准, default; UI label "标准") / COMPACT(精简).
+ * v0.21.0 UI round (R-4): user-facing names are 标准(默认/推荐) / 详细 / 精简; behavior is unchanged
+ * (v = DETAIL only; i/w/e = 标准及以上; COMPACT = W/E + key event prefixes; usage is never filtered).
  * Full events + 5 s snapshots always stay in usage-yyyyMMdd.log (kept 7 days, usage is NOT filtered);
  * the level only filters guard.log / logcat / UI ring.
  */
@@ -24,7 +26,7 @@ public final class LogRules {
         switch (level) {
             case LEVEL_DETAIL: return "详细";
             case LEVEL_COMPACT: return "精简";
-            default: return "日常";
+            default: return "标准";
         }
     }
 
