@@ -59,6 +59,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 - BLE signal is strongly affected by pockets, cases, and metal occlusion. Locking over BLE is best-effort; if you receive a "lock unconfirmed" alert, verify the car manually.
 - On the Xiaomi 13, a completely stationary phone will not trigger CDM discovery while the screen is off (by design, to avoid false triggers at home); walking toward the car produces steps/motion and triggers it immediately.
 - On first enable or after upgrading from an older version, the fact state is UNKNOWN: one far→near trajectory (approach with screen on, or unlock manually once) is required to establish eligibility; a first screen-off CDM approach will not auto-unlock by design.
+- After a link-loss grace expires, leave detection without a prior weak trend only accepts step-type motion (cycling or leaving without steps may be missed — prefer missing over false lock); the speed veto needs a car snapshot ≤10 s old and speed is not exposed by the module yet (treated as unknown).
 - Car-condition semantics confirmed so far: power gear only (`powerGear=3` powered / `1` power off), used for the after-lock "still powered" reminder; **power-off is never required for unlock**. Speed is not exposed yet and is treated as unknown (the >2 km/h veto hook is reserved).
 - A lock sent by the official app itself (9002 response) is recorded only and does not change the companion fact state; if the official app connects/unlocks manually, the companion enters IN_USE directly without sending 9001 again.
 
