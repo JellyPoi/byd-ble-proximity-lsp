@@ -67,7 +67,6 @@ public final class Thresholds {
     public static final long UNLOCK_FAIL_COOLDOWN_MS = 30000L;
     public static final long CONNECT_FAIL_COOLDOWN_MS = 30000L;
     public static final long SCAN_FAIL_COOLDOWN_MS = 15000L;
-    public static final long FGS_WINDOW_MS = 120000L;
     // v0.7.4 usage log: 5 s snapshot line while the master switch is enabled (docs/14 s4.7)
     public static final long USAGE_SNAP_MS = 5000L;
 

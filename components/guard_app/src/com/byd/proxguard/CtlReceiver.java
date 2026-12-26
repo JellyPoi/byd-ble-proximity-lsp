@@ -50,7 +50,7 @@ public class CtlReceiver extends BroadcastReceiver {
             else if ("manlock".equals(cmd)) g.manualLock();
             else if ("left".equals(cmd)) g.debugInjectLeft();
             else if ("config".equals(cmd)) g.applyConfig(intent.getIntExtra("u", -75), intent.getIntExtra("l", -85),
-                    intent.getBooleanExtra("preheat", false), intent.getBooleanExtra("fgs", false), intent.getBooleanExtra("pin", true));
+                    intent.getBooleanExtra("pin", true));
             else GuardLog.w("CTL(debug) unknown cmd=" + cmd);
         } catch (Throwable t) {
             GuardLog.e("CTL ex " + t);

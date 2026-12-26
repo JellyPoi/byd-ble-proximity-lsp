@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
     private LinearLayout mBannerRow, mAdvancedBox;
     private View mDebugBox;
     private Button mPermBtn, mCdmBtn;
-    private Switch mEnable, mPreheat, mFgs, mPiNear;
+    private Switch mEnable, mPiNear;
     private EditText mUnlockFire, mLockFire;
     private ScrollView mLogScroll;
     private final Handler mUi = new Handler(Looper.getMainLooper());
@@ -99,7 +99,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         mEng = GuardEngine.get(this);
-        requestNeededPermissions();
+        requestNeededPermissions(false);
         setContentView(buildViews());
         mUi.post(mRefresh);
     }
@@ -111,7 +111,7 @@ public class MainActivity extends Activity {
         if (mEng != null && mEng.isEnabled()) GuardKeepService.start(this);
         observeExistingAssociations(); // v0.13: ensure CDM presence callbacks are subscribed after restart
         // v0.21.0 UI R-2: foreground re-probe of root (<= 2 s, cached; no root is only an info log)
-        if (mEng != null) mEng.detectRoot("foreground");
+        if (mEng != null) mEng.detectRootAuto("foreground");
         refresh();
     }
 
@@ -125,20 +125,104 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         refresh();
+        // R-8.2: after a request, if something is still missing AND the system will no longer show a
+        // prompt (permanently denied), explain it and offer the app-settings shortcut.
+        checkPermanentlyDeniedPermissions();
     }
 
-    private void requestNeededPermissions() {
-        List<String> req = new ArrayList<String>();
+    /**
+     * R-8.2: automatic request only once on the very first launch (pref perm_auto_asked);
+     * later the checklist "去授权" button (manual=true) requests only the missing permissions.
+     */
+    private void requestNeededPermissions(boolean manual) {
+        List<String> missing = new ArrayList<String>();
         for (String p : NEED_PERMS) {
-            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) req.add(p);
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
         }
-        if (!req.isEmpty()) {
+        if (missing.isEmpty()) {
+            if (manual) Toast.makeText(this, "权限已全部授予", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        android.content.SharedPreferences sp = getSharedPreferences("guard", MODE_PRIVATE);
+        boolean requestedOnce = sp.getBoolean("perm_requested_once", false);
+        if (!manual) {
+            if (sp.getBoolean("perm_auto_asked", false)) return; // auto popup only on very first launch
+            sp.edit().putBoolean("perm_auto_asked", true).putBoolean("perm_requested_once", true).apply();
+            doRequestPermissions(missing);
+            return;
+        }
+        List<String> permanentlyDenied = new ArrayList<String>();
+        List<String> requestable = new ArrayList<String>();
+        for (String p : missing) {
+            boolean permanent;
             try {
-                requestPermissions(req.toArray(new String[0]), 100);
+                permanent = requestedOnce && !shouldShowRequestPermissionRationale(p);
             } catch (Throwable t) {
-                GuardLog.w("requestPermissions ex " + t);
+                permanent = false;
+            }
+            if (permanent) permanentlyDenied.add(p); else requestable.add(p);
+        }
+        if (!permanentlyDenied.isEmpty() && requestable.isEmpty()) {
+            GuardLog.w("UI permissions permanently denied: " + permanentlyDenied);
+            showPermissionSettingsDialog();
+            return;
+        }
+        sp.edit().putBoolean("perm_requested_once", true).apply();
+        if (!requestable.isEmpty()) doRequestPermissions(requestable);
+    }
+
+    private void doRequestPermissions(List<String> req) {
+        try {
+            requestPermissions(req.toArray(new String[0]), 100);
+        } catch (Throwable t) {
+            GuardLog.w("requestPermissions ex " + t);
+        }
+    }
+
+    private List<String> missingPermissions() {
+        List<String> missing = new ArrayList<String>();
+        for (String p : NEED_PERMS) {
+            try {
+                if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
+            } catch (Throwable t) {
+                missing.add(p);
             }
         }
+        return missing;
+    }
+
+    private boolean anyPermanentlyDenied(List<String> missing) {
+        boolean requestedOnce = getSharedPreferences("guard", MODE_PRIVATE).getBoolean("perm_requested_once", false);
+        if (!requestedOnce) return false;
+        for (String p : missing) {
+            try {
+                if (!shouldShowRequestPermissionRationale(p)) return true;
+            } catch (Throwable t) {
+            }
+        }
+        return false;
+    }
+
+    private void checkPermanentlyDeniedPermissions() {
+        List<String> missing = missingPermissions();
+        if (!missing.isEmpty() && anyPermanentlyDenied(missing)) {
+            GuardLog.w("UI permissions permanently denied (after request): " + missing);
+            showPermissionSettingsDialog();
+        }
+    }
+
+    private void showPermissionSettingsDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("需要手动允许权限")
+                .setMessage("权限已被拒绝且不再弹窗，请点「应用设置」手动允许（蓝牙扫描/连接、定位、身体活动/计步、通知）。")
+                .setPositiveButton("打开应用设置", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        openAppSettings();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private int grantedCount() {
@@ -368,7 +452,7 @@ public class MainActivity extends Activity {
         mPermBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                requestNeededPermissions();
+                requestNeededPermissions(true);
                 refresh();
             }
         });
@@ -404,19 +488,8 @@ public class MainActivity extends Activity {
         mKeepState.setPadding(0, dp(6), 0, dp(2));
         mKeepState.setText(UiText.keepAliveLine(false, false));
         card.addView(mKeepState);
-        LinearLayout r3 = new LinearLayout(this);
-        r3.setOrientation(LinearLayout.HORIZONTAL);
-        Button battBtn = new Button(this);
-        battBtn.setText("电池优化设置");
-        battBtn.setAllCaps(false);
-        battBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        battBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openBatterySettings();
-            }
-        });
-        r3.addView(battBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // R-8.1: only "应用设置" remains (the system battery-optimization list shortcut was useless)
+        card.addView(descText(UiText.KEEP_ALIVE_HINT));
         Button appBtn = new Button(this);
         appBtn.setText("应用设置");
         appBtn.setAllCaps(false);
@@ -427,8 +500,7 @@ public class MainActivity extends Activity {
                 openAppSettings();
             }
         });
-        r3.addView(appBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        card.addView(r3);
+        card.addView(appBtn);
         ll.addView(card, clp);
 
         // ---- thresholds (R-7: only the two user-decidable anchors; no derived values / formulas on main UI) ----
@@ -494,16 +566,14 @@ public class MainActivity extends Activity {
         });
         rowA2.addView(restore, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         ll.addView(rowA2);
-        TextView hint1 = new TextView(this);
-        hint1.setText("数值越接近 0，触发越早/越灵敏；越负（如 -90）越迟钝。");
-        hint1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        hint1.setTextColor(COLOR_DESC);
-        ll.addView(hint1);
-        TextView hint2 = new TextView(this);
-        hint2.setText("建议先保持推荐值（解锁 -75 / 上锁 -85）；如需调整，上锁值比解锁值低 7～10。");
-        hint2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        hint2.setTextColor(COLOR_DESC);
-        ll.addView(hint2);
+        // R-8.3: correct direction per field (lower dBm = stronger signal = farther reach), plus diff range
+        TextView hintU = descText(UiText.HINT_UNLOCK);
+        ll.addView(hintU);
+        TextView hintL = descText(UiText.HINT_LOCK);
+        ll.addView(hintL);
+        TextView hintD = descText(UiText.HINT_DIFF);
+        ll.addView(hintD);
+        ll.addView(descText("建议先保持推荐值（解锁 -75 / 上锁 -85）。"));
         TextWatcher tw = new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
@@ -557,16 +627,6 @@ public class MainActivity extends Activity {
         mAdvancedBox = new LinearLayout(this);
         mAdvancedBox.setOrientation(LinearLayout.VERTICAL);
         mAdvancedBox.setVisibility(View.GONE);
-        mPreheat = new Switch(this);
-        mPreheat.setText(twoLine("定位预热", "靠近前 150 m 预热；默认关"));
-        mPreheat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        mPreheat.setPadding(0, dp(6), 0, dp(6));
-        mAdvancedBox.addView(mPreheat);
-        mFgs = new Switch(this);
-        mFgs.setText(twoLine("提速窗", "拉取前 ≤2 分钟前台窗口提速；默认关（耗电未测）"));
-        mFgs.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        mFgs.setPadding(0, dp(6), 0, dp(6));
-        mAdvancedBox.addView(mFgs);
         mPiNear = new Switch(this);
         mPiNear.setText(twoLine("PI 兜底", "LINK 断时 2 条近场样本兜底；默认开"));
         mPiNear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -579,8 +639,6 @@ public class MainActivity extends Activity {
                 pushConfigToEngine();
             }
         };
-        mPreheat.setOnCheckedChangeListener(sw);
-        mFgs.setOnCheckedChangeListener(sw);
         mPiNear.setOnCheckedChangeListener(sw);
         ll.addView(mAdvancedBox);
 
@@ -819,14 +877,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void openBatterySettings() {
-        try {
-            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-        } catch (Throwable t) {
-            openAppSettings();
-        }
-    }
-
     // ---------------- thresholds (R-7) ----------------
 
     private boolean parseAnchors(int[] out) {
@@ -881,7 +931,7 @@ public class MainActivity extends Activity {
                 mAnchorRule.setVisibility(View.VISIBLE);
                 return;
             }
-            mEng.applyConfig(ul[0], ul[1], mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+            mEng.applyConfig(ul[0], ul[1], mPiNear.isChecked());
             mAnchorRule.setVisibility(View.GONE);
             Toast.makeText(this, "已应用：靠近解锁 " + ul[0] + " / 离开上锁 " + ul[1], Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
@@ -893,8 +943,7 @@ public class MainActivity extends Activity {
     private void restoreRecommendedAnchors() {
         mUnlockFire.setText(String.valueOf(Thresholds.DEFAULT_UNLOCK_FIRE));
         mLockFire.setText(String.valueOf(Thresholds.DEFAULT_LOCK_FIRE));
-        mEng.applyConfig(Thresholds.DEFAULT_UNLOCK_FIRE, Thresholds.DEFAULT_LOCK_FIRE,
-                mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+        mEng.applyConfig(Thresholds.DEFAULT_UNLOCK_FIRE, Thresholds.DEFAULT_LOCK_FIRE, mPiNear.isChecked());
         mAnchorRule.setVisibility(View.GONE);
         Toast.makeText(this, "已恢复推荐值：-75 / -85", Toast.LENGTH_SHORT).show();
     }
@@ -907,7 +956,7 @@ public class MainActivity extends Activity {
             u = ul[0];
             l = ul[1];
         }
-        mEng.applyConfig(u, l, mPreheat.isChecked(), mFgs.isChecked(), mPiNear.isChecked());
+        mEng.applyConfig(u, l, mPiNear.isChecked());
     }
 
     private void exportDiagnostics() {
@@ -991,7 +1040,7 @@ public class MainActivity extends Activity {
                 mCdmBtn.setText("去关联");
                 mCdmBtn.setVisibility(View.VISIBLE);
             } else {
-                mCdmState.setText("② 关联车辆（必须）：" + UiText.cdmState(ck, cn));
+                mCdmState.setText("② 关联车辆（必须）：" + UiText.cdmState(ck, cn) + "（" + UiText.CDM_UNSUPPORTED_NOTE + "）");
                 mCdmBtn.setVisibility(View.GONE);
             }
             boolean batt = mEng.batteryIgnoredNow();
@@ -1017,8 +1066,6 @@ public class MainActivity extends Activity {
             String lvText = LogRules.levelName(GuardLog.getLevel()) + " ›";
             if (mLogLevelValue != null && !lvText.contentEquals(mLogLevelValue.getText())) mLogLevelValue.setText(lvText);
 
-            syncSwitch(mPreheat, "anchor_preheat", false);
-            syncSwitch(mFgs, "fgs_window_on_pull", false);
             syncSwitch(mPiNear, "pi_near_fallback", true);
 
             String logs = GuardLog.recent();

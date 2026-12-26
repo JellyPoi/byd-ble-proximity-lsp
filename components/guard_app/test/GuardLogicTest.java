@@ -923,6 +923,48 @@ public final class GuardLogicTest {
         check("anchor error user wording (no raw keys)", aerr != null && !aerr.contains("LOCK_FIRE")
                 && !aerr.contains("UNLOCK_FIRE") && aerr.contains("上锁阈值 L"));
 
+        // ---- R-8: root auto-probe cooldown, permission/keepalive hints, threshold direction, CDM unsupported note ----
+        check("auto probe unknown allowed", RootRules.autoProbeAllowed(500000L, 0L, RootRules.UNKNOWN));
+        check("auto probe NO never auto-retries", !RootRules.autoProbeAllowed(500000L, 1000L, RootRules.NO)
+                && !RootRules.autoProbeAllowed(500000L, 0L, RootRules.NO));
+        check("auto probe YES first time allowed", RootRules.autoProbeAllowed(500000L, 0L, RootRules.YES));
+        check("auto probe YES within 30s skipped", !RootRules.autoProbeAllowed(500000L, 500000L - 29999L, RootRules.YES));
+        check("auto probe YES at 30s allowed", RootRules.autoProbeAllowed(500000L, 500000L - 30000L, RootRules.YES));
+        check("auto probe cooldown is 30s", RootRules.PROBE_COOLDOWN_MS == 30000L);
+        check("keepalive hint mentions app settings + unrestricted",
+                UiText.KEEP_ALIVE_HINT.contains("「应用设置」") && UiText.KEEP_ALIVE_HINT.contains("省电策略设为「无限制」")
+                        && UiText.KEEP_ALIVE_HINT.contains("自启动"));
+        check("keepalive line uses app settings for manual items", UiText.keepAliveLine(true, true).contains("「应用设置」"));
+        check("cdm unsupported note allows enable but warns", UiText.CDM_UNSUPPORTED_NOTE.contains("仍可启用")
+                && UiText.CDM_UNSUPPORTED_NOTE.contains("可能无法触发"));
+        check("threshold hint unlock direction correct", UiText.HINT_UNLOCK.contains("越负") && UiText.HINT_UNLOCK.contains("越灵敏")
+                && UiText.HINT_UNLOCK.contains("离车更远就解锁") && UiText.HINT_UNLOCK.contains("越接近 0"));
+        check("threshold hint lock direction correct", UiText.HINT_LOCK.contains("越接近 0") && UiText.HINT_LOCK.contains("越早锁")
+                && UiText.HINT_LOCK.contains("越负") && UiText.HINT_LOCK.contains("越晚锁"));
+        check("threshold hint diff range 7-17", UiText.HINT_DIFF.contains("7～17") && UiText.HINT_DIFF.contains("差 15 也可以"));
+        check("old wrong hint sentence removed", !UiText.HINT_UNLOCK.contains("数值越接近 0，触发越早/越灵敏"));
+
+        // ---- R-8: root auto-probe cooldown, permission/keepalive hints, threshold direction, CDM unsupported note ----
+        check("auto probe unknown allowed", RootRules.autoProbeAllowed(500000L, 0L, RootRules.UNKNOWN));
+        check("auto probe NO never auto-retries", !RootRules.autoProbeAllowed(500000L, 1000L, RootRules.NO)
+                && !RootRules.autoProbeAllowed(500000L, 0L, RootRules.NO));
+        check("auto probe YES first time allowed", RootRules.autoProbeAllowed(500000L, 0L, RootRules.YES));
+        check("auto probe YES within 30s skipped", !RootRules.autoProbeAllowed(500000L, 500000L - 29999L, RootRules.YES));
+        check("auto probe YES at 30s allowed", RootRules.autoProbeAllowed(500000L, 500000L - 30000L, RootRules.YES));
+        check("auto probe cooldown is 30s", RootRules.PROBE_COOLDOWN_MS == 30000L);
+        check("keepalive hint mentions app settings + unrestricted",
+                UiText.KEEP_ALIVE_HINT.contains("「应用设置」") && UiText.KEEP_ALIVE_HINT.contains("省电策略设为「无限制」")
+                        && UiText.KEEP_ALIVE_HINT.contains("自启动"));
+        check("keepalive line uses app settings for manual items", UiText.keepAliveLine(true, true).contains("「应用设置」"));
+        check("cdm unsupported note allows enable but warns", UiText.CDM_UNSUPPORTED_NOTE.contains("仍可启用")
+                && UiText.CDM_UNSUPPORTED_NOTE.contains("可能无法触发"));
+        check("threshold hint unlock direction correct", UiText.HINT_UNLOCK.contains("越负") && UiText.HINT_UNLOCK.contains("越灵敏")
+                && UiText.HINT_UNLOCK.contains("离车更远就解锁") && UiText.HINT_UNLOCK.contains("越接近 0"));
+        check("threshold hint lock direction correct", UiText.HINT_LOCK.contains("越接近 0") && UiText.HINT_LOCK.contains("越早锁")
+                && UiText.HINT_LOCK.contains("越负") && UiText.HINT_LOCK.contains("越晚锁"));
+        check("threshold hint diff range 7-17", UiText.HINT_DIFF.contains("7～17") && UiText.HINT_DIFF.contains("差 15 也可以"));
+        check("old wrong hint sentence removed", !UiText.HINT_UNLOCK.contains("数值越接近 0，触发越早/越灵敏"));
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }

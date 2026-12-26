@@ -19,7 +19,6 @@ import java.util.UUID;
 /**
  * BLE scanning for the guard app (docs/14 s4.1/s5):
  *  - PI: PendingIntent + service-UUID filter, SCAN_MODE_LOW_POWER (T-D1/T-D1-IDLE PASS on 3T/LOS22.2)
- *  - optional FGS speed window: short foreground service + callback scan LOW_LATENCY + filter (default OFF)
  * Never calls setLegacy(true).
  */
 public final class BleScan {
@@ -35,8 +34,6 @@ public final class BleScan {
     private final Context mCtx;
     private final Listener mListener;
     private boolean mPiScanning = false;
-    private ScanCallback mFgsCb = null;
-    private boolean mFgsOn = false;
 
     public BleScan(Context ctx, Listener l) {
         mCtx = ctx.getApplicationContext();
@@ -45,10 +42,6 @@ public final class BleScan {
 
     public boolean isPiScanning() {
         return mPiScanning;
-    }
-
-    public boolean isFgsOn() {
-        return mFgsOn;
     }
 
     public static List<ScanFilter> buildFilters() {
@@ -102,64 +95,5 @@ public final class BleScan {
             GuardLog.w("PI scan stop exception: " + t);
         }
         mPiScanning = false;
-    }
-
-    /** short FGS window: connectedDevice FGS + callback scan LOW_LATENCY + UUID filter (~2 s/sample, T-D1 variant c) */
-    public synchronized boolean startFgsWindow() {
-        if (mFgsOn) return true;
-        try {
-            BluetoothLeScanner sc = scanner();
-            if (sc == null) return false;
-            try {
-                mCtx.startForegroundService(new Intent(mCtx, GuardFgsService.class));
-            } catch (Throwable t) {
-                GuardLog.w("FGS start failed: " + t);
-            }
-            mFgsCb = new ScanCallback() {
-                @Override
-                public void onScanResult(int callbackType, ScanResult r) {
-                    List<ScanResult> l = new ArrayList<ScanResult>(1);
-                    l.add(r);
-                    if (mListener != null) mListener.onBatch(l, "FGS");
-                }
-
-                @Override
-                public void onBatchScanResults(List<ScanResult> results) {
-                    if (results != null && mListener != null) mListener.onBatch(results, "FGS");
-                }
-
-                @Override
-                public void onScanFailed(int errorCode) {
-                    if (mListener != null) mListener.onScanError(errorCode, "FGS");
-                }
-            };
-            ScanSettings s = new ScanSettings.Builder()
-                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                    .setReportDelay(0)
-                    .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                    .build();
-            sc.startScan(buildFilters(), s, mFgsCb);
-            mFgsOn = true;
-            return true;
-        } catch (Throwable t) {
-            GuardLog.w("FGS window start exception: " + t);
-            return false;
-        }
-    }
-
-    public synchronized void stopFgsWindow() {
-        try {
-            if (mFgsCb != null) {
-                BluetoothLeScanner sc = scanner();
-                if (sc != null) sc.stopScan(mFgsCb);
-            }
-        } catch (Throwable t) {
-        }
-        mFgsCb = null;
-        mFgsOn = false;
-        try {
-            mCtx.stopService(new Intent(mCtx, GuardFgsService.class));
-        } catch (Throwable t) {
-        }
     }
 }

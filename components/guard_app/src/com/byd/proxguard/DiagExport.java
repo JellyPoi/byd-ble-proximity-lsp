@@ -128,8 +128,6 @@ public final class DiagExport {
         sb.append("log_level=").append(sp.getInt("log_level", LogRules.DEFAULT_LEVEL))
                 .append(" (").append(LogRules.levelName(sp.getInt("log_level", LogRules.DEFAULT_LEVEL))).append(")\n");
         sb.append("usage_included_days=3 (full 7 days kept on device)\n");
-        sb.append("anchor_preheat=").append(sp.getBoolean("anchor_preheat", false)).append('\n');
-        sb.append("fgs_window_on_pull=").append(sp.getBoolean("fgs_window_on_pull", false)).append('\n');
         sb.append("pi_near_fallback=").append(sp.getBoolean("pi_near_fallback", true)).append('\n');
         String mac = sp.getString("auto_mac", "");
         sb.append("auto_mac(masked)=").append(mac.length() >= 5 ? DiagRules.maskMac(mac) : "-").append('\n');

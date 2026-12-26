@@ -70,9 +70,12 @@ public final class UiText {
         return "① 系统权限（" + total + " 项）：未完成（已授权 " + granted + "/" + total + "）";
     }
 
+    /** R-8.1: single "app settings" shortcut hint (the old battery-optimization list button was useless). */
+    public static final String KEEP_ALIVE_HINT = "在「应用设置」里可把省电策略设为「无限制」，并设置权限、自启动/后台弹出界面";
+
     /** Keepalive line: detectable items (battery unrestricted / notifications) + manual items reminder. */
     public static String keepAliveLine(boolean batteryOk, boolean notifOk) {
-        String manual = "自启动、后台弹出界面无法自动检测，请到系统设置确认";
+        String manual = "自启动/后台弹出界面需在「应用设置」中确认";
         if (batteryOk && notifOk) {
             return "③ 后台保活：可检测项通过 ✓（省电策略：无限制；通知：已开启）；" + manual;
         }
@@ -83,6 +86,14 @@ public final class UiText {
         sb.append("；").append(manual);
         return sb.toString();
     }
+
+    /** R-8 confirm #1: shown when the OS has no CompanionDeviceManager (enable still allowed). */
+    public static final String CDM_UNSUPPORTED_NOTE = "系统不支持车辆关联：仍可启用，但息屏后自动靠近/离开可能无法触发";
+
+    /** R-8.3: threshold hints (direction matters: lower dBm = stronger signal = farther reach). */
+    public static final String HINT_UNLOCK = "靠近解锁（dBm）：数值越负（如 -85）越灵敏——离车更远就解锁；越接近 0（如 -60）越保守——要走得更近才解锁。";
+    public static final String HINT_LOCK = "离开上锁（dBm）：数值越接近 0（如 -75）越早锁——离车稍远就上锁；越负（如 -90）越晚锁——要走得更远才上锁。";
+    public static final String HINT_DIFF = "上锁值比解锁值低 7～17（常用 8～10；差 15 也可以）。";
 
     /** Checklist heading with completed count out of 3. */
     public static String checklistTitle(int done, int total) {

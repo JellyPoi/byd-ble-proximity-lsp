@@ -12,7 +12,6 @@ import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.location.Location;
 import android.location.LocationManager;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -69,8 +68,6 @@ public final class GuardEngine {
     private final SharedPreferences mSp;
     private Thresholds mTh;
     private boolean mEnabled = false;
-    private boolean mAnchorPreheat = false;
-    private boolean mFgsWindowOnPull = false;
     private boolean mPiNearFallback = true;
     private BleScan mScan;
     private ArmGate mGate;
@@ -103,7 +100,6 @@ public final class GuardEngine {
     private byte[] mAutoMacBytes = null;
     private boolean mMotionActive = false;
     private long mBootOkAt = 0;
-    private long mLastPreheatAt = 0;
 
     // PI samples
     private final PiGate mPiGate = new PiGate();
@@ -227,6 +223,7 @@ public final class GuardEngine {
     private boolean mDoorWarnedForLock = false;
     private volatile int mRootDetectState = RootRules.UNKNOWN; // v0.21.0 UI R-2: auto-detected root (no manual switch)
     private volatile boolean mRootDetecting = false;
+    private volatile long mLastRootProbeAt = 0;
     private boolean mLinkLostFromRestart = false; // IN_USE restored after process restart: link loss is G-side, not leave evidence
     private long mLinkLostAt = 0;
     private boolean mLinkLostWeakBefore = false;
@@ -243,9 +240,6 @@ public final class GuardEngine {
     private String mNonce = "";
     private int mLastSeq = 0;
     private int mCmdSeq = 0;
-
-    // FGS window
-    private long mFgsUntil = 0;
 
     private final Runnable mTickRunnable = new Runnable() {
         @Override
@@ -327,7 +321,7 @@ public final class GuardEngine {
                 }
                 GuardLog.i("engine init enabled=" + mEnabled + " fk=" + FactRules.name(mFk)
                         + " armed=" + armedNow() + " state=" + ST_NAMES[mState] + " lastLock=" + mLastKnownLock);
-                if (mRootDetectState == RootRules.UNKNOWN) detectRoot("init");
+                if (mRootDetectState == RootRules.UNKNOWN) detectRootAuto("init");
                 if (mEnabled) {
                     startTicker();
                     sendCmd("PING");
@@ -343,8 +337,6 @@ public final class GuardEngine {
         int u = mSp.getInt("unlock_fire", Thresholds.DEFAULT_UNLOCK_FIRE);
         int l = mSp.getInt("lock_fire", Thresholds.DEFAULT_LOCK_FIRE);
         mTh = Thresholds.of(u, l);
-        mAnchorPreheat = mSp.getBoolean("anchor_preheat", false);
-        mFgsWindowOnPull = mSp.getBoolean("fgs_window_on_pull", false);
         mPiNearFallback = mSp.getBoolean("pi_near_fallback", true);
         mAutoMac = mSp.getString("auto_mac", "");
         parseAutoMac(mAutoMac);
@@ -508,7 +500,6 @@ public final class GuardEngine {
             updateStatus(now);
         } else {
             GuardLog.i("guard disabling");
-            stopFgsWindowIfAny();
             // v0.7.5 red line: never force-stop the official App. Master off = stop scan / stop recording
             // + best-effort RSSI_STOP -> DISCONNECT only; the App's process lifetime belongs to the system.
             disconnectLink("guard disabled");
@@ -526,15 +517,13 @@ public final class GuardEngine {
             mFk = FactRules.onEnable();
             mApproach.reset();
             clearIdleResidue();
-            mFgsUntil = 0;
             persistRuntime(SystemClock.elapsedRealtime());
             updateStatus(SystemClock.elapsedRealtime());
             UsageLog.setEnabled(false);
         }
     }
 
-    public void applyConfig(final int unlockFire, final int lockFire, final boolean preheat,
-                            final boolean fgsWindow, final boolean piNear) {
+    public void applyConfig(final int unlockFire, final int lockFire, final boolean piNear) {
         post(new Runnable() {
             @Override
             public void run() {
@@ -548,16 +537,11 @@ public final class GuardEngine {
                     return;
                 }
                 mTh = Thresholds.of(u, l);
-                mAnchorPreheat = preheat;
-                mFgsWindowOnPull = fgsWindow;
                 mPiNearFallback = piNear;
                 mSp.edit().putInt("unlock_fire", u).putInt("lock_fire", l)
-                        .putBoolean("anchor_preheat", preheat)
-                        .putBoolean("fgs_window_on_pull", fgsWindow)
                         .putBoolean("pi_near_fallback", piNear).apply();
                 GuardLog.i("config anchors UNLOCK_FIRE=" + mTh.unlockFire + " LOCK_FIRE=" + mTh.lockFire
-                        + " -> " + Thresholds.derivedText(mTh)
-                        + " preheat=" + preheat + " fgsWindow=" + fgsWindow + " piNear=" + piNear);
+                        + " -> " + Thresholds.derivedText(mTh) + " piNear=" + piNear);
                 updateStatus(SystemClock.elapsedRealtime());
             }
         });
@@ -567,8 +551,26 @@ public final class GuardEngine {
      * v0.21.0 UI R-2: runtime root detection replaces the manual "no-root cold start" switch.
      * Runs off the UI thread (su -c id, <= 2 s); result cached in memory + rt_root_state.
      * No root is not an error: both su call sites are skipped automatically and only an info line is logged.
+     * R-8: detectRoot() is the EXPLICIT path (manual "重新检测" / enabling the guard / internal need) and
+     * always probes; detectRootAuto() is for onResume/init and obeys RootRules.autoProbeAllowed().
      */
     public void detectRoot(final String why) {
+        startRootProbe(why);
+    }
+
+    /** R-8: automatic probe (foreground resume / init) with 30 s cooldown and no retry after NO. */
+    public void detectRootAuto(final String why) {
+        long now = SystemClock.elapsedRealtime();
+        if (!RootRules.autoProbeAllowed(now, mLastRootProbeAt, mRootDetectState)) {
+            if (!mRootDetecting && mRootDetectState == RootRules.NO) {
+                GuardLog.v("root auto-probe skipped (" + why + "): last result no-root (use 重新检测 or enable)");
+            }
+            return;
+        }
+        startRootProbe(why);
+    }
+
+    private void startRootProbe(final String why) {
         if (mRootDetecting) return;
         mRootDetecting = true;
         post(new Runnable() {
@@ -585,6 +587,7 @@ public final class GuardEngine {
                     @Override
                     public void run() {
                         mRootDetecting = false;
+                        mLastRootProbeAt = SystemClock.elapsedRealtime();
                         mRootDetectState = r.state;
                         mRootChecked = true;
                         mRootOk = (r.state == RootRules.YES);
@@ -788,7 +791,6 @@ public final class GuardEngine {
         if (st == BluetoothAdapter.STATE_ON) {
             if (mEnabled && mState == ST_ARMED && bootReady() && !mScan.isPiScanning()) startPiScan();
         } else if (st == BluetoothAdapter.STATE_OFF) {
-            stopFgsWindowIfAny();
             if (mScan.isPiScanning()) {
                 mScan.stopPi();
                 GuardLog.w("PI scan stopped (BT off)");
@@ -1011,12 +1013,10 @@ public final class GuardEngine {
                 persistRuntime(now); // v0.7.9: keep guard.xml rt_state in sync with IDLE->ARMED (motion)
                 GuardLog.i("-> ARMED (motion) fk=" + FactRules.name(mFk));
                 startPiScan();
-                maybePreheat(now);
             }
         } else if (mState == ST_ARMED || mState == ST_COOLDOWN) {
             if (mFk != FactRules.FK_IN_USE) {
                 if (!mScan.isPiScanning()) startPiScan();
-                maybePreheat(now);
             }
         } else {
             GuardLog.i("session active, disarm deferred");
@@ -1067,7 +1067,6 @@ public final class GuardEngine {
             GuardLog.i("session active, disarm deferred");
             return;
         }
-        stopFgsWindowIfAny();
         stopPiScan();
         if (mState != ST_IDLE) {
             mState = ST_IDLE;
@@ -1076,69 +1075,6 @@ public final class GuardEngine {
             GuardLog.i("-> IDLE (still; runtime residue cleared, FK=" + FactRules.name(mFk) + " unchanged)");
         }
         updateStatus(now);
-    }
-
-    private void maybePreheat(long now) {
-        if (!mAnchorPreheat || !mUnlockArmed) return;
-        if (now < mBackoffUntil) return;
-        if (mLastPreheatAt > 0 && now - mLastPreheatAt < 600000L) return;
-        try {
-            long lat = mSp.getLong("anchor_lat_e6", Long.MIN_VALUE);
-            long lng = mSp.getLong("anchor_lng_e6", Long.MIN_VALUE);
-            long at = mSp.getLong("anchor_at", 0);
-            if (lat == Long.MIN_VALUE || at == 0 || System.currentTimeMillis() - at > 30L * 86400000L) {
-                GuardLog.i("preheat skipped: no anchor");
-                return;
-            }
-            LocationManager lm = (LocationManager) mCtx.getSystemService(Context.LOCATION_SERVICE);
-            if (lm == null) return;
-            Location cur = lastLocation(lm);
-            if (cur == null) {
-                GuardLog.i("preheat skipped: no current location");
-                return;
-            }
-            float[] d = new float[1];
-            Location.distanceBetween(lat / 1e6, lng / 1e6, cur.getLatitude(), cur.getLongitude(), d);
-            if (d[0] <= 150f) {
-                mLastPreheatAt = now;
-                GuardLog.i("preheat: " + (int) d[0] + "m <= 150m -> bg launch");
-                doAmStart(now, "anchor preheat");
-            } else {
-                GuardLog.i("preheat skipped: " + (int) d[0] + "m > 150m");
-            }
-        } catch (Throwable t) {
-            GuardLog.w("preheat ex " + t);
-        }
-    }
-
-    private Location lastLocation(LocationManager lm) {
-        Location best = null;
-        try {
-            for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
-                try {
-                    Location l = lm.getLastKnownLocation(p);
-                    if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
-                } catch (Throwable t) {
-                }
-            }
-        } catch (Throwable t) {
-        }
-        return best;
-    }
-
-    private void recordAnchorLocation() {
-        try {
-            LocationManager lm = (LocationManager) mCtx.getSystemService(Context.LOCATION_SERVICE);
-            if (lm == null) return;
-            Location cur = lastLocation(lm);
-            if (cur != null) {
-                mSp.edit().putLong("anchor_lat_e6", (long) (cur.getLatitude() * 1e6))
-                        .putLong("anchor_lng_e6", (long) (cur.getLongitude() * 1e6))
-                        .putLong("anchor_at", System.currentTimeMillis()).apply();
-                GuardLog.i("anchor location recorded");
-            }
-        } catch (Throwable t) {
-        }
     }
 
     // ---------------- tick ----------------
@@ -1281,8 +1217,6 @@ public final class GuardEngine {
         if (mState == ST_WATCH_LEFT) tickWatch(now);
         tickLeftByDisconnect(now);
         maybeWarnLockLeftUnreachable(now);
-        // 9. FGS window expiry
-        if (mFgsUntil > 0 && now >= mFgsUntil) stopFgsWindowIfAny();
         // 10. scan retry
         if (mScanRetryAt > 0 && now >= mScanRetryAt) {
             mScanRetryAt = 0;
@@ -1449,7 +1383,6 @@ public final class GuardEngine {
         GuardLog.w(tag + " release (" + why + ") -> release link w/o DISCONNECT + backoff (App untouched)");
         releaseLinkNoDisconnect(reason);
         enterBackoff(now, reason);
-        stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
         mAuthOk = false;
@@ -1577,28 +1510,6 @@ public final class GuardEngine {
         }
         clearPiWindow();
         mGapLogged = false;
-    }
-
-    private void startFgsWindow(long now) {
-        if (mFgsUntil > 0) {
-            mFgsUntil = now + Thresholds.FGS_WINDOW_MS;
-            return;
-        }
-        if (!bootReady()) return;
-        if (mScan.startFgsWindow()) {
-            mFgsUntil = now + Thresholds.FGS_WINDOW_MS;
-            GuardLog.i("FGS speed window start (<=2 min, LOW_LATENCY callback)");
-        } else {
-            GuardLog.w("FGS speed window start failed");
-        }
-    }
-
-    private void stopFgsWindowIfAny() {
-        if (mFgsUntil > 0 || mScan.isFgsOn()) {
-            mScan.stopFgsWindow();
-            mFgsUntil = 0;
-            GuardLog.i("FGS speed window stop");
-        }
     }
 
     // ---------------- PI samples ----------------
@@ -2024,7 +1935,6 @@ public final class GuardEngine {
         }
         GuardLog.i("-> NEAR rssi=" + rssi
                 + (cdm ? " (CDM direct, screen off, no PI sample)" : (launch ? " (bg launch)" : " (session alive)")));
-        if (launch && mFgsWindowOnPull && !cdm) startFgsWindow(now); // CDM: screen off, FGS scan window is useless
         if (launch) {
             doAmStart(now, cdm ? "CDM appeared" : ("PULL rssi=" + rssi));
         } else if (mBydConn == null) {
@@ -2079,7 +1989,6 @@ public final class GuardEngine {
                 + ") -> release link (no DISCONNECT) + backoff (App untouched)");
         releaseLinkNoDisconnect("gate timeout");
         enterBackoff(now, "gate timeout");
-        stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
         persistRuntime(now); // v0.7.9: rt_state follows SNAP st
@@ -2152,7 +2061,6 @@ public final class GuardEngine {
     private void cancelNear(long now, String why) {
         GuardLog.w("NEAR cancel (" + why + ") -> release link (no DISCONNECT) + backoff (App untouched)");
         releaseLinkNoDisconnect("near cancel");
-        stopFgsWindowIfAny();
         enterBackoff(now, "near cancel: " + why);
         resetNearFlow();
         mState = ST_ARMED;
@@ -2253,7 +2161,6 @@ public final class GuardEngine {
         if (mLastLinkAt == 0) mLastLinkAt = now;
         GuardLog.i("-> WATCH_LEFT (" + why + ") = IN_USE guard: link kept, PI scan paused, NO timeout");
         stopPiScan();
-        stopFgsWindowIfAny();
         persistRuntime(now);
     }
 
@@ -2418,7 +2325,6 @@ public final class GuardEngine {
             mApproach.reset();
             releaseLinkNoDisconnect("manual lock ok");
             stopPiScan();
-            stopFgsWindowIfAny();
             resetNearFlow();
             clearLinkWin();
             mAuthOk = false;
@@ -2529,7 +2435,6 @@ public final class GuardEngine {
         persistRuntime(now);
         releaseLinkNoDisconnect("left:" + why);
         stopPiScan();
-        stopFgsWindowIfAny();
         resetNearFlow();
         clearLinkWin();
         mAuthOk = false;
@@ -2670,7 +2575,6 @@ public final class GuardEngine {
             mApproach.noteFar();
             releaseLinkNoDisconnect("left already locked");
             stopPiScan();
-            stopFgsWindowIfAny();
             resetNearFlow();
             clearLinkWin();
             mAuthOk = false;
@@ -2804,6 +2708,7 @@ public final class GuardEngine {
                             if (code == 127) {
                                 // R-2: su denied/unavailable -> auto no-root; not an error, next attempts skip su
                                 mRootDetectState = RootRules.NO;
+                                mLastRootProbeAt = SystemClock.elapsedRealtime();
                                 mSp.edit().putInt("rt_root_state", RootRules.NO).apply();
                                 GuardLog.i("root=false (auto): su denied/unavailable at fallback (" + why
                                         + "); skip su from now on (grant ProxGuard in root manager, then 重新检测)");
@@ -3014,7 +2919,6 @@ public final class GuardEngine {
         GuardLog.w("CDM failure #" + mCdmFailCount + " (" + why + ") -> next CDM attempt in " + (wait / 1000)
                 + "s (paused=" + mCdmPaused + ", failCount=" + mCdmFailCount
                 + "; kept across motion/IDLE, cleared by unlock ack/LEFT)");
-        stopFgsWindowIfAny();
         resetNearFlow();
         mState = ST_ARMED;
         mAuthOk = false;
@@ -3323,7 +3227,6 @@ public final class GuardEngine {
         LockAlert.clear(mCtx);
         persistRuntime(now);
         GuardLog.i("UNLOCK ack ok (9001 result=1) -> FK=IN_USE, link kept (no timeout)");
-        recordAnchorLocation();
         enterWatchLeft(now, "unlock ack ok");
     }
 
@@ -3333,7 +3236,6 @@ public final class GuardEngine {
             mUnsupported = true;
             mLastError = "该车型/钥匙类型不支持 (E_UNSUPPORTED)";
             mUnlockArmed = false;
-            stopFgsWindowIfAny();
             stopPiScan();
             resetNearFlow();
             mState = ST_IDLE;

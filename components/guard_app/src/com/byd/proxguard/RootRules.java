@@ -40,6 +40,25 @@ public final class RootRules {
         return detectedState == YES;
     }
 
+    /** R-8: automatic foreground/init probes are rate-limited (explicit "re-detect" is always allowed). */
+    public static final long PROBE_COOLDOWN_MS = 30000L;
+
+    /**
+     * R-8 (review confirm #2): decide whether an AUTOMATIC probe (onResume / init) may run.
+     *  - last result NO (no su / denied / timeout): never auto-retry (avoids repeated root prompts;
+     *    only the explicit "重新检测" button or enabling the guard probes again);
+     *  - last result YES: re-probe at most once per 30 s;
+     *  - UNKNOWN (never probed): allow.
+     */
+    public static boolean autoProbeAllowed(long now, long lastProbeAt, int lastState) {
+        if (lastState == NO) return false;
+        if (lastState == YES) {
+            if (lastProbeAt <= 0) return true;
+            return now - lastProbeAt >= PROBE_COOLDOWN_MS;
+        }
+        return true;
+    }
+
     /** Next state from a probe result (kept trivial so the UI/engine agree on semantics). */
     public static int fromProbe(boolean suBinaryExists, boolean timedOut, int exitCode, String out) {
         if (!suBinaryExists) return NO;
