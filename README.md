@@ -4,6 +4,15 @@
 
 > **版本 v0.20.0** · 非官方项目，与比亚迪汽车无关联。仅在自有车辆与自有设备上研究、测试与使用。
 
+## 安装前必读
+
+> 下面 4 条是安装前 / 装完最容易踩的坑，请先看完再动手。
+
+1. **需要 root + LSPosed，并且环境要能对官方 App 隐藏 root 与注入**：隐藏不好时，打开 BYD 官方 App 会直接闪退或提示「非安全环境 / 风险」，这是官方 App 的壳检测，不是 ProxGuard 崩溃；在 LSPosed 里停用 ProxGuard 模块即可恢复官方 App 原生行为。
+2. **装好后到 root 管理器允许 ProxGuard 的 root 请求**（Magisk / KernelSU / APatch 的超级用户列表；HyperOS 上必须，否则系统拒绝后台绑定官方服务后无法用 root 拉起官方 App）；重装 / 更新 APK 后授权可能丢失，需要重新允许。
+3. **首次设置**：允许系统弹出的 5 项权限（蓝牙扫描、蓝牙连接、定位、身体活动/计步、通知）+ 在 App 内点「关联车辆」完成系统弹窗；并**手动**到系统设置把省电策略设为「无限制」、开启「自启动」——当前版本 App 内**没有**电池优化弹窗，也没有设置引导页。
+4. **仅限自有车辆与自有设备，风险自担**：本项目为非官方个人研究，与比亚迪无关联；可能违反服务条款并影响保修，详见下方「风险与免责」。
+
 ## 这是什么
 
 这是一个面向**比亚迪官方 App 蓝牙钥匙**的第三方增强方案：保留官方原签 App 不改包，用一个 LSPosed 模块注入官方 App 进程，在蓝牙钥匙层之上增加「**靠近车辆自动解锁、离开车辆自动上锁**」的守候逻辑，并在上锁异常时给出通知提醒。
@@ -48,10 +57,10 @@
 
 ## 安装与使用
 
-> 前置条件：设备已 root、已安装并可正常使用 LSPosed（Zygisk / Vector 等）、官方 BYD App 9.19.0 已安装并登录车辆、官方 App 进程可被模块注入（需按你的设备环境隐藏 root 检测）。
+> 前置条件：设备已 root、已安装并可正常使用 LSPosed（Zygisk / Vector 等）、**已在 root 管理器允许 ProxGuard 的 root 请求**（HyperOS 必须；重装 / 更新后可能需重新授权）、官方 BYD App 9.19.0 已安装并登录车辆、官方 App 进程可被模块注入（需按你的设备环境隐藏 root 与注入检测）。
 
 1. **下载**：到 [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases) 下载 `ProxGuard-v0.20.0.apk`（release 构建；同一个 APK 同时包含守候端与 LSPosed 模块）。
-2. **安装并启用模块**：安装 APK → 打开 LSPosed 管理器 → 启用 **ProxGuard** 模块 → 作用域勾选官方 App（`com.byd.aeri.caranywhere`）→ 重启官方 App（或重启手机）使模块生效。
+2. **安装并启用模块**：安装 APK → 打开 LSPosed 管理器 → 启用 **ProxGuard** 模块 → 作用域勾选官方 App（`com.byd.aeri.caranywhere`）→ 重启官方 App（或重启手机）使模块生效。之后到 root 管理器（Magisk / KernelSU / APatch）允许 ProxGuard 的 root 请求。
 3. **配置守候端（首次设置）**：打开 ProxGuard：
    - 允许系统弹出的 **5 项运行时权限**：蓝牙扫描（附近设备）、蓝牙连接、定位、身体活动/计步、通知（部分系统会分两次弹窗）；
    - 点击「关联车辆」→ 在 CompanionDeviceManager 系统弹窗中选择车辆蓝牙并确认；
@@ -73,11 +82,26 @@
 | 身体活动/计步 | 首次打开 App 系统弹窗 | 运动门槛失效：无法靠步数重新武装，HyperOS 息屏 CDM 触发受影响 |
 | 通知 | 首次打开 App 系统弹窗（Android 13+） | 常驻守护通知与「上锁未确认 / 车门未关」警报看不到（后台可能仍工作，但无法提醒） |
 | 关联车辆（CDM） | App 内点「关联车辆」→ 系统弹窗选车辆蓝牙确认 | 息屏收不到系统设备出现事件，HyperOS 息屏接近解锁无法触发（亮屏扫描可能仍可用） |
+| root 授权 | 首次被 root 管理器弹窗询问时允许（或手动在超级用户列表给 ProxGuard 授权；重装 / 更新后可能要重新授权） | HyperOS 上 `bindService` 被拒后无法用 root 拉起官方 App（日志 `code=127`），靠近不触发解锁；类原生 ROM 可能不需要 |
 | 省电策略「无限制」/ 忽略电池优化 | **手动系统设置**（当前版本 App 内无弹窗/引导页） | 后台可能被限制或杀掉，息屏守候/后台拉起官方服务不稳定 |
 | 自启动 | **手动系统设置**（小米等 ROM） | 后台被拦、冷启动官方服务可能失败（HyperOS 上即使开启也可能仍被拒，会走 root 回退） |
 | 后台弹出界面 / 悬浮窗（如系统有） | **手动系统设置**（视 ROM 而定） | 可能影响后台唤起或通知展示（可能） |
 
 > 如实说明：当前 v0.20.0 打开 App 只弹上表 5 项运行时权限 +「关联车辆」系统弹窗；**省电策略「无限制」、自启动、后台弹窗都不会由 App 弹出或提示，需要手动去系统设置**。电池优化弹窗与手动设置引导页计划在后续版本补充。
+>
+> root 授权由 root 管理器（Magisk / KernelSU / APatch 等）弹窗询问，不是 ProxGuard 自己弹的；如果误点了拒绝，到 root 管理器的超级用户列表重新允许 ProxGuard 即可。
+
+## 常见问题与故障排查
+
+- **① 为什么需要 root？能不能只用 LSPosed 不 root？** LSPosed 本身就是 root 框架（Magisk / KernelSU / APatch + Zygisk / Vector）上的模块框架，没有 root 装不了 LSPosed。HyperOS 上系统拒绝 `bindService` 后还需要 root 拉起官方服务；无 root 的 LSPatch 方案要改包重签官方 App，本项目不做，Shizuku 一类方案也未验证。
+- **② 装完 / 重装后靠近没反应，日志 `code=127 / su unavailable or denied`？** 通常是 root 管理器没有给 ProxGuard 授权（或重装 / 更新后授权丢了）。到 root 管理器（Magisk / KernelSU / APatch）的超级用户列表允许 ProxGuard 再试即可自愈；日志里常见先 `bg launch ... fallback failed code=127`，随后 `CDM appeared ignored (mac mismatch/unknown ...)`。
+- **③ 日志 `CDM appeared ignored (mac mismatch/unknown (auto=…))`？** 守候端还没拿到官方 App 上报的车 MAC（autoMac 为空）：常见于官方 App 进程没起来、模块没注入、还没登录车辆或 root 未授权（见上一条）。检查官方 App 能正常打开并已登录 → LSPosed 模块已启用、作用域勾了官方 App → root 已授权；等官方 App 进程重启并上报 HELLO 后会自动恢复。
+- **④ 打开 BYD 官方 App 闪退 / 提示「非安全环境」/ 风险提示？** 这是官方 App 的壳（SecNeo）检测到 root 或注入，不是 ProxGuard 崩溃。诊断：在 LSPosed 里停用 ProxGuard 模块（或取消官方 App 作用域）后再开官方 App，能打开即可确认；停用后官方 App 恢复原生。解决：做好对官方 App 的 root / 注入隐藏（加入 root 隐藏 / DenyList / SuSFS / Shamiko 一类）、LSPosed 只勾官方 App 作用域；LineageOS 等 userdebug / test-keys ROM 还需要属性伪装。Android 9 及更老系统实测不可行；可先跑 Momo / Ruru 一类检测看环境是否过关。
+- **⑤ 明明装了模块但没生效？** 模块新版本要等官方 App 进程重启（下次被拉起或被系统回收后）才加载；确认 LSPosed 里模块已启用、作用域勾的是官方 App（`com.byd.aeri.caranywhere`）；仍不行就看 LSPosed 日志里模块有没有注入。
+- **⑥ 为什么上锁提示「上锁未确认」？** 离开后 9002 最多发 2 次（每次等 3 秒），都没回执会再查一次 LOCKSTATE 复核：车锁仍开、查询超时或蓝牙已断链时，通过 `proxguard_alert` 渠道提醒人工确认。通知文案会带可能原因（如电源挡位未关、蓝牙控制冲突）；请手动确认车锁。下次成功上锁 / 解锁 / 手动上锁后通知自动清除。
+- **⑦ 为什么提示「已上锁，有车门未关」？** 9002 上锁成功，但回执里的车门位掩码非 0（`doorStates & 0x3F != 0`）。流程仍算上锁成功、不会重发；请检查车门是否关好。回执里取不到门状态时不会误报。
+- **⑧ 为什么手机静止不动靠近不触发？** 这是设计：HyperOS 息屏时第三方 BLE 扫描被系统停掉，只能靠系统 CompanionDeviceManager 设备出现事件 + **近 120 秒有运动 / 步数** 才触发（避免在家 / 窗边静止时反复误触发）。走动会产生步数 / 运动并立刻补触发；完全静止不动不会触发。
+- **⑨ 省电怎么设 / App 里为什么没弹窗？** 当前 v0.20.0 打开 App 只弹 5 项运行时权限 +「关联车辆」系统弹窗；省电策略「无限制」、自启动、后台弹窗 / 悬浮窗都不会由 App 弹出或提示，需要自己手动去系统设置改（路径见上面「权限与系统设置清单」）。root 授权弹窗来自 root 管理器，也不是 App 弹的。电池优化弹窗与设置引导页计划在后续版本补充。
 
 ## 风险与免责
 
