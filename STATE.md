@@ -1,3 +1,5 @@
+> **dev-only**：AI 协作开发状态文件（含内部代号/阶段结论），面向使用者的说明见根目录 README.md / README.en.md，可忽略本文件。
+
 # STATE — byd-ble-proximity-lsp（路线二，探索中）
 
 ## ★ 当前状态（2026-12-26 07:25 更新，详见 docs/13 §13–18、docs/14 v0.8.9、docs/15 §5.10–5.29）

@@ -23,3 +23,10 @@
 ## 签名口令轮换 + 历史清理现状
 
 - 签名密钥口令已于 2026-12-25 轮换；2026-12-25 曾对全历史做过一次重写清理，但 12-26 新提交又带入了真实设备/路径值——**当前 HEAD 已统一脱敏为占位符**（`<USER>`/`<HOME>`/`<WORKSPACE>`/`<LAN_IP>:<PORT>`/`<CAR_MAC>`/`<ADB_SERIAL>`/`<LOCAL>`）；**历史提交中的旧真实值尚未重写**（是否 `filter-repo` + force push 待用户决定）。
+
+## Issue / PR 与安全报告
+
+- 提 issue 请使用模板（`.github/ISSUE_TEMPLATE/bug_report.md` / `feature_request.md`），PR 请按 `.github/pull_request_template.md` 填写。
+- **任何 issue / PR / 提交信息里都不要贴真实 VIN/车架号、蓝牙 MAC、账号、手机号、局域网 IP、adb 序列号、本机用户名/绝对路径、车辆位置、密钥/签名材料或完整原始日志**；日志摘要请先脱敏（可用占位符风格）。原始日志/大证据只放本地私有目录（已 gitignore）。
+- 安全问题请走 GitHub Security Advisory 私密渠道（见 [SECURITY.md](SECURITY.md)），不要公开披露。
+- 提交前自检：`bash components/guard_app/test/run.sh` 与 `bash scripts/hygiene_check.sh`（0 命中）；本地 hook：`git config core.hooksPath .githooks`。
