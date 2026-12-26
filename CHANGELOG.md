@@ -29,6 +29,10 @@
 - 安装：小米 13 0.21.2-release（`versionCode=2102 versionName=0.21.2`，`engine init v=0.21.2 enabled=true fk=LEFT_OBSERVED armed=false state=IDLE lastLock=1`）；一加 3T 0.21.2-dbg（`versionCode=2102 versionName=0.21.2`，`engine init v=0.21.2 ... fk=LEFT_OBSERVED ... lastLock=1`）。
 - 待实车（发版前必须）：a) 离开上锁全链：解锁→车内→走远 5–10 s 后应见 `LEFT evidence (weak+drop(XXdB>=9)+steps-after-ack (dropRef=... baseline=... peak=... med=...))` → 9002 result=1 → `rt_last_lock=2`，且无新 DISCONNECT（link 仍活时发出）；b) 解锁快照主修：远处多等 15–20 s 再到门口 → `UNLOCK wait snapshot -> LOCKSTATE (1/4)` → `LOCK` 回执 → `UNLOCK snapshot refreshed (lock=2 ...) -> re-evaluate` → `UNLOCK guard ok (snapshot)`；c) 车内坐 1–2 分钟不判 LEFT；d) 可选关 root 看 no-root tail；实机 UI 走查 8 条；车边/耗电/CarCondition/官方锁来源；全过后发 v0.21.2 Release。
 
+### 设计债记录（07:30 评审 + 用户复盘；文档记录，无代码改动）
+
+- **DEBT-1「离开判定的相对基线下降」**（`dropDb` + `mLinkBaseline` + 本版 `mInUsePeakMed/dropRef`）：weak 路径 5 层判据里的相对线，是评审 v4 为 23:22 车内单一反例所加，对照 MOD（只 absolute exit + 短趋势 + quiet 30 s + 车速/上电门禁，无 baseline/相对下降）属过度设计，且基准会随 AUTH 时机漂移（07:03 的 -87 即阻塞级 #2 的根因）。本版（A）按 07:12 修改件只把 drop 参考改为 `max(baseline, IN_USE peak linkMed)`、**不叠新条件**；计划下一版 **B（预计 0.21.3）**删除整条相对线（weak 只留绝对线 + dwell 5 s + quiet 20 s + steps-after-ack，接受 P1）。详见 docs/14 §0.4 / docs/15 §5.30 十五。今后每加一个判据先问：**现有条件能否覆盖？有没有更简单的先例？**
+
 ## v0.21.1 — 2026-12-27
 
 > **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。本版 = 原 v0.21.0 的未发布内容（v0.21.0 从未发布，被本版取代）+ 06:25 解锁快照修复 + P2–P4，即 `07340fc` 的完整状态；版本号补齐轮只改版本显示/校验与 `engine init` 日志的 `v=` 字段，**代码逻辑不变**。
