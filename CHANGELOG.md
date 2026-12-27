@@ -2,7 +2,34 @@
 
 版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。自 2026-12-27 06:55 起：**每次行为/代码改动的构建都升 patch 版本**（0.21.0 → 0.21.1 → 0.21.2 …），versionCode 与模块版本同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**。
 
-## v0.21.3 — 2026-12-27
+## v0.21.4 — 2026-12-27
+
+> **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。修「上锁类警报不弹横幅、用户漏看」：三次「离开没上锁」告警（05:34:19 / 05:52:04 / 07:07:16）guard.log 均 `LOCK alert posted (id=3, channel=proxguard_alert)`，POST_NOTIFICATIONS 已授权、numBlocked=0，但旧渠道是 `IMPORTANCE_DEFAULT`（builder 的 `PRIORITY_HIGH` 在 Android 8.0+ 无效），不弹横幅。按用户 08:37 明确要求：**所有上锁类警报（上锁未确认/无法自动上锁、车门未关、仍在上电、组合警告）统一走高优先级新渠道**。**0.21.3 尚未实车/发布，被本版取代**（用户只测 0.21.4 一次）。
+
+### 改动
+
+- **新渠道 `proxguard_alert_v2`（IMPORTANCE_HIGH）**：Android 渠道建成后改 importance 会被忽略，必须换 id。`LockAlert.ensureChannel`：`IMPORTANCE_HIGH` + 默认提示音（`RingtoneManager.getDefaultUri(TYPE_NOTIFICATION)` + `USAGE_NOTIFICATION_EVENT`）+ 震动（`enableVibration(true)` + pattern `[0,300,150,300]`）+ `setLockscreenVisibility(VISIBILITY_PUBLIC)` + 角标 `setShowBadge(true)`；名称/描述沿用「ProxGuard 警报」「上锁未确认/车门未关/仍在上电等重要警报」；建完后 `deleteNotificationChannel("proxguard_alert")` 删旧渠道（设置里不重复）。
+- **LockAlert 全部走新渠道**：4 类文案（`TITLE` 上锁未确认/无法自动上锁、`TITLE_DOOR_OPEN` 车门未关、`TITLE_STILL_POWERED` 仍在上电、组合警告）统一由 `post()` 用 `proxguard_alert_v2` 发出；`NOTIF_ID=3`、`autoCancel`、点击打开 MainActivity、一次 LEFT 一条（`mLeftAlertAt` 去重）、`clear()` 不变；通知级 `setVisibility(VISIBILITY_PUBLIC)`；日志 `LOCK alert posted (id=3, channel=proxguard_alert_v2, importance=high) ...`。
+- **首屏持久留痕**：新增 prefs `left_unconfirmed_wall`（wall ms）；在「离开后无法自动上锁」（`maybeWarnLockLeftUnreachable`）与「LEFT 上锁未确认」（`finishLockUnconfirmed` 且 `mLockFlowFromLeft`）两类告警时写入（日志 `left-unconfirmed trace set`）；首屏状态摘要下方显示红色提示 `上次离开未确认上锁（MM-dd HH:mm）——请查看车锁状态；下次成功上锁或解锁后自动清除`（`AlertRules.traceText`，每秒刷新）；在下次成功上锁/解锁事件（`onLockFlowLocked`、`onLockEvent lock==1`、锁流程取消、`lock=2` 已锁解决、`onUnlockAck`）随 `LockAlert.clear` 一起清除（`clearAlertAndTrace`，日志 `left-unconfirmed trace cleared`）。手动锁未确认不写留痕（不属于「离开」）。
+- **常量抽离**：新增纯 Java `AlertRules`（渠道 id / 旧渠道 id / 名称 / 描述 / 标题 / 文案 / 震动 pattern / `traceText`），`LockAlert` 引用，便于 host 单测。
+- **未动**：离开/解锁判定、快照刷新链、断链宽限、LOCKSTATE 预检/复核、CDM、diag/日志分级/UI 其余部分。
+
+### 回放与单测（671 PASS / 0 FAIL）
+
+- 新增 17 条：渠道 id `proxguard_alert_v2` ≠ 旧 `proxguard_alert`、`NOTIF_ID` 仍 3、名称「ProxGuard 警报」、描述含「上锁未确认/车门未关」、震动 pattern 非空且以 0 开头、3 个标题互异且带 `ProxGuard：` 前缀、`TEXT_UNREACHABLE` / `TEXT_STILL_POWERED` / `doorOpenText` / `doorAndPoweredText` 关键内容、`traceText(0)=null`、`traceText(wall)` 前缀「上次离开未确认上锁（」+ `MM-dd HH:mm` + 「自动清除」。
+- 既有 654 条不变（07:06→07:06:22.5、05:50→05:50:49、05:33→05:33:27、21:58/车内/23:22/车速门禁等）。
+
+### 版本与验证
+
+- 版本：`0.21.4` / `versionCode 2104` / 模块 `0.21.4`（`MODVER="0.21.4"`，模块代码不变）；`0.21.3` 未发布被取代。
+- APK：debug `<LOCAL>/ProxGuard-v0.21.4-dbg.apk` 127,441 B `sha256 dd5d363ea53192db3dde5a3d69715b32261d832ea19ec3ecd6ffdfe877215679`；release `<LOCAL>/ProxGuard-v0.21.4-release.apk` 127,441 B `sha256 2863cc1e17c78c38c5c0b0d5e5a90ee99211abe7f43c50e2ff68eb9517ca1085`（`<LOCAL>/ProxGuard-v0.21.4.apk`、`<WORKSPACE>/ProxGuard-v0.21.4.apk` 同文件）。release dex：无 `dbg_send_probe`/`CTL(debug)`/`force-stop`/`am start -n`/`SeaLaunchActivity`/`useRoot`/`anchor_preheat`/`no_root_fallback` 及 `BleMgr.`/`send probe`/`BydProxMod: DBG`；含 `proxguard_alert_v2`、`proxguard_alert`（仅用于删除旧渠道）、`importance=high`、`上次离开未确认上锁`、`UNLOCK wait snapshot`、`engine init v=`、`0.21.4`；`dropRef=`/`peak=` false。
+- 安装：小米 13 08:01:48 装 0.21.4-release（`versionName=0.21.4 versionCode=2104`，`engine init v=0.21.4 enabled=true fk=LEFT_OBSERVED armed=false state=IDLE lastLock=1`）；一加 3T 08:01:52 装 0.21.4-dbg（`... lastLock=2`）。
+- 3T 渠道验证（08:02，0.21.4-dbg，证据 `<LOCAL>/three_t_guard_0803_v0214_alert.log`）：`disable → enable → fk IN_USE → state WATCH_LEFT → debug LEFT（无链路）` → 15 s 后 `LEFT pending lock but no live link after 15s -> alert: possible unlocked` → `left-unconfirmed trace set` → `LOCK alert posted (id=3, channel=proxguard_alert_v2, importance=high): 已离开车辆，但蓝牙未连接，无法自动上锁，请手动确认车锁`；`dumpsys notification`：`mId='proxguard_alert_v2' mImportance=4 mSound=content://settings/system/notification_sound mVibrationPattern=[0, 300, 150, 300] mVibrationEnabled=true mShowBadge=true mDeleted=false`，旧渠道 `mId='proxguard_alert' mDeleted=true`，通知记录 `id=3 ... channel=proxguard_alert_v2 ... vis=PUBLIC`；`guard.xml left_unconfirmed_wall=1798329749156`；随后 `lock=2` 事件 → `LEFT pending lock resolved` → `LOCK alert cleared (id=3)` → `left-unconfirmed trace cleared`（prefs 字段移除）。注：3T（LineageOS 22.2 / Android 15）上渠道级 `mLockscreenVisibility` 仍显示 `-1000`（系统未保留该覆盖），但通知级 `vis=PUBLIC` 已生效，锁屏显示不受影响。
+- 待实车（用户择日一趟，0.21.4）：慢走版解锁快照（远处多等 15–20 s 到门口）+ 离开上锁；若再出现未确认上锁，应看到高优先级横幅通知且首屏有留痕；全过后发 v0.21.4 Release（正文带「参考与借鉴」）。
+
+## v0.21.3 — 2026-12-27（未发布，被 v0.21.4 取代）
+
+> 本版从未发布 GitHub Release（B 改动全部并入 v0.21.4，以下保留作过程档案）。
 
 > **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。本版按用户/评审 08:00 决定做 **B（做减法）**：删掉离开判定里被 07:30 复盘认定为过度设计的「相对基线下降」整条（DEBT-1 关闭），weak 路径只留绝对线 + dwell 5 s + quiet 20 s + steps-after-ack；并把我们自己的低车速约束（>2 km/h 不锁，仅 LEFT 流、只挡发锁、未知放行）前置到 LEFT 上锁流程。**不再等 0.21.2 实车；0.21.2 从未发布，被本版取代**（0.21.2 的 dropRef 修改与 07:03 实车记录见下节，作过程档案）。v0.21.2 的其它改动（事实账本 FK、解锁快照刷新、CDM 退避、断链宽限、LOCKSTATE 预检/复核/告警、diag/日志分级/UI 等）全部沿用、未动。**参考归属更正（08:20）：此前把独立项目 BYDAutoStart 误称为 MOD 对照的表述已全部撤回；真实 MOD 包 `com.alamri.proximity` 没有相对基线下降、没有车速门禁、没有上电门禁（详见下「参考归属更正」与 docs/14 BB5）。**
 
