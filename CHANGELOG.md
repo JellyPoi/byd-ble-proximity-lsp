@@ -2,9 +2,51 @@
 
 版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。自 2026-12-27 06:55 起：**每次行为/代码改动的构建都升 patch 版本**（0.21.0 → 0.21.1 → 0.21.2 …），versionCode 与模块版本同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**。
 
+## v0.21.5 — 2026-12-28（待实车、未发布；基于 v0.21.4）
+
+> **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.21.4）。修「官方 RSSI 监控假死 → 模块合成 AUTH_OK 空转」：2026-12-27 23:22:28 最后一帧 RSSI 后官方 `com.byd.ble.rssi.c` 停止回调，但 `isMonitoring()` 一直为 true；模块 `startRssiMonitor` 只在 `!isMonitoring()` 时才调 `startMonitoring()`，于是每次 `RSSI_START` 都只记 `wasMonitoring=true`，guard 每 ~13 s 一轮 `CONNECT → 合成 AUTH_OK → RSSI_START` 空转 29 次（23:22:40–23:32:20），RSSI 断档 23:22:28→23:49:46（21 min）；23:32:07 真断链后 `LEFT` 判定与高优先级告警/清除正常。本版只修 RSSI 监控自愈，不改解锁/离开/9001/9002 判定、文案、阈值默认值。
+
+### 现象与证据（2026-12-27，小米 13，0.21.4-release；`<LOCAL>/mi13_guard_1227_evening.log`、`<LOCAL>/mi13_module_1226_1227big.log`（仅 2026-12-27 段））
+
+- 23:20:05.113 `AUTH_OK` → `UNLOCK guard ok (fast) snapshotAge=708ms` → 23:20:07.240 9001 ok → IN_USE；23:22:28.057 最后一帧 RSSI（-58，n=141）。
+- 23:22:34.058 `LINK_STALE (5s without RSSI)` → 23:22:38.080 `WATCH_LEFT link lost (RSSI stale 10s)` → 23:22:40.097 `CONNECT (relink) attempt=1 ... rssi=-127`。
+- 模块 23:22:40.607 `CONNECT: already connected (isBtKeyServiceHasSuccess=true) -> emit AUTH_OK`、`EV AUTH_OK (synthetic, already connected)`；guard `AUTH_OK -> RSSI_START (session reset; fk=IN_USE)`；模块 `CMD rx: RSSI_START` → 23:22:41.119 `H3 rssi.startMonitoring called (wasMonitoring=true)`（未重启）。
+- 23:22:40–23:32:20 共 29 次合成 AUTH_OK / 29 次 `wasMonitoring=true`（~13 s 一轮），RSSI 一帧未回。
+- 23:32:07.512 官方 `ChanMgr.onBtKeyConnectStateChanged(3)` 真断链 → 23:32:08.512 官方 `rssi.stopMonitoring()`；23:32:22.518 `LEFT evidence (link lost grace 15s expired + steps motion (relink tick)) ... linkLost=true auth=false` → `LEFT_OBSERVED/LEFT_CONFIRMED`；23:32:37.586 高优先级告警（id=3, proxguard_alert_v2）+ `left-unconfirmed trace set`；23:32–23:49 relink 均 `CONN_FAIL 302`。
+- 23:49:45.523 `CHAN_READY` → 23:49:46.884 `CONN state=5` / `AUTH_OK` → 模块 23:49:46.942 `startMonitoring (wasMonitoring=false)` → 23:49:46.971 RSSI 恢复；23:49:47.773 `lock=2` → `LEFT pending lock resolved` → 告警与首屏留痕清除。
+
+### 官方语义（反编译 `com.byd.ble.rssi.c`，9.19.0 vc590；`approach_unlock_20261223/decomp/jadx_parts/part02/sources/com/byd/ble/rssi/c.java`）
+
+- `isMonitoring` 为 `AtomicBoolean`，只在 `startMonitoring()`（CAS false→true；`BtKeyService`/`bleManager` 为空或 `isBleConnected()`=false 时回滚 false）与 `stopMonitoring()`（CAS true→false、清 handler 回调、`quitSafely` 并置空 `rssiThread/rssiHandler`）中翻转；采样停掉不会自动清 false。
+- 采样循环：`startMonitoring` → 新 `HandlerThread("RssiCollector")` → `readRssiRecursive`（`postDelayed(timeout,3000)` + `bleManager.readRssiPublic().with(RssiCallback).fail(FailCallback).enqueue()`）→ 回调 `onRssiRead(i)` 后 `postDelayed(下一个 readRssiRecursive, 1000)`；3 s 超时重发；连续 `FailCallback` >10 次才 `stopMonitoring()`。
+- 因此 `isMonitoring()==true` 不代表还有回调：若循环在「读请求/回调/超时重发」某一环停住而其线程未调用 `stopMonitoring()`，再次 `startMonitoring()` 只会在 CAS 处 `Already monitoring` 返回（不重启）。本次未采集官方 `Rog` 日志（模块日志只含 `BydProxMod:`），无法判定链条具体卡在哪一环；无论哪一环，外部 `stopMonitoring()+startMonitoring()` 都比重启前更可靠：
+  - `stopMonitoring()`：CAS true→false，清空 `rssiHandler` 消息队列，`quitSafely()` 退出采集线程，置空字段。
+  - `startMonitoring()`：CAS false→true；`BtKeyService` 非空且 `isBleConnected()`（= `BtKeyBleManger.isConnected()`）为真才重置统计（`sampleCount=0/average=0/state=NORMAL`）并新建采集线程重新开始；若此刻未连接则回滚 `isMonitoring=false`（安全失败，guard 的 `mRssiMon=false → RSSI_START` / 下一轮 `RSSI_START` 可再试）。
+  - 风险（已知、可接受）：旧在途回调若在重启后到达，会在新 handler 上再排一条 1 s 续读（最多短暂双链、采样更密，不崩溃）；与官方自身 `stopMonitoring` 无共同锁（官方只在断链/白名单场景调用），模块侧限频 ≥5 s。
+- `requestSingleRssiRead()`：要求 `isMonitoring=true` 且 `BtKeyService.isBleConnected()` 且 `bleManager.isConnected()`，成功回调走 `onRssiRead(i)` 通知监听者并记 `Single RSSI read: ...`，但不排下一次递归采样 → 只能作一次性探活，不能复活采样循环；若底层读请求队列本身卡住，它也会卡。**结论：用作探活兜底价值有限，本版未采用**。
+
+### 改动
+
+- **模块 `BydProxModule`（核心修，`MODVER="0.21.5"`）**：`onRssiRead` 事件 hook 记 `sLastRssiEvAt = elapsedRealtime()`；新增 `sRssiMonStartAt`（模块调用 `startMonitoring` 时记，`RSSI_STOP` 清 0）、`sLastRssiRestartAt`；`startRssiMonitor` 当 `isMonitoring()==true` 时先记 `H3 rssi state while monitoring (state=... avg=... n=... noRssiFor=Ns)`（取证），再按 `RssiWatchdog.needRestart(mon, noRssiFor, sinceRestart)` 判定（>5 s 无 RSSI 且距上次重启 >5 s）→ `stopMonitoring()` + `startMonitoring()`，日志 `H3 rssi watchdog restart (wasMonitoring=true, noRssiFor=Ns)`，随后复查 `isMonitoring()`，若为 false 记 `H3 rssi watchdog restart post-check: isMonitoring=false (BLE not connected? next RSSI_START retries)`；`noRssiFor` 基准 `max(sRssiMonStartAt, sLastRssiEvAt)`（从未收到 RSSI 则从本次启动时刻算）；正常 `!mon → startMonitoring()` 路径、`RSSI_STOP`/`stopRssiMonitor`/`DISCONNECT` 其余逻辑不动。
+- **纯函数 `RssiWatchdog`（module 包，host 可测）**：`needRestart(boolean monitoring, long msSinceLastRssi, long msSinceLastRestart)`（monitoring=false→false；true 且两者均 >5000 ms→true）；`kickDue(boolean activeState, boolean linkLost, boolean sessAlive, boolean success, long msSinceLastLink, long msSinceLastAsk)`（仅活跃会话、未断链、会话在、success=true、>5 s 无链路 RSSI、距上次 RSSI_START >5 s）；常量 `STALE_MS / RESTART_MIN_INTERVAL_MS / KICK_MIN_INTERVAL_MS = 5000`。
+- **Guard `GuardEngine`（配套）**：`Thresholds.LINK_KICK_STALE_MS = 5000L`；`tickWatch` 的 `LINK_STALE (5s without RSSI)` 分支发一次 `RSSI_START`（`RSSI stale 5s while linked -> RSSI_START (kick)`），`onHb` 增加 `mSuccess && mRssiMon && mLastLinkAt>0 && now-mLastLinkAt > 阈值` 同样发（`RSSI stale Ns while linked (rssiMon=true) -> RSSI_START (kick)`）；两处均经 `RssiWatchdog.kickDue`，仅 `WATCH_LEFT/NEAR/LAUNCHED` 且 `mSessAlive && mSuccess && !mLinkLost`，共用 `mLastRssiStartAskAt` 限频（≥5 s）；保留现有 `mRssiMon==false → RSSI_START`。不新增行驶门禁等行为规则；不改 unlock/left/9001/9002 判定、文案、阈值默认值。
+- **未动**：离开上锁/解锁规则、断链宽限、LOCKSTATE 预检/复核、快照刷新链、CDM、告警/通知、UI、README 与 GitHub Release v0.21.4。
+
+### 回放与单测（699 PASS / 0 FAIL）
+
+- 新增 28 条：`needRestart` 6 条（monitoring=false；恰好 5 s 不重启；>5 s 且从未重启→重启；距上次重启 5.0 s 限频；5.001 s 重启；1 s 前重启不重启）；`kickDue` 8 条（非活跃状态/断链/无会话/success=false 均不踢；stale 5.000 s 不踢、5.001 s 踢；距上次 ask 5.0 s 限频、5.001 s 踢）；23:22 时间线 8 条（AUTH_OK 后 5.504 s `LINK_STALE` 踢 #1；HB 1 Hz `rssiMon=true` 5 s 内不再踢；10.0 s 仍限频；10.516 s 断链不踢；下一轮 AUTH_OK 重置 ask 后允许；`needRestart` 5.504 s/从未重启→重启；重启后 3 s 不重启、5.5 s 可再重启）；30 s 持续 stale 100 ms 步进限频仿真 1 条（5 次踢，间隔均 >5 s）；阈值对齐 5 条（`Thresholds.LINK_KICK_STALE_MS == RssiWatchdog.STALE_MS`、`KICK_MIN_INTERVAL_MS == Thresholds.PING_KEEPALIVE_MS` 等）。
+- 既有 671 条全过。
+
+### 版本与验证
+
+- 版本：`0.21.5` / `versionCode 2105` / `MODVER="0.21.5"`（AndroidManifest、build.sh 默认、`<LOCAL>/build_v021.py`、BydProxModule）；`0.21.4` 已发布（Release v0.21.4，本次不动）；`0.21.5` 未实车、未发布。
+- 构建：debug `<LOCAL>/ProxGuard-v0.21.5-dbg.apk` 127,441 B `sha256 7131f46708699327fe9dcdb09e05bfdb875b3c67dc6782266bc957750352f7fd`；release `<LOCAL>/ProxGuard-v0.21.5-release.apk` 127,441 B `sha256 a4f9e37c987da298fcffceea7990c27bba38fb5b993b42e34dc79c7cca719939`（`<LOCAL>/ProxGuard-v0.21.5.apk`、`<WORKSPACE>/ProxGuard-v0.21.5.apk` 同文件；同源码两次构建哈希一致）；`aapt2` 2105/0.21.5；release dex：含 `0.21.5`、`H3 rssi watchdog restart (wasMonitoring=true, noRssiFor=`、`H3 rssi state while monitoring (state=`、`RSSI stale 5s while linked -> RSSI_START (kick)`、`while linked (rssiMon=true) -> RSSI_START (kick)`、`watchdog restart post-check`、`UNLOCK wait snapshot`、`engine init v=`、`proxguard_alert_v2`；无 `dropRef=`/`peak=`/`base=`/`dbg_send_probe`/`CTL(debug)`/`force-stop`/`am start -n`/`SeaLaunchActivity`/`useRoot`/`anchor_preheat`/`no_root_fallback`/`BleMgr.`/`send probe`/`BydProxMod: DBG`；debug 含探针串；hygiene 0。
+- 安装：小米 13 装 0.21.5-release（`versionName=0.21.5 versionCode=2105`，01:22:58 `engine init v=0.21.5 enabled=true fk=LEFT_OBSERVED armed=false state=IDLE lastLock=2`）；一加 3T 装 0.21.5-dbg（`versionName=0.21.5 versionCode=2105`，01:22:59 `engine init v=0.21.5 ... lastLock=2`）。
+- 待实车（未实车前不发布）：再遇 `WATCH_LEFT link lost (RSSI stale 10s)` 应见 guard `RSSI stale 5s while linked -> RSSI_START (kick)`（或心跳 `RSSI stale Ns while linked (rssiMon=true) -> RSSI_START (kick)`）→ 模块 `H3 rssi state while monitoring (...)` + `H3 rssi watchdog restart (wasMonitoring=true, noRssiFor=Ns)` → RSSI 1–2 s 内恢复、不再 29 轮合成 AUTH_OK 空转；正常解锁/离开上锁/高优先级告警与 0.21.4 一致。未覆盖：真实假死复现（概率事件）、重启后旧回调双链采样变密（短时）、`isBleConnected()==false` 时 post-check 路径。
+
 ## v0.21.4 — 2026-12-27
 
-> **状态：待实车验证，未发布**（GitHub Releases 仍为 v0.20.0）。修「上锁类警报不弹横幅、用户漏看」：三次「离开没上锁」告警（05:34:19 / 05:52:04 / 07:07:16）guard.log 均 `LOCK alert posted (id=3, channel=proxguard_alert)`，POST_NOTIFICATIONS 已授权、numBlocked=0，但旧渠道是 `IMPORTANCE_DEFAULT`（builder 的 `PRIORITY_HIGH` 在 Android 8.0+ 无效），不弹横幅。按用户 08:37 明确要求：**所有上锁类警报（上锁未确认/无法自动上锁、车门未关、仍在上电、组合警告）统一走高优先级新渠道**。**0.21.3 尚未实车/发布，被本版取代**（用户只测 0.21.4 一次）。
+> **状态：已发布**（2026-12-27 18:50 CST，GitHub Release v0.21.4：tag `v0.21.4` → commit `fd09c98`，asset `ProxGuard-v0.21.4.apk` 127,441 B `sha256 2863cc1e…1085`；18:33–18:36 小米 13 实车通过：快照刷新链 + 离开上锁（弱+步数））。修「上锁类警报不弹横幅、用户漏看」：三次「离开没上锁」告警（05:34:19 / 05:52:04 / 07:07:16）guard.log 均 `LOCK alert posted (id=3, channel=proxguard_alert)`，POST_NOTIFICATIONS 已授权、numBlocked=0，但旧渠道是 `IMPORTANCE_DEFAULT`（builder 的 `PRIORITY_HIGH` 在 Android 8.0+ 无效），不弹横幅。按用户 08:37 明确要求：**所有上锁类警报（上锁未确认/无法自动上锁、车门未关、仍在上电、组合警告）统一走高优先级新渠道**。**0.21.3 尚未实车/发布，被本版取代**（用户只测 0.21.4 一次）。
 
 ### 改动
 

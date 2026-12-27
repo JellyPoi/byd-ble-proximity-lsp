@@ -1,5 +1,7 @@
 package com.byd.proxguard;
 
+import com.byd.proxmod.RssiWatchdog;
+
 import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.le.ScanRecord;
@@ -1579,6 +1581,16 @@ public final class GuardEngine {
             if (!mLinkStaleLogged && mAuthOk && now - ref > Thresholds.LINK_STALE_LOG_MS) {
                 mLinkStaleLogged = true;
                 GuardLog.w("LINK_STALE (5s without RSSI)");
+            }
+            // v0.21.5 RSSI monitor self-heal: official com.byd.ble.rssi.c can keep isMonitoring()=true while the
+            // sampling loop is dead; one rate-limited kick asks the module to watchdog-restart it. Active linked
+            // session only (WATCH_LEFT + alive + success); mLastRssiStartAskAt is shared with the HB rssiMon=false retry.
+            if (now - ref > Thresholds.LINK_KICK_STALE_MS
+                    && RssiWatchdog.kickDue(mState == ST_WATCH_LEFT, mLinkLost, mSessAlive, mSuccess,
+                    now - ref, now - mLastRssiStartAskAt)) {
+                mLastRssiStartAskAt = now;
+                GuardLog.w("RSSI stale 5s while linked -> RSSI_START (kick)");
+                sendCmd("RSSI_START");
             }
             if (now - ref > Thresholds.LINK_STALE_MS) {
                 onLinkLost(now, "RSSI stale 10s");
@@ -3284,6 +3296,16 @@ public final class GuardEngine {
                 && now - mLastRssiStartAskAt > Thresholds.PING_KEEPALIVE_MS) {
             mLastRssiStartAskAt = now;
             GuardLog.i("HB says rssiMon=false while linked -> RSSI_START");
+            sendCmd("RSSI_START");
+        }
+        // v0.21.5: HB says rssiMon=true but no link sample for >5 s -> same watchdog kick (active states only,
+        // rate-limited by mLastRssiStartAskAt so it never spams with tickWatch's stale-branch kick).
+        if (mLastLinkAt > 0 && mRssiMon && now - mLastLinkAt > Thresholds.LINK_KICK_STALE_MS
+                && RssiWatchdog.kickDue(mState == ST_WATCH_LEFT || mState == ST_NEAR || mState == ST_LAUNCHED,
+                mLinkLost, mSessAlive, mSuccess, now - mLastLinkAt, now - mLastRssiStartAskAt)) {
+            mLastRssiStartAskAt = now;
+            GuardLog.w("RSSI stale " + ((now - mLastLinkAt) / 1000)
+                    + "s while linked (rssiMon=true) -> RSSI_START (kick)");
             sendCmd("RSSI_START");
         }
     }

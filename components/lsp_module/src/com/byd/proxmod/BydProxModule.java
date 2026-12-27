@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.21.4"; // v0.21.4: guard alert channel bump only (module code unchanged vs 0.21.1)
+    private static final String MODVER = "0.21.5"; // v0.21.5: official RSSI monitor watchdog (isMonitoring stuck true + no samples -> stop+start restart)
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
@@ -88,6 +88,10 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile String sHookSummary = "";
     private static volatile boolean sHbStarted = false;
     private static volatile boolean sUnsupportedReported = false;
+    // ---- v0.21.5 RSSI monitoring watchdog (com.byd.ble.rssi.c: isMonitoring can stay true with no onRssiRead) ----
+    private static volatile long sLastRssiEvAt = 0;       // elapsedRealtime of the last onRssiRead event (0 = none this process)
+    private static volatile long sRssiMonStartAt = 0;     // elapsedRealtime when monitoring was last started (module-driven)
+    private static volatile long sLastRssiRestartAt = 0;  // elapsedRealtime of the last watchdog stop+start restart
     // ---- v0.10 event-driven CONNECT support (docs/14 v0.7.5) ----
     private static final ThreadLocal<Boolean> sGRequestConnect = new ThreadLocal<Boolean>();
     // v0.20.0: G-origin command marker (ThreadLocal covers onSendBtKeyCmd(int) -> onSendBtKeyCmd(boolean,int) chain)
@@ -550,6 +554,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam p) {
                         try {
+                            sLastRssiEvAt = android.os.SystemClock.elapsedRealtime(); // v0.21.5 watchdog liveness
                             int rssi = intArg(p.args, 0, 0);
                             Object inst = p.thisObject;
                             float avg = 0f; int n = 0; String st = "NORMAL";
@@ -686,8 +691,49 @@ public class BydProxModule implements IXposedHookLoadPackage {
             Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
             Object r = rssiCls.getMethod("getInstance").invoke(null);
             boolean mon = (Boolean) rssiCls.getMethod("isMonitoring").invoke(r);
+            long now = android.os.SystemClock.elapsedRealtime();
             log("H3 rssi.startMonitoring called (wasMonitoring=" + mon + ")");
-            if (!mon) rssiCls.getMethod("startMonitoring").invoke(r);
+            if (!mon) {
+                rssiCls.getMethod("startMonitoring").invoke(r);
+                sRssiMonStartAt = now;
+                return;
+            }
+            // v0.21.5: isMonitoring=true does not prove samples are flowing. The official startMonitoring() only
+            // CAS(false->true) and returns "Already monitoring" when true, so it cannot revive a stalled loop.
+            // Log the official detector state for evidence, then let the watchdog stop+start at most once per 5 s.
+            String st = "?";
+            float avg = 0f;
+            int n = -1;
+            try {
+                st = String.valueOf(rssiCls.getMethod("getCurrentState").invoke(r));
+                avg = ((Number) rssiCls.getMethod("getAverageRssi").invoke(r)).floatValue();
+                n = ((Number) rssiCls.getMethod("getSampleCount").invoke(r)).intValue();
+            } catch (Throwable ts) {
+            }
+            if (sRssiMonStartAt <= 0) {
+                // monitoring started outside this module: age it from the last sample we saw, else from now
+                sRssiMonStartAt = sLastRssiEvAt > 0 ? sLastRssiEvAt : now;
+            }
+            long ref = sRssiMonStartAt > sLastRssiEvAt ? sRssiMonStartAt : sLastRssiEvAt;
+            long noRssiFor = now - ref;
+            long sinceRestart = sLastRssiRestartAt > 0 ? now - sLastRssiRestartAt : Long.MAX_VALUE;
+            log("H3 rssi state while monitoring (state=" + st + " avg=" + avg + " n=" + n
+                    + " noRssiFor=" + (noRssiFor / 1000) + "s)");
+            if (RssiWatchdog.needRestart(mon, noRssiFor, sinceRestart)) {
+                rssiCls.getMethod("stopMonitoring").invoke(r);
+                rssiCls.getMethod("startMonitoring").invoke(r);
+                sRssiMonStartAt = now;
+                sLastRssiRestartAt = now;
+                log("H3 rssi watchdog restart (wasMonitoring=true, noRssiFor=" + (noRssiFor / 1000) + "s)");
+                boolean monAfter = false;
+                try {
+                    monAfter = (Boolean) rssiCls.getMethod("isMonitoring").invoke(r);
+                } catch (Throwable t2) {
+                }
+                if (!monAfter) {
+                    log("H3 rssi watchdog restart post-check: isMonitoring=false (BLE not connected? next RSSI_START retries)");
+                }
+            }
         } catch (Throwable t) {
             logE("startRssiMonitor", t);
         }
@@ -698,6 +744,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
             Class<?> rssiCls = Class.forName("com.byd.ble.rssi.c", false, cl);
             Object r = rssiCls.getMethod("getInstance").invoke(null);
             rssiCls.getMethod("stopMonitoring").invoke(r);
+            sRssiMonStartAt = 0;
             log("H3 rssi.stopMonitoring called");
         } catch (Throwable t) {
             logE("stopRssiMonitor", t);

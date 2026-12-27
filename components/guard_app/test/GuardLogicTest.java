@@ -1,5 +1,7 @@
 package com.byd.proxguard;
 
+import com.byd.proxmod.RssiWatchdog;
+
 /** Host-side unit tests for pure logic (Thresholds / LockRules). Run: see test/run.sh */
 public final class GuardLogicTest {
     private static int pass = 0, fail = 0;
@@ -1225,6 +1227,83 @@ public final class GuardLogicTest {
         check("trace text = 上次离开未确认上锁（MM-dd HH:mm）...自动清除",
                 tr != null && tr.startsWith("上次离开未确认上锁（") && tr.contains(wantTime)
                         && tr.endsWith("自动清除"));
+
+        // ---- v0.21.5: official RSSI monitor watchdog (isMonitoring stuck true + no samples) + guard RSSI_START kick ----
+        eq("watchdog stale threshold 5 s", RssiWatchdog.STALE_MS, 5000L);
+        eq("watchdog restart min interval 5 s", RssiWatchdog.RESTART_MIN_INTERVAL_MS, 5000L);
+        eq("watchdog kick min interval 5 s", RssiWatchdog.KICK_MIN_INTERVAL_MS, 5000L);
+        eq("guard LINK_KICK_STALE_MS aligned with watchdog", Thresholds.LINK_KICK_STALE_MS, RssiWatchdog.STALE_MS);
+        eq("guard kick interval aligned with PING_KEEPALIVE_MS", RssiWatchdog.KICK_MIN_INTERVAL_MS, Thresholds.PING_KEEPALIVE_MS);
+        // needRestart(monitoring, msSinceLastRssi, msSinceLastRestart)
+        check("watchdog: monitoring=false -> never restart",
+                !RssiWatchdog.needRestart(false, 60000L, Long.MAX_VALUE)
+                        && !RssiWatchdog.needRestart(false, 5001L, 5001L));
+        check("watchdog: monitoring=true, exactly 5 s without RSSI -> not yet",
+                !RssiWatchdog.needRestart(true, 5000L, Long.MAX_VALUE));
+        check("watchdog: monitoring=true, >5 s without RSSI, never restarted -> restart",
+                RssiWatchdog.needRestart(true, 5001L, Long.MAX_VALUE));
+        check("watchdog: restarted 5.0 s ago + stale -> rate-limited (not yet)",
+                !RssiWatchdog.needRestart(true, 60000L, 5000L));
+        check("watchdog: restarted 5.001 s ago + stale -> restart",
+                RssiWatchdog.needRestart(true, 60000L, 5001L));
+        check("watchdog: stale but restart 1 s ago -> not yet",
+                !RssiWatchdog.needRestart(true, 60000L, 1000L));
+        // kickDue(activeState, linkLost, sessAlive, success, msSinceLastLink, msSinceLastAsk)
+        check("kick gating: IDLE/ARMED/COOLDOWN (not active state) -> no kick",
+                !RssiWatchdog.kickDue(false, false, true, true, 60000L, 60000L));
+        check("kick gating: link lost -> no kick",
+                !RssiWatchdog.kickDue(true, true, true, true, 60000L, 60000L));
+        check("kick gating: no session alive -> no kick",
+                !RssiWatchdog.kickDue(true, false, false, true, 60000L, 60000L));
+        check("kick gating: success=false -> no kick",
+                !RssiWatchdog.kickDue(true, false, true, false, 60000L, 60000L));
+        check("kick gating: stale exactly 5 s -> not yet",
+                !RssiWatchdog.kickDue(true, false, true, true, 5000L, 60000L));
+        check("kick gating: stale 5.001 s -> kick",
+                RssiWatchdog.kickDue(true, false, true, true, 5001L, 60000L));
+        check("kick gating: last ask 5.0 s ago -> rate-limited",
+                !RssiWatchdog.kickDue(true, false, true, true, 60000L, 5000L));
+        check("kick gating: last ask 5.001 s ago -> kick",
+                RssiWatchdog.kickDue(true, false, true, true, 60000L, 5001L));
+        // 23:22 timeline replay (2026-12-27; mi13_guard_1227_evening.log + mi13_module_1226_1227big.log):
+        // AUTH_OK 23:22:40.614 (guard resets mLastLinkAt + mLastRssiStartAskAt, sends RSSI_START; module logs
+        // wasMonitoring=true, no RSSI returning) -> tick 23:22:46.118 LINK_STALE (5.504 s) -> kick #1 -> HB 1 Hz
+        // with rssiMon=true must stay rate-limited -> 23:22:51.130 link lost (10.516 s) -> no kick while lost ->
+        // next synthetic AUTH_OK 23:22:53.648 resets the ask clock for the next cycle.
+        long tStale2322 = 5504L, tLost2322 = 10516L, tAuth2 = 13034L;
+        check("23:22 kick #1 at LINK_STALE 5.504 s after AUTH_OK",
+                RssiWatchdog.kickDue(true, false, true, true, tStale2322, tStale2322));
+        long ask2322 = tStale2322;
+        boolean hbSpam = false;
+        for (long hb = 6000L; hb <= 10000L; hb += 1000L) {
+            if (RssiWatchdog.kickDue(true, false, true, true, hb, hb - ask2322)) hbSpam = true;
+        }
+        check("23:22 HB 1 Hz (rssiMon=true) within 5 s after kick -> no re-kick", !hbSpam);
+        check("23:22 link lost (10.516 s) -> no kick",
+                !RssiWatchdog.kickDue(true, true, true, true, tLost2322, tLost2322 - ask2322));
+        check("23:22 callback at 10.0 s (ask age 4.496 s) -> rate-limited, not kicked",
+                !RssiWatchdog.kickDue(true, false, true, true, 10000L, 10000L - ask2322));
+        check("23:22 next cycle: ask reset at AUTH_OK -> next stale kick allowed",
+                RssiWatchdog.kickDue(true, false, true, true, tAuth2 + 5504L, (tAuth2 + 5504L) - tAuth2));
+        check("23:22 watchdog: noRssiFor 5.504 s, never restarted -> module restarts",
+                RssiWatchdog.needRestart(true, tStale2322, Long.MAX_VALUE));
+        check("23:22 watchdog: 3 s after restart -> not yet",
+                !RssiWatchdog.needRestart(true, 3000L, 3000L));
+        check("23:22 watchdog: 5.5 s after restart -> may restart again",
+                RssiWatchdog.needRestart(true, 5500L, 5500L));
+        // rate-limit sim: 30 s continuous stale with ticks every 100 ms -> 1 kick per >5 s, never a burst
+        long askSim = 0L, lastKick = -1L;
+        int kicksSim = 0;
+        boolean gapOk = true;
+        for (long tt = 1000L; tt <= 30000L; tt += 100L) {
+            if (RssiWatchdog.kickDue(true, false, true, true, tt, tt - askSim)) {
+                if (lastKick >= 0 && tt - lastKick <= 5000L) gapOk = false;
+                lastKick = tt;
+                askSim = tt;
+                kicksSim++;
+            }
+        }
+        check("kick rate limit: 30 s stale -> 5 kicks, all gaps >5 s (no spam)", kicksSim == 5 && gapOk);
 
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);

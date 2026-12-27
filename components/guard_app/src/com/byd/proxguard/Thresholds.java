@@ -46,6 +46,9 @@ public final class Thresholds {
     public static final long WATCH_LEFT_MAX_MS = 180000L;
     public static final long LINK_STALE_LOG_MS = 5000L;
     public static final long LINK_STALE_MS = 10000L;
+    // v0.21.5: RSSI-stale kick (official rssi monitor watchdog). Active linked session with success=true and no
+    // link sample for > 5 s -> one RSSI_START (rate-limited by PING_KEEPALIVE_MS = 5 s). Must equal RssiWatchdog.STALE_MS.
+    public static final long LINK_KICK_STALE_MS = 5000L;
     public static final long RELINK_RETRY_MS = 2000L;
     public static final int RELINK_MAX_ATTEMPTS = 8;
     public static final long RELINK_GIVEUP_COOLDOWN_MS = 20000L;
