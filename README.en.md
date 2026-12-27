@@ -4,7 +4,7 @@
 
 > **Version v0.21.4** · Unofficial project, not affiliated with BYD. For research and personal use only on your own vehicle and devices.
 >
-> **Release status**: v0.21.4 is still under real-world verification and has **not been published as a GitHub Release yet**; the current Release is v0.20.0 (`ProxGuard-v0.20.0.apk`). v0.21.4 will be published after verification and this note updated.
+> **Release status**: **v0.21.4 has been released** (GitHub Releases currently provide `ProxGuard-v0.21.4.apk`).
 
 ## Read Before Installing
 
@@ -68,7 +68,7 @@ A third-party enhancement for the **BYD official app's Bluetooth key**. The offi
 
 > Prerequisites: rooted device, working LSPosed (Zygisk / Vector or similar), **ProxGuard's root request allowed in your root manager** (needed for cold start on HyperOS; may need re-granting after reinstall/update), official BYD app 9.19.0 installed and logged in to your vehicle, and an environment where the official app process can be injected (hide root and injection from it as appropriate for your setup).
 
-1. **Download** the latest published release (currently `ProxGuard-v0.20.0.apk`; v0.21.4 will be published after verification; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
+1. **Download** the latest published release (currently `ProxGuard-v0.21.4.apk`; one APK contains both the companion app and the LSPosed module) from [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases).
 2. **Install & enable the module**: install the APK → open the LSPosed manager → enable the **ProxGuard** module → check the official app (`com.byd.aeri.caranywhere`) in its scope → restart the official app (or reboot). Then allow ProxGuard's root request in your root manager (Magisk / KernelSU / APatch).
 3. **Configure the companion app (first-time setup)**: open ProxGuard and follow the "Before you start" checklist on the first screen:
    - ① Allow the **5 runtime permission popups**: Bluetooth scan (Nearby devices), Bluetooth connect, location, activity recognition/steps, and notifications (some ROMs split them into two dialogs); the checklist shows how many are granted and offers "Grant".

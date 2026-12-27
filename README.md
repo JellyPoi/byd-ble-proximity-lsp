@@ -4,7 +4,7 @@
 
 > **版本 v0.21.4** · 非官方项目，与比亚迪汽车无关联。仅在自有车辆与自有设备上研究、测试与使用。
 >
-> **发布状态**：v0.21.4 仍在实车验证中，**尚未发布 GitHub Release**；当前 Releases 提供的是 v0.20.0（`ProxGuard-v0.20.0.apk`）。v0.21.4 验证通过后再发布并更新本说明。
+> **发布状态**：**已发布 v0.21.4**（GitHub Releases 当前提供 `ProxGuard-v0.21.4.apk`）。
 
 ## 安装前必读
 
@@ -68,7 +68,7 @@
 
 > 前置条件：设备已 root、已安装并可正常使用 LSPosed（Zygisk / Vector 等）、**已在 root 管理器允许 ProxGuard 的 root 请求**（HyperOS 冷启动需要；重装 / 更新后可能需重新授权）、官方 BYD App 9.19.0 已安装并登录车辆、官方 App 进程可被模块注入（需按你的设备环境隐藏 root 与注入检测）。
 
-1. **下载**：到 [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases) 下载最新已发布版本（当前为 `ProxGuard-v0.20.0.apk`；v0.21.4 验证通过后发布。同一个 APK 同时包含守候端与 LSPosed 模块）。
+1. **下载**：到 [Releases](https://github.com/JellyPoi/byd-ble-proximity-lsp/releases) 下载最新已发布版本（当前为 `ProxGuard-v0.21.4.apk`。同一个 APK 同时包含守候端与 LSPosed 模块）。
 2. **安装并启用模块**：安装 APK → 打开 LSPosed 管理器 → 启用 **ProxGuard** 模块 → 作用域勾选官方 App（`com.byd.aeri.caranywhere`）→ 重启官方 App（或重启手机）使模块生效。之后到 root 管理器（Magisk / KernelSU / APatch）允许 ProxGuard 的 root 请求。
 3. **配置守候端（首次设置）**：打开 ProxGuard，按首屏「开始使用前」清单顺序完成：
    - ① 允许系统弹出的 **5 项运行时权限**：蓝牙扫描（附近设备）、蓝牙连接、定位、身体活动/计步、通知（部分系统会分两次弹窗）；清单显示已授权数量，未完成可点「去授权」。
