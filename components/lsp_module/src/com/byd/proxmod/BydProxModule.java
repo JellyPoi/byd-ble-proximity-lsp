@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.21.3"; // v0.21.3: guard B simplification only (module code unchanged vs 0.21.1)
+    private static final String MODVER = "0.21.4"; // v0.21.4: guard alert channel bump only (module code unchanged vs 0.21.1)
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;

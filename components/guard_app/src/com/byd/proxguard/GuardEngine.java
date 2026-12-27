@@ -221,6 +221,7 @@ public final class GuardEngine {
     // v0.21.0 D1-D10: fact/left/car/log state
     private long mWeakSinceAt = 0;
     private long mLastLeftAt = 0;
+    private volatile long mLeftUnconfirmedWall = 0; // v0.21.4: wall time of last left-unconfirmed-lock alert (first-screen trace)
     private long mLeftAlertAt = 0;
     private boolean mLockPendingAfterLeft = false;
     private boolean mLockFlowFromLeft = false;
@@ -383,6 +384,7 @@ public final class GuardEngine {
         mBackoffUntil = fromWall(mSp.getLong("rt_backoff_until_wall", 0));
         mLastIssueAt = fromWall(mSp.getLong("rt_last_issue_wall", 0));
         mLastAmStartAt = fromWall(mSp.getLong("rt_last_am_start_wall", 0));
+        mLeftUnconfirmedWall = mSp.getLong("left_unconfirmed_wall", 0L); // v0.21.4: persistent trace
     }
 
     /** v0.21.0: armed is derived from FK AND the operational state; IDLE never keeps armed=true (03:22 C). */
@@ -1006,7 +1008,33 @@ public final class GuardEngine {
         mLeftAlertAt = now;
         GuardLog.w("LEFT pending lock but no live link after " + ((now - mLastLeftAt) / 1000)
                 + "s -> alert: possible unlocked");
-        LockAlert.notifyUnconfirmed(mCtx, "已离开车辆，但蓝牙未连接，无法自动上锁，请手动确认车锁");
+        setLeftUnconfirmedTrace(); // v0.21.4: persistent first-screen trace until next successful lock/unlock
+        LockAlert.notifyUnconfirmed(mCtx, AlertRules.TEXT_UNREACHABLE);
+    }
+
+    /** v0.21.4: persistent first-screen trace "上次离开未确认上锁（时间）" (prefs left_unconfirmed_wall). */
+    private void setLeftUnconfirmedTrace() {
+        mLeftUnconfirmedWall = System.currentTimeMillis();
+        mSp.edit().putLong("left_unconfirmed_wall", mLeftUnconfirmedWall).apply();
+        GuardLog.i("left-unconfirmed trace set (first-screen until next successful lock/unlock)");
+    }
+
+    private void clearLeftUnconfirmedTrace() {
+        if (mLeftUnconfirmedWall == 0L) return;
+        mLeftUnconfirmedWall = 0L;
+        mSp.edit().remove("left_unconfirmed_wall").apply();
+        GuardLog.i("left-unconfirmed trace cleared");
+    }
+
+    /** v0.21.4: wall-clock time of the last unconfirmed/blocked left-lock alert; 0 = none. */
+    public long leftUnconfirmedWall() {
+        return mLeftUnconfirmedWall;
+    }
+
+    /** v0.21.4: clear the notification and the first-screen trace together (next successful lock/unlock). */
+    private void clearAlertAndTrace() {
+        LockAlert.clear(mCtx);
+        clearLeftUnconfirmedTrace();
     }
 
     /** v0.21.0 D2/decision A: release after lock = stop monitoring + unbind, NEVER send DISCONNECT. */
@@ -2456,7 +2484,7 @@ public final class GuardEngine {
         mLeftLockRetryPending = false;
         mLeftLockRetryUsed = false;
         mLeftLockRetryAt = 0;
-        LockAlert.clear(mCtx);
+        clearAlertAndTrace();
         mLastLockOkAt = now;
         mDoorWarnedForLock = false;
         mPowerWarnedForLock = false;
@@ -2524,6 +2552,7 @@ public final class GuardEngine {
         GuardLog.w("LOCK unconfirmed -> notify: " + text);
         LockAlert.notifyUnconfirmed(mCtx, text);
         if (mLockFlowFromLeft) {
+            setLeftUnconfirmedTrace(); // v0.21.4: persistent first-screen trace until next successful lock/unlock
             finishLeft(now, "LOCK unconfirmed", false);
             mLockPendingAfterLeft = false;
             boolean excluded = LockRules.FR_GEAR_NOT_OFF.equals(fr) || LockRules.FR_CONFLICT.equals(fr);
@@ -2657,7 +2686,7 @@ public final class GuardEngine {
         if (lock == 1 && mLastUnlockAckAt > 0) mSeenLock1AfterAck = true;
         persistRuntime(now);
         GuardLog.i("LOCK(" + src + ") lock=" + lock + " prev=" + prev + " " + mCar.summary());
-        if (lock == 1) LockAlert.clear(mCtx); // v0.19.0: next unlock clears any stale unconfirmed alert
+        if (lock == 1) clearAlertAndTrace(); // v0.19.0: next unlock clears any stale unconfirmed alert
         if (mLockQueryPurpose == 1) {
             resolvePrelockQuery(lock, now, src);
             return;
@@ -2680,7 +2709,7 @@ public final class GuardEngine {
             mLockAttempts = 0;
             mLockFailReason = null;
             mLockFlowFromLeft = false;
-            LockAlert.clear(mCtx);
+            clearAlertAndTrace();
             mLockPendingAfterLeft = false;
             setFk(FactRules.FK_IN_USE, "lock canceled (car lock=1)", now);
             mApproach.reset();
@@ -2746,7 +2775,7 @@ public final class GuardEngine {
         if (lock == 2 && mFk == FactRules.FK_LEFT_OBSERVED && mLockPendingAfterLeft) {
             GuardLog.i("LEFT pending lock resolved: car already lock=2 (" + src + ")");
             mLockPendingAfterLeft = false;
-            LockAlert.clear(mCtx);
+            clearAlertAndTrace();
             mApproach.noteFar();
             releaseLinkNoDisconnect("left already locked");
             stopPiScan();
@@ -3403,7 +3432,7 @@ public final class GuardEngine {
         mLeftLockRetryUsed = false;
         mLeftLockRetryAt = 0;
         setFk(FactRules.FK_IN_USE, "unlock ack ok (9001 result=1)", now);
-        LockAlert.clear(mCtx);
+        clearAlertAndTrace();
         persistRuntime(now);
         GuardLog.i("UNLOCK ack ok (9001 result=1) -> FK=IN_USE, link kept (no timeout)");
         enterWatchLeft(now, "unlock ack ok");

@@ -1185,6 +1185,47 @@ public final class GuardLogicTest {
         check("speed gate: 2 km/h == limit -> not blocked", !carSpeed(now0, 2f).speedVeto(now0 + 1000L, Thresholds.LOCK_FRESH_MS));
         check("speed gate: 2.01 km/h > limit -> blocked", carSpeed(now0, 2.01f).speedVeto(now0 + 1000L, Thresholds.LOCK_FRESH_MS));
 
+        // ---- v0.21.4: lock alert channel v2 (IMPORTANCE_HIGH) + first-screen unconfirmed-lock trace ----
+        eqs("alert channel v2 id", AlertRules.CHANNEL, "proxguard_alert_v2");
+        eqs("alert legacy channel id", AlertRules.LEGACY_CHANNEL, "proxguard_alert");
+        check("alert channel is a NEW id (importance cannot change on an existing channel)",
+                !AlertRules.CHANNEL.equals(AlertRules.LEGACY_CHANNEL));
+        eq("alert notif id still 3", AlertRules.NOTIF_ID, 3);
+        eqs("alert channel name", AlertRules.CHANNEL_NAME, "ProxGuard 警报");
+        check("alert channel desc mentions unconfirmed / door open",
+                AlertRules.CHANNEL_DESC.contains("上锁未确认") && AlertRules.CHANNEL_DESC.contains("车门未关"));
+        check("alert vibration pattern enabled with pattern starting at 0",
+                AlertRules.VIBRATION_PATTERN != null && AlertRules.VIBRATION_PATTERN.length >= 2
+                        && AlertRules.VIBRATION_PATTERN[0] == 0L && AlertRules.VIBRATION_PATTERN[1] > 0L);
+        eqs("alert title unconfirmed", AlertRules.TITLE, "ProxGuard：上锁未确认");
+        eqs("alert title door open", AlertRules.TITLE_DOOR_OPEN, "ProxGuard：已上锁，有车门未关");
+        eqs("alert title still powered", AlertRules.TITLE_STILL_POWERED, "ProxGuard：已上锁，车辆仍在上电");
+        check("all 3 alert titles distinct + ProxGuard prefix",
+                !AlertRules.TITLE.equals(AlertRules.TITLE_DOOR_OPEN)
+                        && !AlertRules.TITLE.equals(AlertRules.TITLE_STILL_POWERED)
+                        && !AlertRules.TITLE_DOOR_OPEN.equals(AlertRules.TITLE_STILL_POWERED)
+                        && AlertRules.TITLE.startsWith("ProxGuard：") && AlertRules.TITLE_DOOR_OPEN.startsWith("ProxGuard：")
+                        && AlertRules.TITLE_STILL_POWERED.startsWith("ProxGuard："));
+        check("unreachable text says cannot auto-lock + check manually",
+                AlertRules.TEXT_UNREACHABLE.contains("无法自动上锁") && AlertRules.TEXT_UNREACHABLE.contains("手动确认"));
+        check("still-powered text says still powered + power off manually",
+                AlertRules.TEXT_STILL_POWERED.contains("仍在上电") && AlertRules.TEXT_STILL_POWERED.contains("手动下电"));
+        check("door-open text carries doorStates bits", AlertRules.doorOpenText(0x05).contains("0x05")
+                && AlertRules.doorOpenText(0x05).contains("车门未关"));
+        check("door+powered text has both parts",
+                AlertRules.doorAndPoweredText(0x03).contains("0x03") && AlertRules.doorAndPoweredText(0x03).contains("手动下电"));
+        check("trace text null when no unconfirmed alert", AlertRules.traceText(0L) == null);
+        long tw = 1799000000000L;
+        java.util.Calendar tc = java.util.Calendar.getInstance();
+        tc.setTimeInMillis(tw);
+        String wantTime = String.format(java.util.Locale.US, "%02d-%02d %02d:%02d",
+                tc.get(java.util.Calendar.MONTH) + 1, tc.get(java.util.Calendar.DAY_OF_MONTH),
+                tc.get(java.util.Calendar.HOUR_OF_DAY), tc.get(java.util.Calendar.MINUTE));
+        String tr = AlertRules.traceText(tw);
+        check("trace text = 上次离开未确认上锁（MM-dd HH:mm）...自动清除",
+                tr != null && tr.startsWith("上次离开未确认上锁（") && tr.contains(wantTime)
+                        && tr.endsWith("自动清除"));
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }

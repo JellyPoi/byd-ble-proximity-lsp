@@ -71,7 +71,7 @@ public class MainActivity extends Activity {
     private static final int COLOR_CARD = 0x0D000000;
     private static final int COLOR_BANNER = 0x33FFC107;
 
-    private TextView mStatusSummary, mStatusHint, mBannerText, mRootEnv, mChecklistTitle;
+    private TextView mStatusSummary, mStatusHint, mUnconfirmedTrace, mBannerText, mRootEnv, mChecklistTitle;
     private TextView mPermState, mCdmState, mKeepState, mAnchorRule, mLogLevelValue, mLogs, mDebugText;
     private TextView mAdvancedToggle, mDebugToggle, mCdmDiag;
     private LinearLayout mBannerRow, mAdvancedBox;
@@ -364,6 +364,18 @@ public class MainActivity extends Activity {
         mStatusHint.setTextColor(COLOR_HINT);
         mStatusHint.setVisibility(View.GONE);
         ll.addView(mStatusHint);
+        // v0.21.4: persistent first-screen trace after a left-unconfirmed-lock alert (cleared on next lock/unlock)
+        mUnconfirmedTrace = new TextView(this);
+        mUnconfirmedTrace.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mUnconfirmedTrace.setTypeface(Typeface.DEFAULT_BOLD);
+        mUnconfirmedTrace.setTextColor(COLOR_ERROR);
+        mUnconfirmedTrace.setBackgroundColor(COLOR_BANNER);
+        mUnconfirmedTrace.setPadding(dp(8), dp(6), dp(8), dp(6));
+        mUnconfirmedTrace.setVisibility(View.GONE);
+        LinearLayout.LayoutParams utlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        utlp.topMargin = dp(6);
+        ll.addView(mUnconfirmedTrace, utlp);
 
         // ---- master switch (R-1: two-line, no internal words) ----
         mEnable = new Switch(this);
@@ -1020,6 +1032,13 @@ public class MainActivity extends Activity {
                 mStatusHint.setVisibility(View.VISIBLE);
             } else {
                 mStatusHint.setVisibility(View.GONE);
+            }
+            String ut = AlertRules.traceText(mEng.leftUnconfirmedWall());
+            if (ut != null) {
+                mUnconfirmedTrace.setText(ut);
+                mUnconfirmedTrace.setVisibility(View.VISIBLE);
+            } else {
+                mUnconfirmedTrace.setVisibility(View.GONE);
             }
             boolean en = mEng.isEnabled();
             if (mEnable.isChecked() != en) mEnable.setChecked(en);
