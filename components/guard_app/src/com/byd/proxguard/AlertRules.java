@@ -55,4 +55,13 @@ public final class AlertRules {
                 c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE));
         return TRACE_PREFIX + t + TRACE_SUFFIX;
     }
+
+    /**
+     * v0.21.6 B-002: alerts/trace clear only on a real transition INTO lock=1 (prev != 1).
+     * Duplicate lock=1 callbacks while an unconfirmed alert is pending must not swallow it;
+     * prev == 0 (first packet, unknown history) keeps the old conservative behaviour.
+     */
+    public static boolean lockClearAlertDue(int lock, int prev) {
+        return lock == 1 && prev != 1;
+    }
 }

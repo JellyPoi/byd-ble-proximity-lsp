@@ -52,6 +52,8 @@ public final class Thresholds {
     public static final long RELINK_RETRY_MS = 2000L;
     public static final int RELINK_MAX_ATTEMPTS = 8;
     public static final long RELINK_GIVEUP_COOLDOWN_MS = 20000L;
+    /** v0.21.6 F2b: WATCH_LEFT without-link relink terminal (power rule): N batches -> alert + scan off. */
+    public static final int RELINK_MAX_BATCHES = 4;
     // v0.7.5: CONNECT timeouts are event-driven -> see ConnectRules (NO_PROGRESS_MS / CHAN_AUTH_WAIT_MS / ...)
     public static final long UNLOCK_TIMEOUT_MS = 1500L;
     // v0.19.0 final lock strategy (reviewer 07:00, user 06:55): max 2 x 9002 (each waits up to 3 s;

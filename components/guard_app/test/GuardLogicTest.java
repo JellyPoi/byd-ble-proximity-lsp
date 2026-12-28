@@ -1305,6 +1305,73 @@ public final class GuardLogicTest {
         }
         check("kick rate limit: 30 s stale -> 5 kicks, all gaps >5 s (no spam)", kicksSim == 5 && gapOk);
 
+        // ---- v0.21.6 fix batch (F1-F5 / B-001 / B-002) ----
+        // F1: absence evaluation decoupled from the one-shot PI_NO_SAMPLE_GAP log gate
+        check("v0216 F1 absenceEvalDue 299999 false", !LeftRules.absenceEvalDue(299999L));
+        check("v0216 F1 absenceEvalDue 300000 true", LeftRules.absenceEvalDue(300000L));
+        check("v0216 F1 absenceEvalDue 7min true", LeftRules.absenceEvalDue(420000L));
+        check("v0216 F1 absenceLeft 5min full conditions true",
+                LeftRules.absenceLeft(true, false, 300000L, true, true, false));
+        check("v0216 F1 absenceLeft 299999 false",
+                !LeftRules.absenceLeft(true, false, 299999L, true, true, false));
+        check("v0216 F1 absenceLeft restart never",
+                !LeftRules.absenceLeft(true, false, 400000L, true, true, true));
+        // F2b: relink batch terminal state (power rule: WATCH_LEFT without link must end)
+        eq("v0216 F2b RELINK_MAX_BATCHES", Thresholds.RELINK_MAX_BATCHES, 4);
+        check("v0216 F2b terminal 0 false", !LeftRules.relinkTerminalReached(0));
+        check("v0216 F2b terminal 3 false", !LeftRules.relinkTerminalReached(3));
+        check("v0216 F2b terminal 4 true", LeftRules.relinkTerminalReached(4));
+        check("v0216 F2b terminal 9 true", LeftRules.relinkTerminalReached(9));
+        check("v0216 F2b wake exhausted", LeftRules.relinkWakeOnMotion(true));
+        check("v0216 F2b wake not exhausted false", !LeftRules.relinkWakeOnMotion(false));
+        // F2c: lock-flow busy detector (silent drops must be logged)
+        check("v0216 F2c busy none false", !LeftRules.lockFlowBusy(false, 0, false, 0L));
+        check("v0216 F2c busy active", LeftRules.lockFlowBusy(true, 0, false, 0L));
+        check("v0216 F2c busy purpose2", LeftRules.lockFlowBusy(false, 2, false, 0L));
+        check("v0216 F2c busy pending", LeftRules.lockFlowBusy(false, 0, true, 0L));
+        check("v0216 F2c busy retryAt", LeftRules.lockFlowBusy(false, 0, false, 123L));
+        // F2a: disconnect grace needs a real mLinkLostAt stamp (lostFor=0 must NEVER fire)
+        check("v0216 F2a lostFor0 no fire",
+                !LeftRules.disconnectLeft(true, false, 0L, 15000L, true, true, true, false, 0L, 100000L));
+        check("v0216 F2a lostFor>grace weak fires",
+                LeftRules.disconnectLeft(true, false, 15001L, 15000L, false, false, true, false, 0L, 100000L));
+        check("v0216 F2a lostFor>grace no evidence false",
+                !LeftRules.disconnectLeft(true, false, 15001L, 15000L, false, false, false, false, 0L, 100000L));
+        check("v0216 F2a quiet blocks",
+                !LeftRules.disconnectLeft(true, false, 15001L, 15000L, true, true, true, false, 100000L, 50000L));
+        // F3: every background launch respects the backoff window
+        check("v0216 F3 held before until", !LockRules.launchAllowedByBackoff(1000L, 1001L));
+        check("v0216 F3 allowed at until", LockRules.launchAllowedByBackoff(1000L, 1000L));
+        check("v0216 F3 no gate when until=0", LockRules.launchAllowedByBackoff(0L, 0L));
+        // F4: no-nonce HELLO gate (session genuinely dead + 30 s throttle)
+        eq("v0216 F4 throttle const", ConnectRules.HELLO_NO_NONCE_MIN_INTERVAL_MS, 30000L);
+        check("v0216 F4 session alive rejects", !ConnectRules.helloNoNonceAllowed(true, 10000L, Long.MAX_VALUE));
+        check("v0216 F4 dead+first accepts", ConnectRules.helloNoNonceAllowed(false, 10000L, Long.MAX_VALUE));
+        check("v0216 F4 throttle 29.999s rejects", !ConnectRules.helloNoNonceAllowed(false, 10000L, 29999L));
+        check("v0216 F4 throttle 30s accepts", ConnectRules.helloNoNonceAllowed(false, 10000L, 30000L));
+        check("v0216 F4 recent session event rejects", !ConnectRules.helloNoNonceAllowed(false, 5999L, Long.MAX_VALUE));
+        // F5: already-bound early return must not burn the attempt budget
+        check("v0216 F5 bound not counted", !LockRules.amStartCountsAttempt(true));
+        check("v0216 F5 real launch counted", LockRules.amStartCountsAttempt(false));
+        // B-002: duplicate lock=1 callbacks must not swallow a pending alert
+        check("v0216 B2 dup 1/1 no clear", !AlertRules.lockClearAlertDue(1, 1));
+        check("v0216 B2 real 2->1 clear", AlertRules.lockClearAlertDue(1, 2));
+        check("v0216 B2 first 0->1 clear (conservative)", AlertRules.lockClearAlertDue(1, 0));
+        check("v0216 B2 1->2 no clear", !AlertRules.lockClearAlertDue(2, 1));
+        // B-001: first-screen hook version line
+        eqs("v0216 B1 blank hooked", UiText.hookVerLine("0.21.6", ""), "模块版本：尚未连接");
+        eqs("v0216 B1 match", UiText.hookVerLine("0.21.6", "0.21.6"), "模块版本：0.21.6（官方 App 内已生效）");
+        String b1m = UiText.hookVerLine("0.21.6", "0.21.5");
+        check("v0216 B1 mismatch mentions both versions",
+                b1m.contains("模块版本不一致") && b1m.contains("0.21.5") && b1m.contains("0.21.6"));
+        check("v0216 B1 mismatch has action hint", b1m.contains("结束 BYD App 进程"));
+        eqs("v0216 B1 null-safe", UiText.hookVerLine(null, null), "模块版本：尚未连接");
+        check("v0216 B1 trim match", UiText.hookVerLine("0.21.6", " 0.21.6 ").contains("已生效"));
+        check("v0216 B1 verMismatch equal false", !UiText.verMismatch("0.21.6", "0.21.6"));
+        check("v0216 B1 verMismatch differ true", UiText.verMismatch("0.21.6", "0.21.5"));
+        check("v0216 B1 verMismatch blank false", !UiText.verMismatch("", "0.21.5"));
+        check("v0216 B1 verMismatch null false", !UiText.verMismatch(null, null));
+
         System.out.println("GuardLogicTest: PASS " + pass + " FAIL " + fail);
         if (fail > 0) System.exit(1);
     }

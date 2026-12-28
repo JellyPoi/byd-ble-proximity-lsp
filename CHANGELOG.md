@@ -2,6 +2,24 @@
 
 版本号规则（自 v0.17.0 起）：`versionName = major.minor.patch`，`versionCode = major*10000 + minor*100 + patch`；模块版本随 APK 同步。自 2026-12-27 06:55 起：**每次行为/代码改动的构建都升 patch 版本**（0.21.0 → 0.21.1 → 0.21.2 …），versionCode 与模块版本同步；CHANGELOG 逐版记录；**只有通过单测 + 实车验证的版本才发布 GitHub Release**。
 
+## v0.21.6 — 2026-12-29（未发布，待实车；基于 v0.21.5）
+
+> **状态：待实车验收**。审计批次 1 F1–F6 + 隐私 G13 + 待办 B-001/B-002 全修；host 单测 **746 PASS / 0 FAIL**（699+47）。版本 0.21.6 / 2106 / MODVER 0.21.6。
+
+- **F1** PI gap 块拆「一次性日志门（`!mGapLogged`）/ absence 每拍评估（`LeftRules.absenceEvalDue`）」：站定 ≥5 min 后才走开的漏判路径闭合。
+- **F2a** `startLockFlow` 无链分支补写 `mLinkLostAt/mLinkLostWeakBefore/mLastPiRawAt/mGapLogged/mRelinkBatches`（此前回 IN_USE 后离开证据链 (a) 永久失效）。
+- **F2b** WATCH_LEFT 无链 relink 终态（省电第一）：`Thresholds.RELINK_MAX_BATCHES=4` 批后 → 告警 + stopPiScan + 停重排（日志 `relink exhausted`）；tickWatch 加 `mRelinkNextAt>0` 守卫；motion 唤醒一批新预算（日志 `motion wakes exhausted WATCH_LEFT`）；5 处批次复位。
+- **F2c** `startLockFlow` 撞车静默丢弃改为带原因 w 日志（`LockRules.lockFlowBusy` 四条件）。
+- **F3** `doAmStart` 入口挂 backoff 门（`LockRules.launchAllowedByBackoff`，日志 `bg launch held`；breakStrong 清门豁免不变）。
+- **F4** 无 nonce HELLO 门控（`ConnectRules.helloNoNonceAllowed`：会话真死 HB_DEAD + 30 s 节流，日志 `EV HELLO without nonce rejected`）：模块重启风暴不再清 nonce/mLastSeq。
+- **F5** 已绑定早退不再递增 `mAmStartAttempts`（等待 HELLO 不烧 5 次预算）。
+- **F6** init Runnable 分段 try-catch：BT 注册失败置 null 可重试、保活/root 检测/PING 各自兜底、ticker 必起。
+- **G13** 状态面板 nonce 全掩码 `set/-`（原前 6 位明文泄露）。
+- **B-002** `onLockEvent` 清告警改 `AlertRules.lockClearAlertDue(lock, prev)`——重复 lock=1 回调不再吞掉 pending 告警（12-28 23:55 通知仅存活 57 ms 问题）。
+- **B-001** HELLO modver 持久化 prefs `hook_modver/hook_modver_wall` + `MODVER mismatch` 日志 + `installedVersion()/hookModVer()/hookModVerWall()` getter；MainActivity 首屏常驻「模块版本」行（一致=灰、不一致=琥珀条+操作指引，不弹窗不响铃）；`UiText.hookVerLine/verMismatch` 纯函数。
+- 新增单测 47 条（前缀 `v0216 `）：F1×6 / F2a×4 / F2b×7 / F2c×5 / F3×3 / F4×6 / F5×2 / B-002×4 / B-001×10。
+- 已知：本批编辑期间部分文件属主为 Administrators 触发写权限事故，纯函数曾暂存 LeftRules，已在 ACL 恢复后迁回原类（F2 系 relink 规则留在 LeftRules 属本域）。
+
 ## v0.21.5 — 2026-12-28（已发布 2026-12-29；基于 v0.21.4）
 
 > **状态：已发布**（2026-12-29，GitHub Release v0.21.5：tag `v0.21.5` → 实车记录 commit，asset `ProxGuard-v0.21.5.apk` 127,441 B `sha256 a4f9e37c…9939`；2026-12-28 03:35 / 22:13–00:05 小米 13 实车通过；0.21.5 新逻辑未在实车触发，仅单测 + 审阅覆盖）。修「官方 RSSI 监控假死 → 模块合成 AUTH_OK 空转」：2026-12-27 23:22:28 最后一帧 RSSI 后官方 `com.byd.ble.rssi.c` 停止回调，但 `isMonitoring()` 一直为 true；模块 `startRssiMonitor` 只在 `!isMonitoring()` 时才调 `startMonitoring()`，于是每次 `RSSI_START` 都只记 `wasMonitoring=true`，guard 每 ~13 s 一轮 `CONNECT → 合成 AUTH_OK → RSSI_START` 空转 29 次（23:22:40–23:32:20），RSSI 断档 23:22:28→23:49:46（21 min）；23:32:07 真断链后 `LEFT` 判定与高优先级告警/清除正常。本版只修 RSSI 监控自愈，不改解锁/离开/9001/9002 判定、文案、阈值默认值。

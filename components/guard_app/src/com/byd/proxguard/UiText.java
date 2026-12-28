@@ -139,4 +139,24 @@ public final class UiText {
         }
         return null;
     }
+
+    /**
+     * v0.21.6 B-001: first-screen hook-version line.
+     * hooked blank -> not connected yet; equal -> OK line; different -> action hint (kill + reopen BYD App).
+     */
+    public static String hookVerLine(String installed, String hooked) {
+        String in = installed == null ? "" : installed.trim();
+        String hk = hooked == null ? "" : hooked.trim();
+        if (hk.length() == 0) return "模块版本：尚未连接";
+        if (hk.equals(in)) return "模块版本：" + in + "（官方 App 内已生效）";
+        return "模块版本不一致：官方 App 内仍是 " + hk + "，已安装 " + in
+                + "\n新版本还没生效。请手动结束 BYD App 进程后重新打开（最近任务里划掉，或重启手机），再靠近车辆即生效。";
+    }
+
+    /** v0.21.6 B-001: true when both versions are known and differ. */
+    public static boolean verMismatch(String installed, String hooked) {
+        String in = installed == null ? "" : installed.trim();
+        String hk = hooked == null ? "" : hooked.trim();
+        return in.length() > 0 && hk.length() > 0 && !in.equals(hk);
+    }
 }

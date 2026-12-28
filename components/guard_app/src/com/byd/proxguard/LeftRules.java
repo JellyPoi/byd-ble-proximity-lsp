@@ -159,4 +159,36 @@ public final class LeftRules {
         if (lastLeftAt <= 0) return true;
         return now - lastLeftAt >= NEW_LEFT_CYCLE_MS;
     }
+
+    /**
+     * v0.21.6 F1: absence evidence is re-evaluated on EVERY tick while the PI gap persists (the old code
+     * gated it behind the one-shot PI_NO_SAMPLE_GAP log flag, so a user who stood still > 5 min and only
+     * then walked away could never be judged LEFT while no link existed). The log line stays one-shot.
+     */
+    public static boolean absenceEvalDue(long gapMs) {
+        return gapMs >= ABSENCE_MIN_MS;
+    }
+
+    /**
+     * v0.21.6 F2b: relink in WATCH_LEFT without a link must terminate (power rule): after
+     * Thresholds.RELINK_MAX_BATCHES batches of RELINK_MAX_ATTEMPTS real sends, stop relinking and
+     * scanning; motion / CDM appeared can wake one fresh batch (relinkWakeOnMotion).
+     */
+    public static boolean relinkTerminalReached(int batches) {
+        return batches >= Thresholds.RELINK_MAX_BATCHES;
+    }
+
+    /** v0.21.6 F2b: exhausted relink terminal state wakes exactly one fresh batch when motion arrives. */
+    public static boolean relinkWakeOnMotion(boolean batchesExhausted) {
+        return batchesExhausted;
+    }
+
+    /**
+     * v0.21.6 F2c: startLockFlow silently returned while another lock flow was busy; the drop must be
+     * visible in logs (busy reason comes from the caller-side log line).
+     */
+    public static boolean lockFlowBusy(boolean flowActive, int purpose, boolean cmdPending, long retryAt) {
+        return flowActive || purpose != 0 || cmdPending || retryAt > 0;
+    }
+
 }

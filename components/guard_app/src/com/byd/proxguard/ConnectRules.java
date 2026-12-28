@@ -80,4 +80,18 @@ public final class ConnectRules {
     public static boolean hooksInstalled(String hooks) {
         return hooks != null && "installed".equals(hooks.trim());
     }
+
+    /** v0.21.6 F4: minimum gap between accepted no-nonce HELLO handshake triggers. */
+    public static final long HELLO_NO_NONCE_MIN_INTERVAL_MS = 30000L;
+
+    /**
+     * v0.21.6 F4: a HELLO without nonce may only trigger rotate+PING when the session
+     * is genuinely dead (no session event within HB_DEAD_MS) and the throttle elapsed; otherwise the
+     * module restart loop keeps re-rotating the nonce and wiping mLastSeq.
+     */
+    public static boolean helloNoNonceAllowed(boolean sessAlive, long sinceLastSessEvMs, long sinceLastRotateMs) {
+        if (sessAlive) return false;
+        if (sinceLastSessEvMs < Thresholds.HB_DEAD_MS) return false;
+        return sinceLastRotateMs >= HELLO_NO_NONCE_MIN_INTERVAL_MS;
+    }
 }

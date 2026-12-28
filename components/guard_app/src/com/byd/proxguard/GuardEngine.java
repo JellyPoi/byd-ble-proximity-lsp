@@ -129,6 +129,7 @@ public final class GuardEngine {
     // session / module state
     private long mLastSessAt = 0;
     private boolean mSessAlive = false;
+    private long mLastNoNonceHelloAt = 0; // v0.21.6 F4: throttle for no-nonce HELLO re-handshake triggers
     private boolean mAuthOk = false;
     private long mAuthOkAt = 0;
     private long mLastCmdAt = 0;
@@ -137,6 +138,9 @@ public final class GuardEngine {
     private int mSampleN = 0;
     private boolean mUnsupported = false;
     private String mModVer = "";
+    private String mInstalledVer = "";    // v0.21.6 B-001: installed G app versionName (read once at init)
+    private String mHookModVer = "";      // v0.21.6 B-001: last HELLO modver, persisted (hook_modver)
+    private long mHookModVerWall = 0L;    // v0.21.6 B-001: wall time of that HELLO (hook_modver_wall)
     private int mAppVc = -1;
     private int mConnState = -1;
     private long mLastRssiStartAskAt = 0;
@@ -206,6 +210,7 @@ public final class GuardEngine {
     private long mWatchStartedAt = 0;
     private long mRelinkNextAt = 0;
     private int mRelinkAttempts = 0;
+    private int mRelinkBatches = 0;      // v0.21.6 F2b: completed 8-send batches; terminal at RELINK_MAX_BATCHES (alert + scan off)
 
     // lock pull
     private int mLockQueryPurpose = 0;        // 0 none, 1 pre-lock LOCKSTATE
@@ -330,13 +335,24 @@ public final class GuardEngine {
         mH.post(new Runnable() {
             @Override
             public void run() {
-                registerBtReceiver();
+                try {
+                    registerBtReceiver();
+                } catch (Throwable t) {
+                    // v0.21.6 F6: clear the field so registerBtReceiver stays retry-eligible (810 null-check),
+                    // and one failing receiver registration must never kill the ticker below.
+                    mBtReceiver = null;
+                    GuardLog.e("registerBtReceiver failed: " + t);
+                }
                 if (mEnabled) {
-                    UsageLog.setEnabled(true);
-                    // v0.7.6: keep a persistent FGS while enabled so the ArmGate step-counter gets sensor
-                    // access in background/screen-off (docs/14 v0.7.6). Best effort when started from a
-                    // background context (Android 15 may reject; UI enable path always succeeds).
-                    GuardKeepService.start(mCtx);
+                    try {
+                        UsageLog.setEnabled(true);
+                        // v0.7.6: keep a persistent FGS while enabled so the ArmGate step-counter gets sensor
+                        // access in background/screen-off (docs/14 v0.7.6). Best effort when started from a
+                        // background context (Android 15 may reject; UI enable path always succeeds).
+                        GuardKeepService.start(mCtx);
+                    } catch (Throwable t) {
+                        GuardLog.e("keep service start failed: " + t);
+                    }
                 }
                 String initVer = "?";
                 try {
@@ -344,12 +360,26 @@ public final class GuardEngine {
                 } catch (Throwable t) {
                     // v0.21.1: log-only app version for matching logs to builds; never affects state
                 }
+                if (initVer != null && !"?".equals(initVer)) mInstalledVer = initVer; // v0.21.6 B-001
                 GuardLog.i("engine init v=" + initVer + " enabled=" + mEnabled + " fk=" + FactRules.name(mFk)
                         + " armed=" + armedNow() + " state=" + ST_NAMES[mState] + " lastLock=" + mLastKnownLock);
-                if (mRootDetectState == RootRules.UNKNOWN) detectRootAuto("init");
+                try {
+                    if (mRootDetectState == RootRules.UNKNOWN) detectRootAuto("init");
+                } catch (Throwable t) {
+                    GuardLog.e("root detect failed: " + t);
+                }
                 if (mEnabled) {
-                    startTicker();
-                    sendCmd("PING");
+                    // v0.21.6 F6: the ticker is the heartbeat of every timer path — must survive anything above.
+                    try {
+                        startTicker();
+                    } catch (Throwable t) {
+                        GuardLog.e("startTicker failed: " + t);
+                    }
+                    try {
+                        sendCmd("PING");
+                    } catch (Throwable t) {
+                        GuardLog.e("init PING failed: " + t);
+                    }
                 }
             }
         });
@@ -387,6 +417,8 @@ public final class GuardEngine {
         mLastIssueAt = fromWall(mSp.getLong("rt_last_issue_wall", 0));
         mLastAmStartAt = fromWall(mSp.getLong("rt_last_am_start_wall", 0));
         mLeftUnconfirmedWall = mSp.getLong("left_unconfirmed_wall", 0L); // v0.21.4: persistent trace
+        mHookModVer = mSp.getString("hook_modver", "");                   // v0.21.6 B-001
+        mHookModVerWall = mSp.getLong("hook_modver_wall", 0L);            // v0.21.6 B-001
     }
 
     /** v0.21.0: armed is derived from FK AND the operational state; IDLE never keeps armed=true (03:22 C). */
@@ -727,6 +759,7 @@ public final class GuardEngine {
         mLinkLostWeakBefore = false;
         mLinkStaleLogged = false;
         mRelinkAttempts = 0;
+        mRelinkBatches = 0; // v0.21.6 F2b: restart relink starts its own batch budget
         mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
         GuardLog.i("restored IN_USE (FK persisted; link lost after process restart; 30s relink grace, (c) disabled; NOT immediate LEFT)");
             startPiScan();
@@ -899,8 +932,11 @@ public final class GuardEngine {
     }
 
     private void startLockFlow(long now, String why) {
-        if (mLockFlowActive || mLockQueryPurpose == 1 || mLockQueryPurpose == 2
-                || mLockCmdPending || mLockRetryAt > 0) {
+        if (LeftRules.lockFlowBusy(mLockFlowActive, mLockQueryPurpose, mLockCmdPending, mLockRetryAt)) {
+            // v0.21.6 F2c: silent drop of a duplicate LEFT while a lock flow is busy -> must be visible.
+            GuardLog.w("startLockFlow dropped (" + why + "): lock flow already busy (active=" + mLockFlowActive
+                    + " purpose=" + mLockQueryPurpose + " pending=" + mLockCmdPending
+                    + " retryAt>0=" + (mLockRetryAt > 0) + ")");
             return;
         }
         mLockFlowFromLeft = true;
@@ -921,9 +957,18 @@ public final class GuardEngine {
             mWatchStartedAt = now;
         }
         mLinkLost = true;
+        // v0.21.6 F2a: stamp the loss time — with mLinkLostAt==0, tickLeftByDisconnect (<=0 early return)
+        // AND a later real onLinkLost (mLinkLost==true early return) are both dead forever once the
+        // flow is cancelled back to IN_USE (2715 branch does not clear mLinkLost) -> chain (a) dies.
+        mLinkLostAt = now;
+        mLinkLostWeakBefore = (mWeakStreak >= 1)
+                || (mLastLinkRssi > -127 && mLastLinkRssi <= mTh.lockFire);
         mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
         mRelinkAttempts = 0;
+        mRelinkBatches = 0;
         if (mEnabled && !mScan.isPiScanning()) startPiScan();
+        mLastPiRawAt = now;   // v0.21.6 F2a: absence gap starts here (mirrors onLinkLost)
+        mGapLogged = false;
         persistRuntime(now);
     }
 
@@ -1077,6 +1122,15 @@ public final class GuardEngine {
         if (mFk == FactRules.FK_IN_USE) {
             if (mLinkLost) maybeLeftByLinkLost(now, "motion after link lost");
             else maybeLeftByWeak(now);
+        }
+        // v0.21.6 F2b: motion wakes the exhausted relink terminal state for exactly one fresh batch.
+        if (mState == ST_WATCH_LEFT && mLinkLost && mRelinkNextAt == 0
+                && LeftRules.relinkWakeOnMotion(LeftRules.relinkTerminalReached(mRelinkBatches))) {
+            mRelinkBatches = 0;
+            mRelinkAttempts = 0;
+            mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
+            GuardLog.i("motion wakes exhausted WATCH_LEFT -> fresh relink batch (scan on)");
+            if (mEnabled && !mScan.isPiScanning()) startPiScan();
         }
         if (mState == ST_IDLE) {
             if (mFk == FactRules.FK_IN_USE) {
@@ -1253,13 +1307,18 @@ public final class GuardEngine {
             long ref = Math.max(mScanStartedAt, mLastPiRawAt);
             if (mLastPiRawAt == 0) ref = mScanStartedAt;
             long gap = now - ref;
-            if (gap >= Thresholds.PI_NO_SAMPLE_GAP && !mGapLogged) {
-                mGapLogged = true;
-                mPiGate.clear();
-                mPiWeakStreak = 0;
-                GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000)
-                        + "s: clear window only (not LEFT by itself, no re-arm)");
-                if (LeftRules.absenceLeft(mFk == FactRules.FK_IN_USE, mAuthOk && !mLinkLost,
+            if (gap >= Thresholds.PI_NO_SAMPLE_GAP) {
+                if (!mGapLogged) {
+                    mGapLogged = true;
+                    mPiGate.clear();
+                    mPiWeakStreak = 0;
+                    GuardLog.w("PI_NO_SAMPLE_GAP " + (gap / 1000)
+                            + "s: clear window only (not LEFT by itself, no re-arm)");
+                }
+                // v0.21.6 F1: the one-shot log gate must NOT also gate the absence evaluation —
+                // stood-up-later motion at gap 7min used to be invisible (mGapLogged already true).
+                if (LeftRules.absenceEvalDue(gap)
+                        && LeftRules.absenceLeft(mFk == FactRules.FK_IN_USE, mAuthOk && !mLinkLost,
                         gap, motionStepsFresh(now), mFk == FactRules.FK_IN_USE, mLinkLostFromRestart)) {
                     onLeftEvidence(now, "absence " + (gap / 1000) + "s + steps motion (presence memory, no link, >=5min)");
                 }
@@ -1596,7 +1655,7 @@ public final class GuardEngine {
                 onLinkLost(now, "RSSI stale 10s");
             }
         } else {
-            if (now >= mRelinkNextAt) relinkStep(now);
+            if (mRelinkNextAt > 0 && now >= mRelinkNextAt) relinkStep(now); // v0.21.6 F2b: 0 = terminal / quiet, wait for motion-CDM wake
         }
         // v0.21.0 D1: no 3-min watch timeout; IN_USE persists until real LEFT evidence and lock flow.
     }
@@ -2317,6 +2376,7 @@ public final class GuardEngine {
                 GuardLog.i("WATCH_LEFT relinked (AUTH_OK)");
                 mLinkLost = false;
                 mRelinkAttempts = 0;
+                mRelinkBatches = 0; // v0.21.6 F2b: next loss starts a fresh batch budget
                 mRelinkNextAt = 0;
                 stopPiScan();
             }
@@ -2331,6 +2391,7 @@ public final class GuardEngine {
         mLinkLost = false;
         mLinkStaleLogged = false;
         mRelinkAttempts = 0;
+        mRelinkBatches = 0; // v0.21.6 F2b: fresh watch = fresh batch budget
         mRelinkNextAt = 0;
         mFastStreak = 0;
         mNormalStreak = 0;
@@ -2361,6 +2422,7 @@ public final class GuardEngine {
                 || (mLastLinkRssi > -127 && mLastLinkRssi <= mTh.lockFire);
         mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
         mRelinkAttempts = 0;
+        mRelinkBatches = 0; // v0.21.6 F2b: fresh loss event = fresh batch budget
         clearPiWindow();
         clearLinkWin();
         if (mFk != FactRules.FK_IN_USE) {
@@ -2398,9 +2460,21 @@ public final class GuardEngine {
         if (sent) mRelinkAttempts++;
         if (mRelinkAttempts >= Thresholds.RELINK_MAX_ATTEMPTS) {
             mRelinkAttempts = 0;
-            mRelinkNextAt = now + Thresholds.RELINK_GIVEUP_COOLDOWN_MS;
-            GuardLog.i("relink batch done (" + Thresholds.RELINK_MAX_ATTEMPTS + " real sends) -> "
-                    + (Thresholds.RELINK_GIVEUP_COOLDOWN_MS / 1000) + "s cooldown");
+            mRelinkBatches++;
+            if (LeftRules.relinkTerminalReached(mRelinkBatches)) {
+                // v0.21.6 F2b: power rule — WATCH_LEFT without a link MUST terminate:
+                // alert (if a lock is still pending) + scan off + relink idle (mRelinkNextAt=0).
+                // Motion / CDM appeared wakes exactly one fresh batch (onArmMotion / enterWatchLeft reset).
+                mRelinkNextAt = 0;
+                stopPiScan();
+                GuardLog.w("relink exhausted (" + mRelinkBatches + " batches) -> alert + scan off"
+                        + " (motion/CDM wakes one fresh batch)");
+                if (mFk == FactRules.FK_LEFT_OBSERVED) maybeWarnLockLeftUnreachable(now);
+            } else {
+                mRelinkNextAt = now + Thresholds.RELINK_GIVEUP_COOLDOWN_MS;
+                GuardLog.i("relink batch done (" + Thresholds.RELINK_MAX_ATTEMPTS + " real sends) -> "
+                        + (Thresholds.RELINK_GIVEUP_COOLDOWN_MS / 1000) + "s cooldown");
+            }
         } else {
             mRelinkNextAt = now + Thresholds.RELINK_RETRY_MS;
         }
@@ -2698,7 +2772,7 @@ public final class GuardEngine {
         if (lock == 1 && mLastUnlockAckAt > 0) mSeenLock1AfterAck = true;
         persistRuntime(now);
         GuardLog.i("LOCK(" + src + ") lock=" + lock + " prev=" + prev + " " + mCar.summary());
-        if (lock == 1) clearAlertAndTrace(); // v0.19.0: next unlock clears any stale unconfirmed alert
+        if (AlertRules.lockClearAlertDue(lock, prev)) clearAlertAndTrace(); // v0.21.6 B-002: real x->1 transition only (duplicate lock=1 callbacks used to swallow a pending alert)
         if (mLockQueryPurpose == 1) {
             resolvePrelockQuery(lock, now, src);
             return;
@@ -2956,15 +3030,24 @@ public final class GuardEngine {
             GuardLog.w("bg launch blocked: boot gate");
             return false;
         }
-        mAmStartAttempts++;
-        if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
-        mLastAmStartAt = now;
+        // v0.21.6 F3: the backoff window gates EVERY launch path (all callers go through doAmStart;
+        // breakStrong clears mBackoffUntil before launching, so that exemption stays by design).
+        if (!LockRules.launchAllowedByBackoff(now, mBackoffUntil)) {
+            GuardLog.i("bg launch held (" + why + "): backoff " + ((mBackoffUntil - now + 999) / 1000) + "s left");
+            return false;
+        }
         if (mBydConn != null) {
+            // v0.21.6 F5: waiting on an existing binding is NOT a launch — do not burn the attempt budget.
+            mLastAmStartAt = now; // caller-side 10 s spam throttle semantics unchanged
+            if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
             GuardLog.i("bg launch (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
                     + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000)
                     + "s: already bound (" + (mBydBound ? "connected" : "waiting") + "), wait HELLO");
             return false;
         }
+        mAmStartAttempts++;
+        if (mNearAmBaseAt == 0) mNearAmBaseAt = now;
+        mLastAmStartAt = now;
         GuardLog.i("bg launch (" + why + ") attempt=" + mAmStartAttempts + "/" + Thresholds.AM_START_MAX_ATTEMPTS
                 + " round=" + mAmRounds + " +" + ((now - mNearAmBaseAt) / 1000) + "s -> bindService (no Activity)");
         if (!bgBind(now, why)) {
@@ -3159,10 +3242,22 @@ public final class GuardEngine {
         long now = SystemClock.elapsedRealtime();
         if (nonce == null || nonce.length() == 0) {
             GuardLog.i("EV " + ev + " without nonce -> wait for HELLO/PING handshake"
-                    + ("HELLO".equals(ev) ? " (nonce rotate + PING)" : " (dropped)"));
+                    + ("HELLO".equals(ev) ? " (nonce rotate + PING, gated)" : " (dropped)"));
             if ("HELLO".equals(ev)) {
-                rotateNonce();
-                sendCmd("PING");
+                // v0.21.6 F4: a module restart loop spamming nonce-less HELLO used to rotate the nonce and
+                // wipe mLastSeq on every hit, killing an otherwise healthy session. Accept the re-handshake
+                // trigger only when the session is genuinely dead and the 30 s throttle has elapsed.
+                boolean sessAlive = mLastSessAt > 0 && now - mLastSessAt < Thresholds.HB_DEAD_MS;
+                long sinceSess = mLastSessAt > 0 ? now - mLastSessAt : Long.MAX_VALUE;
+                long sinceRotate = mLastNoNonceHelloAt > 0 ? now - mLastNoNonceHelloAt : Long.MAX_VALUE;
+                if (ConnectRules.helloNoNonceAllowed(sessAlive, sinceSess, sinceRotate)) {
+                    mLastNoNonceHelloAt = now;
+                    rotateNonce();
+                    sendCmd("PING");
+                } else {
+                    GuardLog.i("EV HELLO without nonce rejected (sessionAlive=" + sessAlive
+                            + " or <" + (ConnectRules.HELLO_NO_NONCE_MIN_INTERVAL_MS / 1000) + "s throttle)");
+                }
             }
             return;
         }
@@ -3224,10 +3319,29 @@ public final class GuardEngine {
         }
     }
 
+    /** v0.21.6 B-001: accessors for the first-screen hook-version line (MainActivity). */
+    public String installedVersion() { return mInstalledVer; }
+    public String hookModVer() { return mHookModVer; }
+    public long hookModVerWall() { return mHookModVerWall; }
+
     private void onHello(Intent it, long now) {
         String modver = it.getStringExtra("modver");
         int vc = it.getIntExtra("vc", -1);
-        if (modver != null) mModVer = modver;
+        if (modver != null) {
+            mModVer = modver;
+            // v0.21.6 B-001: persist the hooked version (first screen shows it even before the next HELLO);
+            // mismatch against the installed G version only gets a log when the value actually changes.
+            String mv = modver.trim();
+            if (!mv.equals(mHookModVer == null ? "" : mHookModVer.trim())) {
+                mHookModVer = mv;
+                mHookModVerWall = System.currentTimeMillis();
+                mSp.edit().putString("hook_modver", mv).putLong("hook_modver_wall", mHookModVerWall).apply();
+                if (mInstalledVer != null && mInstalledVer.length() > 0 && !mv.equals(mInstalledVer)) {
+                    GuardLog.w("MODVER mismatch: hooked=" + mv + " installed=" + mInstalledVer
+                            + " (official App process not restarted yet)");
+                }
+            }
+        }
         if (vc > 0) mAppVc = vc;
         String mac = it.getStringExtra("autoMac");
         if (mac != null && mac.length() >= 17 && !mac.equals(mAutoMac)) {
@@ -3588,7 +3702,7 @@ public final class GuardEngine {
                 .append(" LOCK_PREP=").append(mTh.lockPrep).append(" FAST=").append(mTh.nearFast).append(" BREAK=").append(mTh.breakStrong);
         sb.append('\n');
         sb.append("mac: ").append(maskMac(mAutoMac)).append("  mod=").append(mModVer.isEmpty() ? "-" : mModVer)
-                .append(" vc=").append(mAppVc).append("  nonce=").append(mNonce.length() >= 6 ? mNonce.substring(0, 6) + ".." : "-");
+                .append(" vc=").append(mAppVc).append("  nonce=").append(mNonce != null && mNonce.length() > 0 ? "set" : "-"); // v0.21.6 G13: full mask
         sb.append('\n');
         sb.append("env: bt=").append(btOn() ? "on" : "OFF").append(" loc=").append(locationOn() ? "on" : "OFF")
                 .append(" root=").append(mRootDetectState == RootRules.YES ? "yes"

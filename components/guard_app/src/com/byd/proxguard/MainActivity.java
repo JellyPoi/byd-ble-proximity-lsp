@@ -72,6 +72,7 @@ public class MainActivity extends Activity {
     private static final int COLOR_BANNER = 0x33FFC107;
 
     private TextView mStatusSummary, mStatusHint, mUnconfirmedTrace, mBannerText, mRootEnv, mChecklistTitle;
+    private TextView mHookVer; // v0.21.6 B-001: hook version staleness line (grey OK / amber mismatch)
     private TextView mPermState, mCdmState, mKeepState, mAnchorRule, mLogLevelValue, mLogs, mDebugText;
     private TextView mAdvancedToggle, mDebugToggle, mCdmDiag;
     private LinearLayout mBannerRow, mAdvancedBox;
@@ -364,6 +365,12 @@ public class MainActivity extends Activity {
         mStatusHint.setTextColor(COLOR_HINT);
         mStatusHint.setVisibility(View.GONE);
         ll.addView(mStatusHint);
+        // v0.21.6 B-001: persistent hook-version line under the status summary (no popup, no sound, R-5 style)
+        mHookVer = new TextView(this);
+        mHookVer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mHookVer.setTextColor(COLOR_DESC);
+        mHookVer.setVisibility(View.GONE);
+        ll.addView(mHookVer);
         // v0.21.4: persistent first-screen trace after a left-unconfirmed-lock alert (cleared on next lock/unlock)
         mUnconfirmedTrace = new TextView(this);
         mUnconfirmedTrace.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -1032,6 +1039,18 @@ public class MainActivity extends Activity {
                 mStatusHint.setVisibility(View.VISIBLE);
             } else {
                 mStatusHint.setVisibility(View.GONE);
+            }
+            String hkv = UiText.hookVerLine(mEng.installedVersion(), mEng.hookModVer());
+            mHookVer.setText(hkv);
+            mHookVer.setVisibility(View.VISIBLE);
+            if (UiText.verMismatch(mEng.installedVersion(), mEng.hookModVer())) {
+                mHookVer.setTextColor(COLOR_HINT);
+                mHookVer.setBackgroundColor(COLOR_BANNER);
+                mHookVer.setPadding(dp(8), dp(6), dp(8), dp(6));
+            } else {
+                mHookVer.setTextColor(COLOR_DESC);
+                mHookVer.setBackgroundColor(0x00000000);
+                mHookVer.setPadding(0, 0, 0, 0);
             }
             String ut = AlertRules.traceText(mEng.leftUnconfirmedWall());
             if (ut != null) {

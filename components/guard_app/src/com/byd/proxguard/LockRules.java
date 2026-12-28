@@ -137,4 +137,14 @@ public final class LockRules {
             default: return Thresholds.SESSION_WAIT_MS;
         }
     }
+
+    /** v0.21.6 F3: every background launch must respect the backoff window (until=0 = no gate). */
+    public static boolean launchAllowedByBackoff(long now, long backoffUntil) {
+        return now >= backoffUntil;
+    }
+
+    /** v0.21.6 F5: an already-bound early return did not launch anything and must not consume an attempt. */
+    public static boolean amStartCountsAttempt(boolean alreadyBound) {
+        return !alreadyBound;
+    }
 }

@@ -77,7 +77,7 @@ public class BydProxModule implements IXposedHookLoadPackage {
     private static volatile ClassLoader sCl = null;
 
     // ---- v0.9 IPC / events ----
-    private static final String MODVER = "0.21.5"; // v0.21.5: official RSSI monitor watchdog (isMonitoring stuck true + no samples -> stop+start restart)
+    private static final String MODVER = "0.21.6"; // v0.21.6: fix batch F1-F6 + G13 nonce mask + B-001 modver persist + B-002 alert clear (IPC/behavior unchanged from v0.21.5)
     private static final String CMD_PERM = "com.byd.proxmod.permission.CMD";
     private static final Object EV_LOCK = new Object();
     private static volatile String sNonce = null;
