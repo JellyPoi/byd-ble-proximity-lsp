@@ -50,12 +50,16 @@ find "$B/classes/com/byd/proxguard" "$B/classes/com/byd/proxmod" -name '*.class'
 "$JDK/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 \
   --min-api 26 --lib "$AJ" --output "$B/dex" $(cat "$B/dex/classes.list")
 echo "== aapt2 compile resources (v0.21.6: BYD Beacon launcher icons)"
-mkdir -p "$B/res"
-"$BT/aapt2.exe" compile --dir "$ROOT/res" -o "$B/res/res.zip"
+# aapt2 compile cannot open non-ASCII input dirs on Windows (repo lives under 中文路径);
+# stage res/ into an ASCII temp dir first.
+RES_WORK="${TMPDIR:-/tmp}/guardapp-res-$$"
+mkdir -p "$RES_WORK" && cp -r "$ROOT/res/." "$RES_WORK/"
+"$BT/aapt2.exe" compile --dir "$RES_WORK" -o "$RES_WORK/res.zip"
 echo "== aapt2 link"
 "$BT/aapt2.exe" link -o "$B/apk/base.apk" -I "$AJ" \
   --manifest "$ROOT/AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code "$VERCODE" --version-name "$VER" "$B/res/res.zip"
+  --version-code "$VERCODE" --version-name "$VER" "$RES_WORK/res.zip"
+rm -rf "$RES_WORK"
 echo "== add classes.dex + assets/xposed_init"
 python - "$B/apk/base.apk" "$B/dex/classes.dex" "$MOD/assets/xposed_init" "$B/apk/unsigned.apk" <<'PY'
 import sys, zipfile
