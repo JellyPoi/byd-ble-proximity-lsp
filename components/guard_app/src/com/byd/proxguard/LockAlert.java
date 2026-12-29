@@ -20,7 +20,7 @@ import android.media.RingtoneManager;
  *    POST_NOTIFICATIONS was granted (builder PRIORITY_HIGH has no effect on Android 8.0+).
  *    The legacy channel is deleted right after the new one is created (no duplicate entry in
  *    system settings).
- *  - notification id 3 (separate from keep-alive FGS id 2); tap opens ProxGuard (MainActivity);
+ *  - notification id 3 (separate from keep-alive FGS id 2); tap opens BYD Beacon (MainActivity);
  *    auto-cancel; one per LEFT event (dedupe in GuardEngine.mLeftAlertAt); clear() unchanged.
  */
 public final class LockAlert {

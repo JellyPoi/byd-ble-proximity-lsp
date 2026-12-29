@@ -14,7 +14,7 @@ import java.io.FileNotFoundException;
 /**
  * v0.21.0 D10: minimal content provider (no androidx dependency) to hand the diagnostic zip
  * to the system share sheet (ACTION_SEND + FLAG_GRANT_READ_URI_PERMISSION).
- * Serves only cache/diag/ProxGuard-diag-*.zip; read-only.
+ * Serves only cache/diag/BYDBeacon-diag-*.zip; read-only.
  */
 public class DiagProvider extends ContentProvider {
     public static final String AUTHORITY = DiagExport.AUTHORITY;
@@ -26,7 +26,7 @@ public class DiagProvider extends ContentProvider {
 
     private File fileFor(Uri uri) throws FileNotFoundException {
         String name = uri == null ? null : uri.getLastPathSegment();
-        if (name == null || !name.startsWith("ProxGuard-diag-") || !name.endsWith(".zip")
+        if (name == null || !name.startsWith("BYDBeacon-diag-") || !name.endsWith(".zip")
                 || name.indexOf('/') >= 0 || name.indexOf("..") >= 0) {
             throw new FileNotFoundException("bad name " + name);
         }

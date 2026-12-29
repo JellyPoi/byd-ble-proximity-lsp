@@ -43,7 +43,8 @@
 
     <application
         android:allowBackup="false"
-        android:label="ProxGuard">
+        android:icon="@mipmap/ic_launcher"
+        android:label="BYD Beacon">
 
         <!-- v0.11 merged: LSPosed module entry (assets/xposed_init -> com.byd.proxmod.BydProxModule) -->
         <meta-data
@@ -51,7 +52,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="ProxGuard merged (guard G + BydProxMod) v0.21.6" />
+            android:value="BYD Beacon merged (guard G + BydProxMod) v0.21.6" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
@@ -59,7 +60,8 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="ProxGuard">
+            android:icon="@mipmap/ic_launcher"
+        android:label="BYD Beacon">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -92,7 +94,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- v0.21.0 D10: diagnostic zip share provider (cache/diag/ProxGuard-diag-*.zip, read-only, not exported) -->
+        <!-- v0.21.0 D10: diagnostic zip share provider (cache/diag/BYDBeacon-diag-*.zip, read-only, not exported) -->
         <provider
             android:name=".DiagProvider"
             android:authorities="com.byd.proxguard.diag"

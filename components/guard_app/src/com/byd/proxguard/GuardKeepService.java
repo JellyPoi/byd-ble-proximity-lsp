@@ -55,11 +55,11 @@ public class GuardKeepService extends Service {
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "ProxGuard 守候", NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "BYD Beacon 守候", NotificationManager.IMPORTANCE_LOW);
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
             Notification n = new Notification.Builder(this, CHANNEL)
-                    .setContentTitle("ProxGuard 守候中")
+                    .setContentTitle("BYD Beacon 守候中")
                     .setContentText("靠近解锁守候运行中（后台）")
                     .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                     .setOngoing(true)

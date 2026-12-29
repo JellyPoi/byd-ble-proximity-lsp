@@ -316,7 +316,7 @@ public class MainActivity extends Activity {
         root.addView(ll, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = new TextView(this);
-        title.setText("ProxGuard");
+        title.setText("BYD Beacon");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         ll.addView(title);
@@ -693,7 +693,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 try {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                    cm.setPrimaryClip(ClipData.newPlainText("ProxGuard", GuardLog.recent()));
+                    cm.setPrimaryClip(ClipData.newPlainText("BYD Beacon", GuardLog.recent()));
                     Toast.makeText(MainActivity.this, "已复制当前屏幕预览的日志", Toast.LENGTH_SHORT).show();
                 } catch (Throwable t) {
                     Toast.makeText(MainActivity.this, "复制失败", Toast.LENGTH_SHORT).show();

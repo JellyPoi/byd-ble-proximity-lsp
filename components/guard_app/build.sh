@@ -49,10 +49,13 @@ echo "== d8 (guard + module classes only; no de.robv stubs)"
 find "$B/classes/com/byd/proxguard" "$B/classes/com/byd/proxmod" -name '*.class' > "$B/dex/classes.list"
 "$JDK/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 \
   --min-api 26 --lib "$AJ" --output "$B/dex" $(cat "$B/dex/classes.list")
+echo "== aapt2 compile resources (v0.21.6: BYD Beacon launcher icons)"
+mkdir -p "$B/res"
+"$BT/aapt2.exe" compile --dir "$ROOT/res" -o "$B/res/res.zip"
 echo "== aapt2 link"
 "$BT/aapt2.exe" link -o "$B/apk/base.apk" -I "$AJ" \
   --manifest "$ROOT/AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code "$VERCODE" --version-name "$VER"
+  --version-code "$VERCODE" --version-name "$VER" "$B/res/res.zip"
 echo "== add classes.dex + assets/xposed_init"
 python - "$B/apk/base.apk" "$B/dex/classes.dex" "$MOD/assets/xposed_init" "$B/apk/unsigned.apk" <<'PY'
 import sys, zipfile
@@ -70,7 +73,7 @@ print('apk entries:', [i.filename for i in zipfile.ZipFile(out).infolist()])
 PY
 echo "== zipalign + sign"
 "$BT/zipalign.exe" -f -p 4 "$B/apk/unsigned.apk" "$B/apk/aligned.apk"
-OUT="$B/ProxGuard-v$VER.apk"
+OUT="$B/BYDBeacon-v$VER.apk"
 "$JDK/bin/java.exe" -jar "$BT/lib/apksigner.jar" sign \
   --ks "$KEY" --ks-type PKCS12 --ks-pass "pass:$KPASS" --ks-key-alias "$ALIAS" --key-pass "pass:$KPASS" \
   --out "$OUT" "$B/apk/aligned.apk"

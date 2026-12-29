@@ -20,14 +20,14 @@ public final class AlertRules {
 
     public static final String CHANNEL = "proxguard_alert_v2";
     public static final String LEGACY_CHANNEL = "proxguard_alert";
-    public static final String CHANNEL_NAME = "ProxGuard 警报";
+    public static final String CHANNEL_NAME = "BYD Beacon 警报";
     public static final String CHANNEL_DESC = "上锁未确认/车门未关/仍在上电等重要警报";
     public static final int NOTIF_ID = 3;
     public static final long[] VIBRATION_PATTERN = {0L, 300L, 150L, 300L};
 
-    public static final String TITLE = "ProxGuard：上锁未确认";
-    public static final String TITLE_DOOR_OPEN = "ProxGuard：已上锁，有车门未关";
-    public static final String TITLE_STILL_POWERED = "ProxGuard：已上锁，车辆仍在上电";
+    public static final String TITLE = "BYD Beacon：上锁未确认";
+    public static final String TITLE_DOOR_OPEN = "BYD Beacon：已上锁，有车门未关";
+    public static final String TITLE_STILL_POWERED = "BYD Beacon：已上锁，车辆仍在上电";
 
     public static final String TEXT_UNREACHABLE = "已离开车辆，但蓝牙未连接，无法自动上锁，请手动确认车锁";
     public static final String TEXT_STILL_POWERED = "已上锁，但检测到车辆仍未熄火/仍在上电，请手动下电";

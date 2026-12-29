@@ -1193,21 +1193,21 @@ public final class GuardLogicTest {
         check("alert channel is a NEW id (importance cannot change on an existing channel)",
                 !AlertRules.CHANNEL.equals(AlertRules.LEGACY_CHANNEL));
         eq("alert notif id still 3", AlertRules.NOTIF_ID, 3);
-        eqs("alert channel name", AlertRules.CHANNEL_NAME, "ProxGuard 警报");
+        eqs("alert channel name", AlertRules.CHANNEL_NAME, "BYD Beacon 警报");
         check("alert channel desc mentions unconfirmed / door open",
                 AlertRules.CHANNEL_DESC.contains("上锁未确认") && AlertRules.CHANNEL_DESC.contains("车门未关"));
         check("alert vibration pattern enabled with pattern starting at 0",
                 AlertRules.VIBRATION_PATTERN != null && AlertRules.VIBRATION_PATTERN.length >= 2
                         && AlertRules.VIBRATION_PATTERN[0] == 0L && AlertRules.VIBRATION_PATTERN[1] > 0L);
-        eqs("alert title unconfirmed", AlertRules.TITLE, "ProxGuard：上锁未确认");
-        eqs("alert title door open", AlertRules.TITLE_DOOR_OPEN, "ProxGuard：已上锁，有车门未关");
-        eqs("alert title still powered", AlertRules.TITLE_STILL_POWERED, "ProxGuard：已上锁，车辆仍在上电");
-        check("all 3 alert titles distinct + ProxGuard prefix",
+        eqs("alert title unconfirmed", AlertRules.TITLE, "BYD Beacon：上锁未确认");
+        eqs("alert title door open", AlertRules.TITLE_DOOR_OPEN, "BYD Beacon：已上锁，有车门未关");
+        eqs("alert title still powered", AlertRules.TITLE_STILL_POWERED, "BYD Beacon：已上锁，车辆仍在上电");
+        check("all 3 alert titles distinct + BYD Beacon prefix",
                 !AlertRules.TITLE.equals(AlertRules.TITLE_DOOR_OPEN)
                         && !AlertRules.TITLE.equals(AlertRules.TITLE_STILL_POWERED)
                         && !AlertRules.TITLE_DOOR_OPEN.equals(AlertRules.TITLE_STILL_POWERED)
-                        && AlertRules.TITLE.startsWith("ProxGuard：") && AlertRules.TITLE_DOOR_OPEN.startsWith("ProxGuard：")
-                        && AlertRules.TITLE_STILL_POWERED.startsWith("ProxGuard："));
+                        && AlertRules.TITLE.startsWith("BYD Beacon：") && AlertRules.TITLE_DOOR_OPEN.startsWith("BYD Beacon：")
+                        && AlertRules.TITLE_STILL_POWERED.startsWith("BYD Beacon："));
         check("unreachable text says cannot auto-lock + check manually",
                 AlertRules.TEXT_UNREACHABLE.contains("无法自动上锁") && AlertRules.TEXT_UNREACHABLE.contains("手动确认"));
         check("still-powered text says still powered + power off manually",

@@ -38,7 +38,7 @@ public final class DiagExport {
         File dir = new File(ctx.getCacheDir(), DIR_NAME);
         if (!dir.exists() && !dir.mkdirs() && !dir.exists()) throw new Exception("mkdir diag failed");
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-        File zip = new File(dir, "ProxGuard-diag-" + stamp + ".zip");
+        File zip = new File(dir, "BYDBeacon-diag-" + stamp + ".zip");
         ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(zip)));
         try {
             putText(zos, "info.txt", buildInfo(ctx));
@@ -98,7 +98,7 @@ public final class DiagExport {
 
     private static String buildInfo(Context ctx) {
         StringBuilder sb = new StringBuilder();
-        sb.append("ProxGuard diagnostic package\n");
+        sb.append("BYD Beacon diagnostic package\n");
         sb.append("package=").append(ctx.getPackageName()).append('\n');
         try {
             PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
